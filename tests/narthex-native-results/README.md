@@ -46,7 +46,9 @@ any answer is read.
 - `{__name__=~"..."}` is answered on this route - the tables it names that a TQL scan can read,
   metric engine's logical tables and ordinary ones alike - while the mainline refuses the matcher
   (`Matcher operator =~ is not supported for __name__`). `{__name__="..."}` answers the same rows.
-  Tracked in #10772.
+  A broad selector such as `count({__name__=~".+"})` can now fail with `unsupported field layout`
+  if it also matches an ordinary table with multiple numeric fields, such as `cpu(usage_user,
+  usage_system)`. Exclude that table or select one field with `__field__`. Tracked in #10772.
 - A statement shape this route refuses answers `1001(Unsupported), Native PromQL route declined this
   expression: <reason>` where the mainline planner answers an empty table or a `vector(...)` row.
   The refused shapes and their reasons are listed in #10772; the goldens record the decline.

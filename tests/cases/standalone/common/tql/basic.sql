@@ -34,6 +34,7 @@ TQL EVAL (0, 10, '5s') {__name__="test", __field__="i"};
 -- NOT SUPPORTED: `__name__` matcher without equal condition
 TQL EVAL (0, 10, '5s') {__name__!="test"};
 
+-- SQLNESS SORT_RESULT 3 1
 TQL EVAL (0, 10, '5s') {__name__=~"test"};
 
 -- the point at 1ms will be shadowed by the point at 2ms

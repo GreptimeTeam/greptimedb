@@ -1,7 +1,3 @@
--- A copy of tests/cases/standalone/common/tql/basic.sql that differs only in the
--- `-- SQLNESS SORT_RESULT 3 1` line before the `{__name__=~"test"}` statement: the native
--- route returns that table's series in no fixed order. Keep this file in step with the
--- mainline one.
 CREATE TABLE test(i DOUBLE, j TIMESTAMP TIME INDEX, k STRING PRIMARY KEY);
 
 Affected Rows: 0
@@ -352,7 +348,7 @@ CREATE TABLE metrics(val DOUBLE, ts TIMESTAMP TIME INDEX, host STRING PRIMARY KE
 Affected Rows: 0
 
 -- Insert sample data with fixed timestamps for predictable testing
-INSERT INTO metrics VALUES
+INSERT INTO metrics VALUES 
     (10.0, '2024-01-01 00:00:00', 'host1'),
     (15.0, '2024-01-01 06:00:00', 'host1'),
     (20.0, '2024-01-01 12:00:00', 'host1'),
@@ -368,8 +364,8 @@ Affected Rows: 10
 
 -- Test TQL with date_trunc function
 -- SQLNESS SORT_RESULT 2 1
-TQL EVAL (date_trunc('day', '2024-01-01 10:00:00'::timestamp),
-          date_trunc('day', '2024-01-02 10:00:00'::timestamp),
+TQL EVAL (date_trunc('day', '2024-01-01 10:00:00'::timestamp), 
+          date_trunc('day', '2024-01-02 10:00:00'::timestamp), 
           '6h') last_over_time(metrics[12h]);
 
 +---------------------+------------------------------+-------+----------+
@@ -404,7 +400,7 @@ TQL EVAL (date_trunc('day', '2024-01-02 00:00:00'::timestamp) - interval '1' day
 -- SQLNESS SORT_RESULT 2 1
 TQL EVAL ('2024-01-01 06:00:00'::timestamp,
           '2024-01-01 18:00:00'::timestamp,
-          '3h',
+          '3h', 
           '6h') metrics;
 
 +---------------------+---------+-------+----------+
@@ -426,7 +422,7 @@ TQL EVAL ('2024-01-01 06:00:00'::timestamp,
 -- SQLNESS SORT_RESULT 2 1
 TQL EVAL ('2024-01-01 00:00:00'::timestamp + interval '12' hour,
           '2024-01-02 00:00:00'::timestamp - interval '6' hour,
-          '6h',
+          '6h', 
           '6h') metrics{host="host2"};
 
 +---------------------+-----------------------+-------+----------+

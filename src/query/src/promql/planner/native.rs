@@ -223,9 +223,6 @@ struct DiscoveredScanGroup {
     physical: DiscoveredPhysical,
     /// The value fields this group reads from its physical table.
     fields: Vec<String>,
-    /// The discovered table is a metric engine logical table, whose rows are told apart by
-    /// `__table_id`.
-    filters_table_id: bool,
     members: Vec<DiscoveredMember>,
 }
 
@@ -798,9 +795,7 @@ impl PromPlanner {
                 .meta
                 .row_key_column_names()
                 // `__table_id` and `__tsid` are the metric engine's own columns, never labels.
-                .filter(|column| {
-                    !metric_engine_logical || !is_metric_engine_internal_column(column.as_str())
-                })
+                .filter(|column| !is_metric_engine_internal_column(column.as_str()))
                 .cloned()
                 .collect();
             let physical = if metric_engine_logical {
@@ -878,8 +873,9 @@ impl PromPlanner {
                 matchers,
                 alternative_groups,
                 |name| {
-                    // Only a metric engine table carries internal columns a matcher cannot name.
-                    if metric_engine_logical && is_metric_engine_internal_column(name) {
+                    // The metric engine's internal columns are never logical columns a matcher
+                    // can name.
+                    if is_metric_engine_internal_column(name) {
                         return None;
                     }
                     logical_fields
@@ -902,20 +898,14 @@ impl PromPlanner {
                 Some(_) => {}
             }
             let mut projected_names = fields.clone();
-            // Only a metric engine logical table's rows carry `__table_id` and `__tsid`.
-            let internal_columns: &[&str] = if metric_engine_logical {
-                &[
-                    DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-                    DATA_SCHEMA_TSID_COLUMN_NAME,
-                ]
-            } else {
-                &[]
-            };
             for name in tags
                 .iter()
                 .map(String::as_str)
                 .chain(std::iter::once(time.as_str()))
-                .chain(internal_columns.iter().copied())
+                .chain([
+                    DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                    DATA_SCHEMA_TSID_COLUMN_NAME,
+                ])
             {
                 if logical_fields.iter().any(|field| field.as_str() == name) {
                     continue;
@@ -1012,7 +1002,6 @@ impl PromPlanner {
             groups.push(DiscoveredScanGroup {
                 physical,
                 fields: fields.clone(),
-                filters_table_id: metric_engine_logical,
                 members: vec![member],
             });
         }
@@ -1027,6 +1016,7 @@ impl PromPlanner {
         };
         selector_tags.sort();
         selector_tags.dedup();
+        let expected_table = Arc::clone(&first_metric);
         let metric = single_metric.then_some(first_metric);
         let mut sources = Vec::with_capacity(groups.len());
         for group in &groups {
@@ -1044,7 +1034,7 @@ impl PromPlanner {
         let union_unit =
             RawTimeUnit::finest(sources.iter().map(|(_, _, unit)| *unit)).unwrap_or_default();
         let mut plans = Vec::with_capacity(sources.len());
-        for (source, group_fields, unit) in sources {
+        for ((source, group_fields, unit), group) in sources.into_iter().zip(&groups) {
             let time_unit = (unit != union_unit).then_some((unit, union_unit));
             let source = if group_fields == fields && time_unit.is_none() {
                 source
@@ -1057,8 +1047,8 @@ impl PromPlanner {
                 })
             } else {
                 return Err(DataFusionError::Plan(format!(
-                    "discovered metric has an unsupported field layout; expected {:?}, found {:?}",
-                    fields, group_fields,
+                    "discovered metrics {expected_table} and {} have an unsupported field layout; expected {:?}, found {:?}",
+                    group.members[0].metric, fields, group_fields,
                 )))
                 .context(DataFusionPlanningSnafu);
             };
@@ -1130,10 +1120,7 @@ impl PromPlanner {
         time_filter: Option<DfExpr>,
     ) -> Result<(LogicalPlan, RawTimeUnit)> {
         let DiscoveredScanGroup {
-            physical,
-            fields,
-            filters_table_id,
-            ..
+            physical, fields, ..
         } = group;
         let source_table_schema = physical.table.schema_ref();
         let mut projection = Vec::new();
@@ -1172,9 +1159,9 @@ impl PromPlanner {
             .context(DataFusionPlanningSnafu)?;
         let projected_scan = LogicalPlan::TableScan(scan.clone());
         let scan_schema = projected_scan.schema();
-        // A metric engine logical table's rows are told apart by `__table_id`.
+        // A metric engine physical table's rows are told apart by `__table_id`.
         let mut filters = Vec::new();
-        if *filters_table_id {
+        if physical.table.table_info().meta.engine == METRIC_ENGINE_NAME {
             let id_column = DfExpr::Column(Column::from_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME));
             let id_filter = if let [member] = members {
                 id_column.eq(datafusion::prelude::lit(member.logical_id))
@@ -2903,6 +2890,28 @@ impl PromPlanner {
                 metrics.retain(keeps);
             }
         }
+        // Mixed Mito tables are readable when `__field__` selects only numeric fields.
+        // Logical metrics retain their own type rules, including native histograms.
+        metrics.retain(|table| {
+            let info = table.table_info();
+            if info.meta.engine == METRIC_ENGINE_NAME {
+                return true;
+            }
+            let mut fields = info.meta.field_column_names().cloned().collect::<Vec<_>>();
+            if let Some(matchers) = self.ctx.field_column_matcher.as_deref() {
+                let Ok(selected) = Self::field_columns_selected_by(matchers, &fields) else {
+                    // Preserve per-table errors for missing literal field names.
+                    return true;
+                };
+                fields = selected;
+            }
+            fields.iter().all(|name| {
+                info.meta
+                    .schema
+                    .column_schema_by_name(name)
+                    .is_some_and(|column| column.data_type.is_numeric())
+            })
+        });
         metrics.sort_by_key(|table| table.table_info().name.clone());
         Ok(Some((matchers, metrics)))
     }

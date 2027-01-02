@@ -4136,6 +4136,20 @@ fn register_ordinary_table(
     table_id: u32,
     fields: &[&str],
 ) {
+    let fields = fields
+        .iter()
+        .map(|field| (*field, ConcreteDataType::float64_datatype()))
+        .collect::<Vec<_>>();
+    register_typed_ordinary_table(catalog_list, name, table_id, &fields);
+}
+
+/// Registers an ordinary Mito table with one `tag_0` tag, a time index and typed fields.
+fn register_typed_ordinary_table(
+    catalog_list: &MemoryCatalogManager,
+    name: &str,
+    table_id: u32,
+    fields: &[(&str, ConcreteDataType)],
+) {
     let mut columns = vec![
         ColumnSchema::new(
             "tag_0".to_string(),
@@ -4149,10 +4163,10 @@ fn register_ordinary_table(
         )
         .with_time_index(true),
     ];
-    for field in fields {
+    for (field, data_type) in fields {
         columns.push(ColumnSchema::new(
             (*field).to_string(),
-            ConcreteDataType::float64_datatype(),
+            data_type.clone(),
             true,
         ));
     }
@@ -4200,33 +4214,133 @@ async fn ordinary_table_discovery_provider(
     )
 }
 
-/// A selector naming no metric discovers the ordinary tables the native route can scan, bounded by
-/// the scope like any other discovered table.
+/// [`ordinary_table_discovery_provider`] with each field's data type stated.
+async fn typed_ordinary_table_discovery_provider(
+    tables: &[(&str, &[(&str, ConcreteDataType)])],
+    scope: MetricDiscoveryScope,
+) -> DfTableSourceProvider {
+    let catalog_list = MemoryCatalogManager::with_default_setup();
+    for (idx, (name, fields)) in tables.iter().enumerate() {
+        register_typed_ordinary_table(&catalog_list, name, 1024 + idx as u32, fields);
+    }
+    let mut ctx = (*QueryContext::arc()).clone();
+    ctx.set_metric_discovery_scope(scope);
+    DfTableSourceProvider::new(
+        catalog_list,
+        false,
+        Arc::new(ctx),
+        DummyDecoder::arc(),
+        false,
+    )
+}
+
+/// A selector naming no metric discovers the ordinary tables the native route can scan.
 #[tokio::test]
 async fn native_metric_discovery_reads_ordinary_tables() {
     let plan = build_native_fused_plan_with_provider(
-        r#"{__name__=~"test|hidden"}"#,
+        r#"{__name__=~"test"}"#,
         true,
         ordinary_table_discovery_provider(
-            &[("test", &["field_0"]), ("hidden", &["field_0"])],
-            MetricDiscoveryScope::allowed([(
-                DEFAULT_CATALOG_NAME.to_string(),
-                DEFAULT_SCHEMA_NAME.to_string(),
-                "test".to_string(),
-            )]),
+            &[("test", &["field_0"])],
+            MetricDiscoveryScope::Unrestricted,
         )
         .await,
     )
     .await;
     let mut bindings = Vec::new();
     discovered_bindings(&plan, &mut bindings);
-    // The regex matches `hidden` too, so a scope that let it through would show it here.
     assert_eq!(
         vec![("test".to_string(), vec!["field_0".to_string()])],
         bindings,
         "{}",
         plan.display_indent()
     );
+}
+
+/// A mixed ordinary table stays a source when `__field__` selects its numeric field, while its
+/// text field is not readable, and neither the mixed table nor a text-only table poisons a broad
+/// selector over the schema.
+#[tokio::test]
+async fn native_metric_discovery_checks_selected_field_types_of_ordinary_tables() {
+    let cpu = [
+        ("usage", ConcreteDataType::float64_datatype()),
+        ("note", ConcreteDataType::string_datatype()),
+    ];
+    let memory = [("used", ConcreteDataType::float64_datatype())];
+    let logs = [("message", ConcreteDataType::string_datatype())];
+    for (query, expected) in [
+        (
+            r#"{__name__=~"cpu", __field__="usage"}"#,
+            vec![("cpu".to_string(), vec!["usage".to_string()])],
+        ),
+        (
+            r#"{__name__=~"cpu", __field__=~"usage"}"#,
+            vec![("cpu".to_string(), vec!["usage".to_string()])],
+        ),
+        (r#"{__name__=~"cpu", __field__="note"}"#, vec![]),
+        (r#"{__name__=~"cpu"}"#, vec![]),
+        (
+            r#"{__name__=~"cpu|memory|logs"}"#,
+            vec![("memory".to_string(), vec!["used".to_string()])],
+        ),
+        (r#"{__name__=~"logs"}"#, vec![]),
+    ] {
+        let plan = build_native_fused_plan_with_provider(
+            query,
+            true,
+            typed_ordinary_table_discovery_provider(
+                &[
+                    ("cpu", &cpu[..]),
+                    ("memory", &memory[..]),
+                    ("logs", &logs[..]),
+                ],
+                MetricDiscoveryScope::Unrestricted,
+            )
+            .await,
+        )
+        .await;
+        let display = plan.display_indent().to_string();
+        assert!(
+            find_fused_series(&plan).is_some(),
+            "`{query}` should keep the native route: {display}"
+        );
+        let mut bindings = Vec::new();
+        discovered_bindings(&plan, &mut bindings);
+        assert_eq!(expected, bindings, "`{query}`: {display}");
+    }
+}
+
+/// A broad selector over tables with incompatible field layouts names both tables, so whichever
+/// table carries the multiple fields, the error says what to exclude or field-select.
+#[tokio::test]
+async fn native_metric_discovery_layout_error_names_both_tables() {
+    for single in ["alpha", "memory"] {
+        let query = format!(r#"{{__name__=~"cpu|{single}"}}"#);
+        let error = PromPlanner::stmt_to_plan_with_annotations(
+            ordinary_table_discovery_provider(
+                &[("cpu", &["user", "system"]), (single, &["used"])],
+                MetricDiscoveryScope::Unrestricted,
+            )
+            .await,
+            &build_eval_stmt(&query),
+            &build_query_engine_state(),
+            None,
+            true,
+        )
+        .await
+        .expect_err("tables with incompatible field layouts cannot share one statement");
+        let message = planning_error_message(error);
+        assert!(
+            message.contains("unsupported field layout"),
+            "`{query}`: {message}"
+        );
+        for name in ["cpu", single] {
+            assert!(
+                message.contains(name),
+                "`{query}`: the error names {name}: {message}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

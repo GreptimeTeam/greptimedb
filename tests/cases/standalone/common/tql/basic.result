@@ -113,6 +113,7 @@ TQL EVAL (0, 10, '5s') {__name__!="test"};
 
 Error: 2000(InvalidSyntax), vector selector must contain at least one non-empty matcher
 
+-- SQLNESS SORT_RESULT 3 1
 TQL EVAL (0, 10, '5s') {__name__=~"test"};
 
 Error: 1004(InvalidArguments), Matcher operator =~ is not supported for __name__

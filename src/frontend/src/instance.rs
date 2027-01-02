@@ -8714,7 +8714,7 @@ mod tests {
         Ok(())
     }
 
-    /// An ordinary Mito table discovery may read: a time index plus one numeric field, which is
+    /// An ordinary Mito table discovery may read: a numeric field alongside a text field, which is
     /// the plain table branch of `is_tql_discoverable`. A logical metric table takes the
     /// metric-engine branch instead, so only a table shaped like this one says anything about
     /// bounding a discovered ordinary table.
@@ -8726,8 +8726,13 @@ mod tests {
             ConcreteDataType::float64_datatype(),
             false,
         ));
+        columns.push(ColumnSchema::new(
+            "note",
+            ConcreteDataType::string_datatype(),
+            true,
+        ));
         table_info.meta.schema = Arc::new(GtSchema::new(columns));
-        table_info.meta.value_indices = vec![1, 2];
+        table_info.meta.value_indices = vec![1, 2, 3];
         table_info.meta.engine = common_catalog::consts::MITO2_ENGINE.to_string();
         let table = EmptyTable::from_table_info(&table_info);
         assert!(

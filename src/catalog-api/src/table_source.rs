@@ -221,7 +221,7 @@ impl DfTableSourceProvider {
 ///
 /// Discovery reads every table it enumerates, so a table the native route would decline to scan,
 /// or refuse, has to be left out here: a decline drops the whole statement back to a route that
-/// rejects a name matcher, and a missing time index is a hard error.
+/// rejects a name matcher.
 pub fn is_tql_discoverable(table: &TableRef) -> bool {
     let info = table.table_info();
     let meta = &info.meta;
@@ -234,10 +234,6 @@ pub fn is_tql_discoverable(table: &TableRef) -> bool {
     if !matches!(meta.engine.as_str(), MITO_ENGINE | MITO2_ENGINE) {
         return false;
     }
-    let schema = table.schema();
-    if schema.timestamp_column().is_none() {
-        return false;
-    }
     // Match the tag and field restrictions in `try_to_named_series_scan`. A refused
     // source would fail the entire selector, including its other matching tables.
     let reserved = |name: &str| {
@@ -248,16 +244,21 @@ pub fn is_tql_discoverable(table: &TableRef) -> bool {
     if meta.row_key_column_names().any(|name| reserved(name)) {
         return false;
     }
-    // One value kind per statement: only numeric fields read as the `Float64` it folds.
-    let mut has_field = false;
+    // A table with no numeric field has no readable source. A mixed table stays a candidate:
+    // `discover_metric_tables` checks the field types a selector actually selects, after its
+    // `__field__` filter.
+    let mut has_numeric_field = false;
     for name in meta.field_column_names() {
-        let Some(column) = schema.column_schema_by_name(name) else {
-            return false;
-        };
-        if reserved(name) || !column.data_type.is_numeric() {
+        if reserved(name) {
             return false;
         }
-        has_field = true;
+        if meta
+            .schema
+            .column_schema_by_name(name)
+            .is_some_and(|column| column.data_type.is_numeric())
+        {
+            has_numeric_field = true;
+        }
     }
-    has_field
+    has_numeric_field
 }
