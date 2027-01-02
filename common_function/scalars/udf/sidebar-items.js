@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["create_udf","create_udf_with_placement"],"struct":["ScalarUdf"]};

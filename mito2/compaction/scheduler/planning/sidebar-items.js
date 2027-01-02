@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["CompactionPlanningResult"],"fn":["compaction_units","pick_automatic","refresh_picker_output"],"struct":["CompactionPickFinished","CompactionRequest","PreparedCompaction"]};

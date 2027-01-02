@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["defer_unknown_config_error","deserialize_plugin_options","flush_deferred_config_diagnostics","take_unknown_config_errors"],"static":["UNKNOWN_CONFIG_ERRORS"],"struct":["GlobalOptions","GreptimeOptions"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["GC_INTERVAL"],"fn":["clean_up_dropped_tables","clean_up_if_due","run_rounds"],"struct":["DroppedTableGc"],"type":["DroppedTableGcRef"]};

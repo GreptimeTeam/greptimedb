@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"struct":["CaptureBatch","CapturedFirstRound","FirstRoundEntry","PreparedAttempt","PreparedFirstRound"]};

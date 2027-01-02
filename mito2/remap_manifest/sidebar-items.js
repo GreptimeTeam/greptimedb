@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_LISTED_OFFENDERS"],"enum":["StagingManifests"],"fn":["collect_foreign_files","describe_offenders","empty_manifest","ensure_region_owns_its_files","ensure_split_source","is_split_target_set","split_delta","split_manifest_prefix","split_targets","target_manifest"],"struct":["RemapManifest","RemapResult","RemapStats"]};

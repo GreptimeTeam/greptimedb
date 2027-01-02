@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["minimum_group"],"struct":["ColumnMap","Head","MergeCursor"]};

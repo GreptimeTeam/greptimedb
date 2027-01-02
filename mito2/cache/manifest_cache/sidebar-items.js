@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CHUNK_SIZE","MANIFEST_DIR","MANIFEST_TYPE"],"fn":["delete_cached_manifest"],"struct":["IndexValue","ManifestCache"]};

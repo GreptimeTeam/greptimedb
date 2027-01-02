@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["SeriesIndexPublishFailure","TailsEditor"],"mod":["manifest"],"struct":["ManifestWriter"]};

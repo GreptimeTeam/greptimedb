@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["COPY_BATCH_BYTES","COPY_BATCH_ROWS","COPY_PARALLELISM"],"fn":["copy_entries","copy_parallelism","remap_column_key"],"type":["Batch"]};

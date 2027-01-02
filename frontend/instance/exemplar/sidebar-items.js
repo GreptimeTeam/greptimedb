@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["collect","column","exemplar_projection","filter","is_exemplar_table_candidate","logical_exemplar_destination","matcher_filter"],"type":["Labels","Observations"]};

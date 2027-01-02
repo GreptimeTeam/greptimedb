@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["create_resource_limit_metrics","log_versions","maybe_activate_heap_profile","maybe_enable_jemalloc_background_threads","start_wait_for_close_signal"],"mod":["builtin","cli","config","datanode","error","flownode","frontend","metasrv","options","standalone","user"],"struct":["APP_VERSION","CPU_LIMIT","MEMORY_LIMIT"],"trait":["App"]};

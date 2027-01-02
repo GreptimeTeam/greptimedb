@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["is_swappable_partitioned_join","peel_parent_projections","preserve_join_schema","projection_overrides_metadata","reorder_join","row_bound"],"struct":["ReorderPartitionedJoin"]};

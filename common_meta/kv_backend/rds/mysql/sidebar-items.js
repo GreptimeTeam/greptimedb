@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_BATCH_KEYS","MAX_BATCH_PUT_KVS","MYSQL_STORE_NAME"],"enum":["ValueBlobType"],"fn":["encoded_blob_len","key_value_from_row","mysql_generate_in_placeholders"],"struct":["MySqlExecutorFactory","MySqlTemplateFactory","MySqlTemplateSet","MySqlTxnClient","VALUE_COLUMN_BLOB_TYPE_RE"],"type":["MySqlClient","MySqlStore"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["RowOperation"],"fn":["apply_keys","routing_columns"],"struct":["MetricEncoder"],"type":["RowGroup"]};

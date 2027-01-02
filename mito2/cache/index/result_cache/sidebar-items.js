@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ENTRY_OVERHEAD","INDEX_RESULT_TYPE","SERIES_BLOCK_TYPE","SERIES_COLUMN_TYPE","UNDECIDED_TERMS_TYPE"],"enum":["IndexResultKey","IndexResultValue","PredicateKey","Uncached"],"fn":["series_block","series_column"],"struct":["BloomFilterKey","FulltextIndexKey","IndexResultCache","IndexResultEntry","InvertedIndexKey","MinMaxKey","SeriesIndexKey"]};

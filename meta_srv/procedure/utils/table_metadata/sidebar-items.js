@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["get_datanode_table_value","get_table_route_value"]};

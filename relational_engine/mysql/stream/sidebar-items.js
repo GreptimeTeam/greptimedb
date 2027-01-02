@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BYTES_PER_BATCH","ROWS_PER_BATCH"],"fn":["create_stream","estimated_size","external","fixed_width","validate_remote_columns"],"struct":["BatchBuilder"]};

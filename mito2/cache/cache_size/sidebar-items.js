@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["disk_cache_bytes_per_unit","disk_cache_metric_bytes","disk_cache_weight","parquet_meta_size"]};

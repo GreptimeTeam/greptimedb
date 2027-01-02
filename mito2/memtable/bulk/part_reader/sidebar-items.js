@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BatchSource"],"fn":["apply_combined_filters"],"struct":["BulkPartBatchIter","ParquetBulkPartIter"]};

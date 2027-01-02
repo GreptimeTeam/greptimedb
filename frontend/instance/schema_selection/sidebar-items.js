@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["StatementDatabaseScope"],"fn":["bare_table_name","classify_statement_database_scope","explicit_database_name","explicit_optional_database","no_database_selected","resolve_database_scopes","visit_read_table_names_mut"]};

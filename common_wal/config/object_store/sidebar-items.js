@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_MAX_IN_FLIGHT_CREATES","FIXED_DIRECTORY_GENERATION","MIN_FLUSH_INTERVAL"],"enum":["AckMode","CorruptedSegmentAction"],"struct":["EnableObjectStoreWal","InvalidSetting","ObjectStoreWalConfig"]};

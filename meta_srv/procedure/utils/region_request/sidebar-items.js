@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["RequestKind"],"fn":["ident","open_region"],"struct":["RegionRequest"]};

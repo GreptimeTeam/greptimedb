@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"macro":[["ensure_greptime",1]],"mod":["admin","aggrs","flow_admin_args","flush_flow","function","function_factory","function_registry","handlers","helper","macros","permission","scalars","state","system","uddsketch_compat","utils"]};

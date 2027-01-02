@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Error"],"struct":["AbortedSnafu","BiErrorsSnafu","BloomFilterFinishSnafu","BuildNativeDirectorySnafu","DecodeNativeDirectorySnafu","DeserializeFromJsonSnafu","ExternalSnafu","InvalidNativeIndexSnafu","IoSnafu","JoinSnafu","NativeIndexTooLargeSnafu","PuffinAddBlobSnafu","RowOverBudgetSnafu","SerializeToJsonSnafu"],"type":["Result"]};

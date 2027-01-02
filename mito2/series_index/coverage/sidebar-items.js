@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MERGE_BUCKET_SECONDS","TIME_BOUNDS_SECONDS"],"struct":["BucketBounds","CoverageBucketConfig"]};

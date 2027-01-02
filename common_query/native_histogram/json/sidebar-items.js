@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["decode_native_histogram_columns","decode_native_histogram_json_array","encode_native_histogram_array_to_json","encode_native_histogram_columns","invalid","map_columns"],"mod":["float","floats","optional_float"],"struct":["Float"]};

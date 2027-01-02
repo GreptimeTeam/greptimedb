@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["END_OF_STREAM","MAX_BUCKETS"],"fn":["merge","spill_compression","spill_error"],"struct":["BucketFile","PositionedFile","SpillBucket","SpillBuckets","SpillExtent"]};

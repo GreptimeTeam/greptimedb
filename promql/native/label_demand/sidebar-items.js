@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["SERIES_ID_LABEL"],"enum":["LabelDemand"],"fn":["bucket_demand","grouping_demand","is_stand_in","matching_label_demands","result_series_source","set_label_demands","source_label_demands"],"struct":["Demands","DroppedLabels","ResultSeries"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["auth","authenticate","authorize_schema","check_auth","create_query_context_from_grpc_metadata","extract_header","parse_grpc_db_string"]};

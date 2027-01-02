@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"struct":["LogicalTableDdlContext","LogicalTableDdlHandler"],"type":["DdlRequest"]};

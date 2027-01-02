@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FS_WRITE_BYTES","MAX_RETAINED_BYTES","WRITE_BYTES"],"fn":["check_cancelled","max_retained_bytes","split_chunks","upload_chunk_bytes","upload_retained_bytes"],"struct":["PackState","PackedTableWriter","PackedWriter","Upload","UploadLimits"],"type":["PackedWriterRef"]};

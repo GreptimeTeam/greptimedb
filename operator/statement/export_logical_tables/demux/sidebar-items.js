@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["COLUMN_METADATA_BYTES","DELTA_BUFFER_BYTES","DICTIONARY_BASE_BYTES","DICTIONARY_BYTES","DICTIONARY_ROW_BYTES","PRIMITIVE_OVERHEAD","STRING_OVERHEAD"],"fn":["parquet_width","table_runs","value_bytes_bound"],"struct":["DemuxedBatch","PartitionDemuxer","RowGroupSize","TableRows"]};

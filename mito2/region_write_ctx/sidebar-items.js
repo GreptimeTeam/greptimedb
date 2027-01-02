@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_MERGED_ROWS","MAX_SHARED_BYTES","MIN_TASKS"],"enum":["Group","Write","WriteSource"],"fn":["convert_groups","group_writes","split_mutations","take_mutations","write_group","write_groups"],"struct":["ConvertedPart","GroupSize","RegionWriteCtx","WriteNotify"]};

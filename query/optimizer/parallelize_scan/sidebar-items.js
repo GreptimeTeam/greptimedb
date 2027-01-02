@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["adaptive_scan_row_budget_target","assign_partition_ranges","assign_partition_ranges_by_key_with_min_rows","assign_partition_ranges_by_time_with_min_rows","assign_ranges_to_partitions_with_min_rows","plan_region_scan_parallelism","single_input_region_scan"],"struct":["ParallelizeScan","ParallelizeScanOptions","ScanParallelismPlan"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BatchLoader","Invalidation"],"fn":["init"],"mod":["cross_request"],"struct":["CacheContainer","CacheEntries"],"type":["BatchInitializer","BatchResult","EventHandler","Initializer"]};

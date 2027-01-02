@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["create_logical_tables_metadata_chunks"],"type":["LogicalTableMetadataChunk"]};

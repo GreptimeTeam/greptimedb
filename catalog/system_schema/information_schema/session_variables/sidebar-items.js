@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_EXECUTION_TIME","READ_PREFERENCE","SKIP_WAL","TIME_ZONE","VARIABLE_NAME","VARIABLE_VALUE"],"struct":["InformationSchemaSessionVariables"],"trait":["QueryOptionValueProvider"],"type":["QueryOptionValueProviderRef"]};

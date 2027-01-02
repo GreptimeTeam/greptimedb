@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DECODED_BITS","MAX_KINDS","NULLS_BITS","OWN_TIME","STORED_BITS"],"enum":["CachedPage","Leaf"],"fn":["narrow","own_columns","pack_column"],"struct":["ColumnKind","PackedBlock","PackedLeaf"]};

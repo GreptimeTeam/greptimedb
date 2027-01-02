@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["import_split_manifest","split_import_edit"]};

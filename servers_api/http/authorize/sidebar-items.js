@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["AuthScheme"],"fn":["decode_basic"],"type":["Password","Username"]};

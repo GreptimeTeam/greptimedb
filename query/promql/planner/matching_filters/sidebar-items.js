@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["LABEL_PRESERVING_RANGE_FUNCTIONS"],"fn":["explicit_unique_output_labels","match_all_pattern","matches_every_value","native_scan_matchers","partitions_by_grouping_labels","preserves_label","propagate","ranks_by_grouping_labels","selector_matchers","single_matrix_argument","try_propagate","unique_grouping_aggregate","vector_operand_is_lhs"]};

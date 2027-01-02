@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["copy_out_schema_with_timezone","copy_to_stdout_format","describe_fields","output_to_copy_response","output_to_query_response","recordbatches_to_copy_response","recordbatches_to_query_response","recordbatches_to_row_copy_response","send_warning_opt","statement_to_query"],"struct":["DefaultQueryParser","PgSqlPlan"],"type":["RowStream"]};

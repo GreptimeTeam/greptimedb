@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CACHED_INDEX_SIZE","CACHED_SIZE","CACHE_NAME","CAPACITY","ENTRIES","USED"],"enum":["CacheTarget"],"struct":["CacheBatchBuilder","CacheEntry","SstCacheBatchBuilder","SstCacheEntry"]};

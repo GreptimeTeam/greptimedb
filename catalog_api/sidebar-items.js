@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["error","information_schema","table_source"],"trait":["CatalogManager"],"type":["CatalogManagerRef"]};

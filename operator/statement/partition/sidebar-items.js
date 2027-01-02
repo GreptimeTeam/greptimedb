@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["create_partitions_stmt","find_partition_columns","find_partition_entries","parse_partitions","prepare_table_partitions"],"mod":["metric"]};

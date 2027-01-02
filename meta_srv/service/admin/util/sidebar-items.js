@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["ensure_leader","invalid_request_response","render_admin_reply","to_json_response","to_not_found_response"],"struct":["AdminError","AdminJson","AdminQuery","AdminReply"],"type":["AdminResult"]};

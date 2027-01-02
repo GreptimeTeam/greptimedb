@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Executor"],"fn":["is_broken_connection","template_query","timed_sql"],"struct":["ElectionMysqlClient","ElectionSqlFactory","ElectionSqlSet","MySqlElection","Session","TransactionWithExecutionTimeout"]};

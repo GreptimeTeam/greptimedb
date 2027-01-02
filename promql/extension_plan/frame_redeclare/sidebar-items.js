@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FIELDS_COLUMN","TIME_COLUMN"],"fn":["checked_time_unit","redeclare_batch","redeclared_schema","value_members","widened_time"],"struct":["FrameRedeclare","FrameRedeclareExec"]};

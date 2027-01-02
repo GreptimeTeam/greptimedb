@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_CHUNK_BYTES"],"enum":["CopyOutFormat","RowCopyFormat"],"fn":["arrow_copy_response","arrow_err","contains_copy_to_stdout","is_copy_to_stdout","pg_error","reject_delimited_options","reject_unparsable_copy_to_stdout","set_option","unsupported_option","validate_delimiter"],"struct":["ArrowCopyOutStream","DelimitedOptions"]};

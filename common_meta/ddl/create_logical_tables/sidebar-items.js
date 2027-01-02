@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_CONCURRENT_LOGICAL_TABLE_METADATA_TXN_CHUNKS"],"enum":["CreateTablesState"],"fn":["create_region_request_builder"],"mod":["check","metadata","region_request","update_metadata"],"struct":["CreateLogicalTablesProcedure","CreateTablesData"]};

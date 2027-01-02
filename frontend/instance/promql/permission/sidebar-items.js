@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["check_metadata_permissions","filter_metadata_metric_names","filter_metadata_schema_names","is_unqualified_database_enumeration"]};

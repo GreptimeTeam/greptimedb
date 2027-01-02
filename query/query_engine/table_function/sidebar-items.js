@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["bound_relation_planners"],"struct":["BoundFunctions","BoundTableProvider","Calls","LiteralArgs","TableFunctionArg"],"trait":["TableFunctionBinder"],"type":["TableFunctionBinderRef"]};

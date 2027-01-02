@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["FirstRoundOutcome","FlowDecision","RecordCharge","RecordInitError","RetainRequestError"],"fn":["request_region_id"],"struct":["ColumnCompatibility","PlanMeta","Record","RecordInit","ReplayPolicy","RetainedRequest"],"type":["SharedCharge"]};

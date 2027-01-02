@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BinaryOp","PatternAst","Token","UnaryOp"],"fn":["consume_next_phase","tokenize"],"struct":["MatchesFunction","ParserContext"]};

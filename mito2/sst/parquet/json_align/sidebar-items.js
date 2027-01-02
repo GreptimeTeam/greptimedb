@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["AlignMode","ResolvedAlignMode"],"fn":["align_array","align_json_array","align_projected_batch","align_query_batch","alignment_matches","has_projected_leaf","project_object_keys","resolve_align_mode","rewrite_array"],"struct":["JsonSchemaAligner","RewriteSettings"],"type":["ProjectedRecordBatchStream"]};

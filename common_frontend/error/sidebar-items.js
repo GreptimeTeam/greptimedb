@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Error"],"struct":["CreateChannelSnafu","InvokeFrontendSnafu","MetaSnafu","ParseProcessIdSnafu"],"type":["Result"]};

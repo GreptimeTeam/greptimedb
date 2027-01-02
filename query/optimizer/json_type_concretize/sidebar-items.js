@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["apply_json_type_hint","collect_expr_hints","deduce_json_type","is_string_hint","json_dictionary_hint","json_get_path","merge_column_hint","object_keys_target","project_json_keys","project_key_filter","projected_column","rewrite_json_scans"],"struct":["JsonTypeConcretizeRule"]};

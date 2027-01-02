@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Source"],"fn":["batches_estimated_size","collect","inspect"],"struct":["BatchMemory","Derivation","MemoryUsage","Private","TrackedRecordBatch"],"type":["Layout"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MYSQL","POSTGRES","POSTGRES_EXTENDED","PREFIX","PROTOCOL_KEY"],"struct":["ProtocolInterceptor","ProtocolInterceptorFactory"]};

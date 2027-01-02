@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["bound_table","lookup_tables"],"struct":["LogicalTablePlan","LogicalTablePlans","LogicalTableResolver","TableIdReader"]};

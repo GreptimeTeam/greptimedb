@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["build_column_vector","check_sparse_key_buffer_size","exemplars_to_sparse_record_batch","rows_to_record_batch","sparse_key_field","sparse_rows_to_record_batch","validate_row_input_columns","value_matches_type"],"mod":["memory"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BATCH_BYTES","BATCH_ROWS","SPILL_FILE","SPILL_GROUP"],"fn":["skips_target"],"struct":["NativeIndexBuilder"]};

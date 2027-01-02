@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["PROMETHEUS_API_VERSION","PROMQL_SCHEMA_MATCHERS"],"enum":["MetadataPurpose"],"fn":["is_promql_schema_matcher","metric_name_matches","resolve_schema_from_matchers"],"struct":["MetadataQueryResult","MetadataQueryTime","MetadataSelector","ParsedPromQuery"],"trait":["PrometheusHandler"],"type":["PrometheusHandlerRef"]};

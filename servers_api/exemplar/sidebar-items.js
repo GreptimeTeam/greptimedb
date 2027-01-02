@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["estimated_row_bytes","labels","timestamp_from_millis"],"mod":["query"],"struct":["Exemplar","ExemplarBatch"],"type":["ExemplarRequests"]};

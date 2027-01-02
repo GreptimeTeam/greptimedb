@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["AUTO_CREATED_PLACEHOLDER_TS_COL","AUTO_CREATED_UPDATE_AT_TS_COL"],"fn":["default_num_workers","output_column_schemas"],"mod":["flownode_impl","util"],"struct":["FlowConfig","FlownodeOptions"]};

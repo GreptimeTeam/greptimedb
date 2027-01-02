@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["LOG_TABLE_NAME"],"fn":["to_grpc_insert_requests"]};

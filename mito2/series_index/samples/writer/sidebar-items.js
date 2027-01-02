@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MIN_DENSE_FLOAT_ROWS"],"enum":["Destination","FieldInput","PendingField"],"fn":["coalesce_compaction_batches","encode_block","encoding_labels","pack_dense_float","run_time_bounds"],"struct":["BlockScratch","DescriptorScratch","PendingRows","SampleBuffer","SamplesWriter","SharedTimes"]};

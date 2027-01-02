@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["JSON_KEY_PROJECTION"],"enum":["JsonReadTarget"],"struct":["ReadColumns"],"type":["JsonTargetTypes"]};

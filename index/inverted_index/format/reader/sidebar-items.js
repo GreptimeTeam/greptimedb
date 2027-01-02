@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["blob","footer"],"struct":["InvertedIndexBlobReader","InvertedIndexReadMetrics"],"trait":["InvertedIndexReader"]};

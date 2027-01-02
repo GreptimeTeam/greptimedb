@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_BATCH_ROWS","MAX_GROUPS"],"enum":["ExecutionState","Fill"],"fn":["assign_windows","cast_scalar_values","check_sort_key_limit","duration_to_millis","linear_interpolation"],"struct":["RangeFn","RangeFnExec","RangeSelect","RangeSelectExec","RangeSelectStream","WindowRows"],"type":["Millisecond","SeriesState"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["METRIC_NAME","ORDERING","WIRE_VERSION"],"fn":["frame_schema","is_series_scan","metric_series_table_id","pass_through_frame","restore_bound_names","restore_chunk_bound_name","series_scan","series_schema","typed_scan_chunks","typed_scan_raw_chunks"],"struct":["BoundNames","DeclaredSeries","RawSeriesSource","RawSeriesSourceExec"]};

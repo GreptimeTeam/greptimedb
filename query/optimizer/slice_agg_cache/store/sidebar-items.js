@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["OVERSIZED_PLANS_CAPACITY","SEEN_PLANS_CAPACITY"],"fn":["fingerprint_digest"],"struct":["SliceCacheStore","SliceEntry","SliceKey"],"type":["FingerprintDigest"]};

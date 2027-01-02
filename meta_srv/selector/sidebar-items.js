@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["SelectionAffinity","SelectorType"],"mod":["common","lease_based","load_based","options","round_robin","weight_compute","weighted_choose"],"struct":["SelectorOptions","SelectorOptionsBuilder"],"trait":["RegionStatAwareSelector","Selector"]};

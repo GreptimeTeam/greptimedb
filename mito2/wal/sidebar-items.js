@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["encoder","entry_distributor","entry_reader","raw_entry_reader"],"struct":["DurabilityBarrier","FlushCandidates","Wal","WalRelease","WalWriter"],"type":["DurabilityBarrierFactory","EntryId","WalEntryStream","WalTicket"]};

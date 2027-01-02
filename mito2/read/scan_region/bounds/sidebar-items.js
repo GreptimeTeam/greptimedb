@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["NullPruningPlan"],"fn":["bound_sst_files","classify_row_group_key","expected_columns_match","file_time_bounds_in_unit","plan_null_pruning","reconcile_resident_footer","row_group_disjoint_by_null_counts","scan_version_bounds"],"struct":["BudgetTracker","ReconciledFooter"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_INLINE_WORK","MAX_WALK_PER_CANDIDATE"],"enum":["Parsed"],"fn":["advance","decompress","follows","match_rows","read_exact","row_matches"],"struct":["Budget","NativeIndexReader","OccurrenceCursor","PairBounds","Phrase","PositionIndex","SegmentPosting","SegmentSplit"]};

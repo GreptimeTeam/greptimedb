@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"trait":["ExternalTempFileProvider"],"type":["Reader","Writer"]};

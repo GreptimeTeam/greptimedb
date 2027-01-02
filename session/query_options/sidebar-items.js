@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DATAFUSION_OPTIMIZER_OPTIONS","MAX_PUBLIC_PARALLELISM","QUERY_OPTIONS"],"fn":["canonical_query_option_name","is_frontend_only_query_option","parse_query_option","reported_query_options"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["FileMetadataBuilderError"],"struct":["BlobKeyIndex","FileMetadata","FileMetadataBuilder"]};

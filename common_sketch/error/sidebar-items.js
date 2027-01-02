@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Error"],"struct":["EncodeSnafu","InvalidInputSnafu","WeightOverflowSnafu"],"type":["Result"]};

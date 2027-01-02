@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FILE_BATCH_SIZE","MIN_PARALLEL_DECODE_BYTES","MIN_PARALLEL_FILES"],"fn":["convert_batch","decode","decode_batches","encode","encode_to","is_parallel_codec_enabled"],"mod":["file_list","file_map"],"static":["PARALLEL_MANIFEST_CODEC"]};

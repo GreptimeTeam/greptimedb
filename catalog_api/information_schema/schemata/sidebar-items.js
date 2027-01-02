@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CATALOG_NAME","SCHEMA_NAME","SCHEMA_OPTS"]};

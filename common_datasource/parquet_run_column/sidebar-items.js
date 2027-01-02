@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["bit_width","encode_runs","pack","put_varint"],"struct":["PageBuilder","Run","RunColumnChunk","RunColumnWriter"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BATCH_SIZE"],"struct":["CrossRequestBatchLoader","InlineReadGuard","State"],"type":["BatchReply","CrossRequestBatchInitializer"]};

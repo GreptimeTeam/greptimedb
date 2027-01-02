@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["OTEL_RESOURCE_INFO_TABLE_NAME"],"fn":["prepare_metrics","to_grpc_insert_requests","ucum_to_openmetrics_unit"],"struct":["MetricsConversion","PreparedMetrics","SemanticIndex"]};

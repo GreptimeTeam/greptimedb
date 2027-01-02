@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_IN_LIST_VALUES"],"enum":["ExpressionCheckResult"],"fn":["combine_exprs","equality_alternatives","join_exprs"],"struct":["DataFusionExprConverter","ExpressionChecker","PredicateExtractor"]};

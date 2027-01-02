@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_WARNINGS"],"enum":["ReadPreference","SessionError"],"mod":["context","hints","mysql_variables","protocol_ctx","query_id","query_options","session_config","table_name","write_progress"],"struct":["MutableInner","NoDatabaseSelectedSnafu","Session"],"type":["SessionRef"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["MySqlType"],"fn":["from_mysql_type_name"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_UNUSED_GAP_BYTES","READ_PREFETCH_BYTES","READ_PREFETCH_DEPTH","REGIONS_PREFETCH_DEPTH"],"fn":["fail_segments","fetch_range","ranges","refetch_segment","segment_end","segments","spawn_fetch_range","try_reserve_prefetch_bytes"],"struct":["SegmentRange"],"type":["FetchedSegment"]};

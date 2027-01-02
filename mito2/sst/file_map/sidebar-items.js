@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["SHARD_COUNT","SPLIT_THRESHOLD"],"struct":["FileMap"],"type":["Shard"]};

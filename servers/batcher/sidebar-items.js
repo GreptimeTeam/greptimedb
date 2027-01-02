@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BatchingProtocol"],"fn":["pending_rows_batch_sync_enabled"],"mod":["logical_table","table"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["SERVER_DRAIN_TIMEOUT"],"enum":["ServerHandlers"],"fn":["drain_serve_task"],"struct":["AcceptTask","BaseTcpServer"],"trait":["Server"],"type":["AbortableStream","ServerHandler"]};

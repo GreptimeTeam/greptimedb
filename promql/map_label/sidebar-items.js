@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Change"],"fn":["expand","set_label"],"static":["GROUP_NAME"],"struct":["LabelRewrite"]};

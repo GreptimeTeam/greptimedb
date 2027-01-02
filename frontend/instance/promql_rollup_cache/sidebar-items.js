@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["RangeOutcome"],"fn":["execute_range","execute_span","grid_index","plan_route","rollup_cache_bypassed","rows_outside"],"struct":["MergedRows","StatementWindowExecutor","WindowOutput"],"trait":["WindowExecutor"]};

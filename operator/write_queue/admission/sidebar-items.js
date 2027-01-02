@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["COMPLETION_STATE_ALLOWANCE","RECORD_STATE_ALLOWANCE","REQUEST_HANDLE_ALLOWANCE"],"enum":["AdmissionError"],"fn":["reserve_admission"],"struct":["Admission","AdmissionInner","AdmissionState","AdmittedRecord","CompletionOwner"],"type":["EntryId"]};

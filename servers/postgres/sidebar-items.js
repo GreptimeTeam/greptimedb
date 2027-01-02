@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["COPY_IN_MAX_PAYLOAD_BYTES","METADATA_CATALOG","METADATA_DATABASE","METADATA_SCHEMA","METADATA_USER"],"mod":["auth_handler","copy_in","copy_out","fixtures","handler","server","types","utils"],"struct":["GreptimeDBStartupParameters","MakePostgresServerHandler","PostgresServer","PostgresServerHandler","PostgresServerHandlerInner"]};

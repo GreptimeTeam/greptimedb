@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["LEADER_DEADLINE_MARGIN","LEASE_SEP"],"fn":["late_lease_write_backoff","parse_value_and_expire_time","watch_leader_deadline"],"mod":["mysql","postgres"],"struct":["LeaderDeadline","Lease","RdsLeaderKey"]};

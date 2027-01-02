@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["METRIC_NAME","RAW_SERIES_ORDERING_KEY"],"fn":["adaptive_scan_parallelism","explicit_label_frame_ordering","fused_scan_width","normalize_raw_union","plan_fused_series","plan_raw_series_source","row_series_source_below","series_scan","series_scan_width","weakest_union_ordering"],"struct":["PromExtensionPlanner"]};

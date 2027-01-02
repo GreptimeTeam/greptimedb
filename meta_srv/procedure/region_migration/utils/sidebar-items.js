@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["analyze_drain_migrations","analyze_region_migration_task","analyze_region_migration_task_with","has_leader_changed","has_migrated","leader_peer","update_result_with_region_route"],"struct":["RegionMigrationAnalysis","RegionMigrationTaskBatch"]};

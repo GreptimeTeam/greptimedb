@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ROOT_PATH"],"fn":["aggregate_kind","aggregate_name","child_segments","describe","describe_aggregate","fill","function","grid_name","grid_of","grouping","kind","label_list","label_pairs","map_op","matching_labels","math_op","ordering","report_node","unbound_window","window","write_report"],"struct":["NativeNodeReport","NativeTreeDisplay"]};

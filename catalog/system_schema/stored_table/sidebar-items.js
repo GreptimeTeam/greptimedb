@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["restrict_stored_table"],"trait":["StoredTableReader"]};

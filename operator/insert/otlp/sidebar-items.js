@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["attributable","cached_check","check_definition","column_definition","default_physical_columns_for_kind","extract_cacheable_result","invalid","table_columns","timestamp_column","validate_physical_columns","validate_value"],"struct":["MetricInsertPreflight","PhysicalColumns","RowValidationPlan"],"type":["CachedResult"]};

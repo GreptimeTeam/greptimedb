@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["AdminArg"],"struct":["FlowAdminRegistry","FlowAdminRequest"],"trait":["FlowAdminHandler"],"type":["FlowAdminRegistryRef"]};

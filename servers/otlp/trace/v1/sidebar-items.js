@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["TraceBinaryType"],"fn":["build_aux_table_requests","build_trace_table_data","v1_to_grpc_main_insert_requests","v1_to_main_table_data_with_schema"],"struct":["TraceBatchSchema","TraceRetryColumn"],"type":["TraceRetryColumns"]};
