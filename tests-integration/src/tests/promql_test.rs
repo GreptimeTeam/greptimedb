@@ -7104,6 +7104,48 @@ async fn distributed_native_promql_repeated_selector_over_partitioned_table() {
     )
     .await;
 
+    for (expression, expected_rows) in [
+        (
+            "dist_repeat_b offset 1m / dist_repeat_b * 100 < 100 and dist_repeat_b > 9",
+            3,
+        ),
+        (
+            "rate(dist_repeat_b[10m]) / rate(dist_repeat_b[5m]) > 0 and rate(dist_repeat_b[5m]) > 0",
+            6,
+        ),
+    ] {
+        let query = PromQuery {
+            query: expression.to_string(),
+            start: "480".to_string(),
+            end: "600".to_string(),
+            step: "60s".to_string(),
+            ..PromQuery::default()
+        };
+        let output = instance
+            .do_promql_query(&query, native_query_context(true, 2))
+            .await
+            .remove(0)
+            .unwrap();
+        let plan = output.meta.plan.as_ref().unwrap();
+        let shape = native_plan_shape(plan);
+        assert_eq!(shape.regions_per_scan, vec![3, 3], "{expression}: {plan:?}");
+        let rows = native_result_rows(output).await;
+        let reference = instance
+            .do_promql_query(
+                &PromQuery {
+                    query: expression.replace("dist_repeat_", "dist_repeat_ctl_"),
+                    ..query
+                },
+                native_query_context(false, 2),
+            )
+            .await
+            .remove(0)
+            .unwrap();
+        let expected = native_result_rows(reference).await;
+        assert_eq!(expected.len(), expected_rows);
+        assert_eq!(rows, expected, "{expression}");
+    }
+
     for expression in [
         // The two occurrences read different windows of the one table, so a plan that bound both to
         // one window would answer 1 at every step.
@@ -14677,6 +14719,31 @@ async fn native_duplicate_evidence_keeps_late_grid_point_on_grid() {
         .remove(0)
         .expect("duplicate group is ineligible while the left side is absent");
     let _ = native_result_rows(output).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shared_denominator_keeps_metadata_collisions_visible() {
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_shared_denominator_metadata",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    for name in ["meta_lhs", "meta_rhs"] {
+        execute_all(&instance, &format!(
+            "CREATE TABLE {name} (host STRING, __type__ STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host, __type__)); INSERT INTO {name} VALUES ('k', 'gauge', 0, 2), ('k', 'counter', 0, 3)"), QueryContext::arc()).await;
+    }
+    observer.clear();
+    let message = native_tql_error(
+        &instance,
+        "TQL EVAL (0, 0, '1s') meta_lhs / meta_rhs and meta_rhs > 10",
+        true,
+    )
+    .await;
+    assert!(
+        message.contains("cannot contain metrics with the same labelset"),
+        "{message}"
+    );
+    assert_eq!(observed_series_scans(&observer).len(), 2);
 }
 
 /// A set operator over a two-field table keeps the existing plan, which refuses it: neither
@@ -23977,6 +24044,60 @@ async fn distributed_native_promql_narthex_ratio_window_subtrees_divide_on_front
             .all(|tree| !tree.contains("Map: abs") && !tree.contains("Map: clamp_min")),
         "{expression}: {trees:?}"
     );
+    let mut ctx = QueryContext::with_db_name(Some(db));
+    ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+    ctx.set_extension(QUERY_PARALLELISM_HINT, "4".to_string());
+    let guarded = PromQuery {
+        query: "rate(http_errors_total[5m]) / rate(http_requests_total[5m]) > 0 and rate(http_requests_total[5m]) > 500".to_string(),
+        ..query
+    };
+    let output = instance
+        .do_promql_query(&guarded, Arc::new(ctx))
+        .await
+        .remove(0)
+        .unwrap();
+    let plan = output.meta.plan.as_ref().unwrap();
+    let shape = native_plan_shape(plan);
+    assert_eq!(shape.regions_per_scan, [2, 2], "{plan:?}");
+    let fused = fused_nodes_in_root(plan);
+    assert_eq!(fused.len(), 1);
+    assert_eq!(fused[0].properties().partitioning.partition_count(), 4);
+    let tree = fused_node_tree(&fused[0]);
+    assert_eq!(
+        tree.matches("Input: evaluated samples source=1").count(),
+        2,
+        "{tree}"
+    );
+    let (_, rows) = native_labelled_rows(output).await;
+    assert_eq!(rows.len(), 6);
+    for (i, (ts, tags, value)) in rows.iter().enumerate() {
+        assert_eq!(*ts, 300_000 + i as i64 * 60_000);
+        assert_eq!(tags["instance"], "10.0.0.2");
+        assert_eq!(tags["job"], "web");
+        assert!((value - 8.0 / 700.0).abs() < 1e-9);
+    }
+    // A comparison below a subquery window must not be moved above its average.
+    let mut ctx = QueryContext::with_db_name(Some(db));
+    ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+    let nested = PromQuery {
+        query: "http_errors_total / avg_over_time(http_requests_total[5m:2m]) and avg_over_time((http_requests_total > 300000)[5m:2m]) > 0".to_string(),
+        step: "15s".to_string(),
+        ..guarded
+    };
+    let output = instance
+        .do_promql_query(&nested, Arc::new(ctx))
+        .await
+        .remove(0)
+        .unwrap();
+    let plan = output.meta.plan.as_ref().unwrap();
+    assert_eq!(
+        native_plan_shape(plan).regions_per_scan.len(),
+        3,
+        "{plan:?}"
+    );
+    let (_, rows) = native_labelled_rows(output).await;
+    assert_eq!(rows.first().map(|row| row.0), Some(480_000));
+    assert_eq!(rows.len(), 9);
 }
 
 /// The two grouped `rate`s of the classic error ratio must sum their series per region and match
