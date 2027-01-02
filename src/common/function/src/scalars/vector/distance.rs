@@ -22,14 +22,93 @@ pub const VEC_DOT_PRODUCT: &str = "vec_dot_product";
 
 use std::borrow::Cow;
 use std::fmt::Display;
+use std::sync::Arc;
 
 use datafusion::logical_expr::ColumnarValue;
-use datafusion_common::ScalarValue;
+use datafusion_common::{DataFusionError, Result, ScalarValue, utils};
 use datafusion_expr::{ScalarFunctionArgs, Signature};
+use datatypes::arrow::array::{
+    Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, Float32Builder, new_empty_array,
+};
 use datatypes::arrow::datatypes::DataType;
 
 use crate::function::Function;
 use crate::helper;
+use crate::scalars::vector::ensure_same_length;
+use crate::scalars::vector::impl_conv::{as_veclit, binlit_as_veclit};
+
+/// A vector literal is decoded once. Borrow binary rows from Arrow when possible.
+enum DistanceInput<'a> {
+    Scalar(Option<Cow<'a, [f32]>>),
+    Binary(&'a BinaryArray),
+    BinaryView(&'a BinaryViewArray),
+    Other(&'a ArrayRef),
+}
+
+impl<'a> DistanceInput<'a> {
+    fn new(value: &'a ColumnarValue) -> Result<Self> {
+        Ok(match value {
+            ColumnarValue::Scalar(value) => Self::Scalar(as_veclit(value)?),
+            ColumnarValue::Array(array) => match array.data_type() {
+                DataType::Binary => Self::Binary(array.as_binary::<i32>()),
+                DataType::BinaryView => Self::BinaryView(array.as_binary_view()),
+                _ => Self::Other(array),
+            },
+        })
+    }
+
+    fn get(&self, i: usize) -> Result<Option<Cow<'_, [f32]>>> {
+        let bytes = match self {
+            Self::Scalar(v) => return Ok(v.as_deref().map(Cow::Borrowed)),
+            Self::Binary(a) if a.is_valid(i) => a.value(i),
+            Self::BinaryView(a) if a.is_valid(i) => a.value(i),
+            Self::Binary(_) | Self::BinaryView(_) => return Ok(None),
+            Self::Other(a) => {
+                let value = ScalarValue::try_from_array(a, i)?;
+                return Ok(as_veclit(&value)?.map(|v| Cow::Owned(v.into_owned())));
+            }
+        };
+        Ok(Some(binlit_as_veclit(bytes)?))
+    }
+}
+
+fn calculate_distance(
+    name: &str,
+    args: ScalarFunctionArgs,
+    metric: impl Fn(&[f32], &[f32]) -> f32,
+) -> Result<ColumnarValue> {
+    let [lhs, rhs] = utils::take_function_args(name, &args.args)?;
+    let distance = |lhs: Option<&[f32]>, rhs: Option<&[f32]>| {
+        let (Some(a), Some(b)) = (lhs, rhs) else {
+            return Ok(None);
+        };
+        if a.len() != b.len() {
+            return Err(DataFusionError::Execution(format!(
+                "vectors length not match: {name}"
+            )));
+        }
+        Ok(Some(metric(a, b)))
+    };
+    if let (ColumnarValue::Scalar(a), ColumnarValue::Scalar(b)) = (lhs, rhs) {
+        let value = distance(as_veclit(a)?.as_deref(), as_veclit(b)?.as_deref())?;
+        return Ok(ColumnarValue::Scalar(ScalarValue::Float32(value)));
+    }
+
+    let len = ensure_same_length(&[lhs, rhs])?;
+    if len == 0 {
+        return Ok(ColumnarValue::Array(new_empty_array(
+            args.return_field.data_type(),
+        )));
+    }
+    let lhs = DistanceInput::new(lhs)?;
+    let rhs = DistanceInput::new(rhs)?;
+    let mut result = Float32Builder::with_capacity(len);
+    for i in 0..len {
+        // Decode both inputs even when the other is null.
+        result.append_option(distance(lhs.get(i)?.as_deref(), rhs.get(i)?.as_deref())?);
+    }
+    Ok(ColumnarValue::Array(Arc::new(result.finish())))
+}
 
 macro_rules! define_distance_function {
     ($StructName:ident, $display_name:expr, $similarity_method:path) => {
@@ -78,30 +157,7 @@ macro_rules! define_distance_function {
                 &self,
                 args: ScalarFunctionArgs,
             ) -> datafusion_common::Result<ColumnarValue> {
-                let body = |v0: &Option<Cow<[f32]>>,
-                            v1: &Option<Cow<[f32]>>|
-                 -> datafusion_common::Result<ScalarValue> {
-                    let result = if let (Some(v0), Some(v1)) = (v0, v1) {
-                        if v0.len() != v1.len() {
-                            return Err(datafusion_common::DataFusionError::Execution(format!(
-                                "vectors length not match: {}",
-                                self.name()
-                            )));
-                        }
-
-                        let d = $similarity_method(v0, v1);
-                        Some(d)
-                    } else {
-                        None
-                    };
-                    Ok(ScalarValue::Float32(result))
-                };
-
-                let calculator = $crate::scalars::vector::VectorCalculator {
-                    name: self.name(),
-                    func: body,
-                };
-                calculator.invoke_with_vectors(args)
+                calculate_distance(self.name(), args, $similarity_method)
             }
         }
 
@@ -119,14 +175,66 @@ define_distance_function!(DotProductFunction, VEC_DOT_PRODUCT, dot::dot);
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use arrow_schema::Field;
-    use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray, StringViewArray};
+    use datafusion::arrow::array::{Float32Array, StringViewArray};
     use datafusion::arrow::datatypes::Float32Type;
     use datafusion_common::config::ConfigOptions;
 
     use super::*;
+    use crate::scalars::vector::impl_conv::veclit_to_binlit;
+
+    fn dot(lhs: ColumnarValue, rhs: ColumnarValue) -> Result<ColumnarValue> {
+        let number_rows = ensure_same_length(&[&lhs, &rhs])?;
+        DotProductFunction::default().invoke_with_args(ScalarFunctionArgs {
+            args: vec![lhs, rhs],
+            arg_fields: vec![],
+            number_rows,
+            return_field: Arc::new(Field::new("x", DataType::Float32, true)),
+            config_options: Arc::default(),
+        })
+    }
+
+    #[test]
+    fn test_distance_binary_views_and_unaligned_rows() {
+        let bytes = veclit_to_binlit(&[1.0, 2.0, 3.0, 4.0]);
+        // Slicing past a one-byte value leaves the next vector unaligned.
+        let binary = BinaryArray::from(vec![Some(&[0][..]), Some(&bytes), None, Some(&bytes)]);
+        let column = ColumnarValue::Array(Arc::new(binary.slice(1, 3)));
+        let views = BinaryViewArray::from(vec![Some(bytes.as_slice()), Some(&bytes), None]);
+        let other = ColumnarValue::Array(Arc::new(views));
+        let scalar = ColumnarValue::Scalar(ScalarValue::Utf8(Some("[1,2,3,4]".into())));
+
+        for (lhs, rhs) in [
+            (column.clone(), scalar.clone()),
+            (scalar.clone(), column.clone()),
+        ] {
+            let result = dot(lhs, rhs).unwrap().into_array(3).unwrap();
+            assert_eq!(
+                result.as_primitive::<Float32Type>(),
+                &Float32Array::from(vec![Some(30.0), None, Some(30.0)])
+            );
+        }
+        let result = dot(column, other).unwrap().into_array(3).unwrap();
+        assert_eq!(
+            result.as_primitive::<Float32Type>(),
+            &Float32Array::from(vec![Some(30.0), None, None])
+        );
+        assert!(matches!(
+            dot(scalar.clone(), scalar).unwrap(),
+            ColumnarValue::Scalar(ScalarValue::Float32(Some(30.0)))
+        ));
+    }
+
+    #[test]
+    fn test_distance_decodes_invalid_binary_beside_null() {
+        let invalid = ColumnarValue::Array(Arc::new(BinaryViewArray::from(vec![&[1, 2, 3][..]])));
+        let null = ColumnarValue::Scalar(ScalarValue::Binary(None));
+        let err = dot(null, invalid).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Invalid binary length of vector: 3")
+        );
+    }
 
     fn test_invoke(func: &dyn Function, args: &[ArrayRef]) -> datafusion_common::Result<ArrayRef> {
         let number_rows = args[0].len();
