@@ -10273,89 +10273,114 @@ fn a_histogram_function_names_an_emptied_closing_chunk_like_its_kernel() {
     assert_eq!(closing.series.metric.get("__type__"), None);
 }
 
-/// A filter that passes nothing on a series' closing chunk still hands over an empty closing chunk
-/// under the operation's label set.
+/// A series whose every row is filtered out is not handed over, while one the consumer already holds
+/// a part of still closes on a chunk carrying no row.
 #[test]
-fn a_filter_that_passes_nothing_still_closes_the_series() {
+fn a_filter_closes_only_the_series_it_handed_over() {
     let grid = grid(0, 60_000, 3);
     let schema = evaluated_schema(Arc::clone(&grid));
+    let run_filter = |return_bool: bool, chunks: Vec<EvaluatedChunk>| {
+        let tree = NativeTree::try_new(broadcast_right(
+            evaluated_input(Arc::clone(&grid)),
+            0.0,
+            BinaryOp::Gt,
+            return_bool,
+        ))
+        .unwrap();
+        let mut execution = executor(&tree, pool());
+        let mut out = Vec::new();
+        for chunk in chunks {
+            execution.push_evaluated(InputId::new(0), chunk).unwrap();
+            while let Some(chunk) = execution.next_chunk().unwrap() {
+                out.push(chunk);
+            }
+        }
+        out.extend(run(&mut execution));
+        assert_eq!(execution.state().reserved_bytes(), 0);
+        out
+    };
 
-    // A filtering comparison keeps the label set it read, so the closing chunk carries it.
-    let tree = NativeTree::try_new(broadcast_right(
-        evaluated_input(Arc::clone(&grid)),
-        0.0,
-        BinaryOp::Gt,
+    let filtered_out = run_filter(
         false,
+        vec![
+            evaluated_chunk(&schema, 0, vec![-1.0, -2.0], false),
+            evaluated_chunk(&schema, 2, vec![-3.0], true),
+        ],
+    );
+    assert!(filtered_out.is_empty());
+    let missing = run_filter(
+        true,
+        vec![evaluated_chunk_of(
+            &schema,
+            metric(),
+            0,
+            vec![None; 3],
+            true,
+        )],
+    );
+    assert!(missing.is_empty());
+
+    // `requests` passes a row only in its first chunk and still closes; `b`, read right after it,
+    // passes none and is not handed over.
+    let out = run_filter(
+        false,
+        vec![
+            evaluated_chunk(&schema, 0, vec![1.0], false),
+            evaluated_chunk(&schema, 1, vec![-1.0], false),
+            evaluated_chunk(&schema, 2, vec![-2.0], true),
+            evaluated_chunk_of(&schema, named_metric("b", "x"), 0, vec![Some(-3.0)], true),
+        ],
+    );
+    let [first, closing] = out.as_slice() else {
+        panic!("expected two chunks, got {}", out.len());
+    };
+    assert!(!first.is_last);
+    assert_eq!(first.series.time.len(), 1);
+    assert!(closing.is_last);
+    assert_eq!(closing.series.time.len(), 0);
+    assert_eq!(name_of(closing), Some("requests"));
+    assert_eq!(series_start(closing), 3);
+
+    // A `bool` comparison drops the name, and the empty closing chunk carries the dropped one.
+    let out = run_filter(
+        true,
+        vec![
+            evaluated_chunk(&schema, 0, vec![1.0, 2.0], false),
+            evaluated_chunk_of(&schema, metric(), 2, vec![None], true),
+        ],
+    );
+    assert_eq!(out.len(), 2);
+    assert!(out[1].is_last);
+    assert_eq!(out[1].series.time.len(), 0);
+    assert_eq!(name_of(&out[1]), None);
+}
+
+/// At one evaluation point, a series the filter emptied does not claim a place for its group, as in
+/// Prometheus.
+#[test]
+fn a_filtered_out_series_does_not_order_the_groups() {
+    let grid = grid(0, 60_000, 1);
+    let schema = evaluated_schema(Arc::clone(&grid));
+    let tree = NativeTree::try_new(aggregate(
+        broadcast_right(evaluated_input(Arc::clone(&grid)), 0.0, BinaryOp::Gt, false),
+        sum_grouping(Grouping::By(Arc::new(["job".into()]))),
     ))
     .unwrap();
     let mut execution = executor(&tree, pool());
-    execution
-        .push_evaluated(
-            InputId::new(0),
-            evaluated_chunk(&schema, 0, vec![-1.0, -2.0], false),
-        )
-        .unwrap();
-    assert!(
-        execution.next_chunk().unwrap().is_none(),
-        "a chunk that passed nothing and closed nothing has nothing to hand over"
-    );
-    execution
-        .push_evaluated(
-            InputId::new(0),
-            evaluated_chunk(&schema, 2, vec![-3.0], true),
-        )
-        .unwrap();
-    let out = run(&mut execution);
-    assert_eq!(
-        out.len(),
-        1,
-        "the closing chunk is handed over even though it holds no value"
-    );
-    assert!(out[0].is_last, "the empty chunk closes the series");
-    assert_eq!(
-        out[0].series.time.len(),
-        0,
-        "a filter that passed nothing hands over no row"
-    );
-    assert_eq!(
-        name_of(&out[0]),
-        Some("requests"),
-        "a filter keeps the labels it read, so the closing chunk carries them"
-    );
-    assert_eq!(
-        series_start(&out[0]),
-        3,
-        "the empty chunk closes at the end"
-    );
-
-    // A `bool` comparison drops the name, so its empty closing chunk carries the dropped one.
-    let bool_tree = NativeTree::try_new(broadcast_right(
-        evaluated_input(Arc::clone(&grid)),
-        0.0,
-        BinaryOp::Gt,
-        true,
-    ))
-    .unwrap();
-    let mut execution = executor(&bool_tree, pool());
-    execution
-        .push_evaluated(
-            InputId::new(0),
-            evaluated_chunk_of(&schema, metric(), 0, vec![None; 3], true),
-        )
-        .unwrap();
-    let out = run(&mut execution);
-    assert_eq!(
-        out.len(),
-        1,
-        "the closing chunk of an all-missing input arrives"
-    );
-    assert!(out[0].is_last);
-    assert_eq!(out[0].series.time.len(), 0);
-    assert!(
-        name_of(&out[0]).is_none(),
-        "a bool comparison drops the metric name, and the empty closing chunk carries that"
-    );
-    assert_eq!(execution.state().reserved_bytes(), 0);
+    for (name, job, value) in [("a", "x", -1.0), ("b", "y", 1.0), ("c", "x", 2.0)] {
+        execution
+            .push_evaluated(
+                InputId::new(0),
+                evaluated_chunk_of(&schema, named_metric(name, job), 0, vec![Some(value)], true),
+            )
+            .unwrap();
+    }
+    let out = execution.finish().unwrap();
+    let jobs: Vec<_> = out
+        .iter()
+        .map(|chunk| chunk.series.metric.get("job"))
+        .collect();
+    assert_eq!(jobs, [Some("y"), Some("x")]);
 }
 
 /// A broadcast reserves the chunk in hand, not the vector: its peak is the same for one chunk and
@@ -10916,7 +10941,7 @@ fn a_literal_arithmetic_over_a_name_dropping_window_keeps_the_positions_it_reads
 }
 
 /// Literal arithmetic above a collecting, name-dropping window passes on every position of the
-/// window's flush, including the empty closing chunk of a tag set that holds no value.
+/// window's flush, and not the tag set that holds no value.
 #[test]
 fn a_literal_arithmetic_over_a_collecting_window_hands_on_its_flush() {
     let grid = grid(0, 60_000, 4);
@@ -10989,13 +11014,13 @@ fn a_literal_arithmetic_over_a_collecting_window_hands_on_its_flush() {
     assert!(out.iter().all(|chunk| name_of(chunk).is_none()));
     assert!(
         out.iter()
-            .any(|chunk| chunk.is_last && chunk.series.time.is_empty()),
-        "the tag set the flush answered empty did not close on a chunk carrying no row"
+            .all(|chunk| chunk.series.metric.get("job") == Some("x")),
+        "the tag set the flush answered empty was handed on"
     );
     assert_eq!(
         out.iter().filter(|chunk| chunk.is_last).count(),
-        2,
-        "each series the flush answered closes once"
+        1,
+        "the series holding values closes once"
     );
     assert_eq!(execution.state().reserved_bytes(), 0);
     assert_eq!(pool.reserved(), 0);
