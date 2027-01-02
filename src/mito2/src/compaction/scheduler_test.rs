@@ -940,6 +940,7 @@ async fn test_ddl_fence_prevents_repeated_regular_followups() {
         sender: OptionOutputTx::from(ddl_tx),
         request: crate::request::DdlRequest::EnterStaging(
             store_api::region_request::EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive:
                     store_api::region_request::StagingPartitionDirective::RejectAllWrites,
             },
@@ -1257,6 +1258,7 @@ async fn test_pick_result_local_submission_failure_releases_and_notifies_once() 
 #[case::truncate(DdlRequest::Truncate(RegionTruncateRequest::All), false)]
 #[case::pause_then_truncate(DdlRequest::Truncate(RegionTruncateRequest::All), true)]
 #[case::enter_staging(DdlRequest::EnterStaging(EnterStagingRequest {
+    requirements: store_api::region_request::RegionRequirements::empty(),
     partition_directive: StagingPartitionDirective::RejectAllWrites,
 }), false)]
 #[tokio::test]
@@ -1848,6 +1850,7 @@ mod remote_units {
         scheduler
             .try_cancel_and_add_ddl(id, reply.into(), (), |_| {
                 DdlRequest::EnterStaging(store_api::region_request::EnterStagingRequest {
+                    requirements: store_api::region_request::RegionRequirements::empty(),
                     partition_directive:
                         store_api::region_request::StagingPartitionDirective::RejectAllWrites,
                 })
@@ -3016,6 +3019,7 @@ async fn test_add_ddl_request_to_pending() {
         sender: OptionOutputTx::from(output_tx),
         request: crate::request::DdlRequest::EnterStaging(
             store_api::region_request::EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive:
                     store_api::region_request::StagingPartitionDirective::RejectAllWrites,
             },
@@ -3222,6 +3226,7 @@ async fn test_pending_ddl_fences_later_compaction_triggers() {
         sender: OptionOutputTx::from(ddl_tx),
         request: crate::request::DdlRequest::EnterStaging(
             store_api::region_request::EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive:
                     store_api::region_request::StagingPartitionDirective::RejectAllWrites,
             },
@@ -3343,6 +3348,7 @@ async fn test_try_cancel_and_add_ddl_returns_request_when_not_running() {
         scheduler.try_cancel_and_add_ddl(region_id, OptionOutputTx::from(ddl_tx), 42_u64, |_| {
             crate::request::DdlRequest::EnterStaging(
                 store_api::region_request::EnterStagingRequest {
+                    requirements: store_api::region_request::RegionRequirements::empty(),
                     partition_directive:
                         store_api::region_request::StagingPartitionDirective::RejectAllWrites,
                 },
@@ -3375,6 +3381,7 @@ async fn test_try_cancel_and_add_ddl_cancels_and_queues_atomically() {
         scheduler.try_cancel_and_add_ddl(region_id, OptionOutputTx::from(ddl_tx), (), |_| {
             crate::request::DdlRequest::EnterStaging(
                 store_api::region_request::EnterStagingRequest {
+                    requirements: store_api::region_request::RegionRequirements::empty(),
                     partition_directive:
                         store_api::region_request::StagingPartitionDirective::RejectAllWrites,
                 },
@@ -3416,6 +3423,7 @@ async fn test_on_compaction_cancelled_returns_pending_ddl_requests() {
         sender: OptionOutputTx::from(output_tx),
         request: crate::request::DdlRequest::EnterStaging(
             store_api::region_request::EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive:
                     store_api::region_request::StagingPartitionDirective::RejectAllWrites,
             },
@@ -3465,6 +3473,7 @@ async fn test_on_compaction_cancelled_prioritizes_pending_ddls_over_pending_comp
         sender: OptionOutputTx::from(output_tx),
         request: crate::request::DdlRequest::EnterStaging(
             store_api::region_request::EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive:
                     store_api::region_request::StagingPartitionDirective::RejectAllWrites,
             },
@@ -3502,6 +3511,7 @@ async fn test_pending_ddl_request_failed_on_compaction_failed() {
         sender: OptionOutputTx::from(output_tx),
         request: crate::request::DdlRequest::EnterStaging(
             store_api::region_request::EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive:
                     store_api::region_request::StagingPartitionDirective::RejectAllWrites,
             },
@@ -3537,6 +3547,7 @@ async fn test_pending_ddl_request_failed_on_region_closed() {
         sender: OptionOutputTx::from(output_tx),
         request: crate::request::DdlRequest::EnterStaging(
             store_api::region_request::EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive:
                     store_api::region_request::StagingPartitionDirective::RejectAllWrites,
             },
@@ -3571,6 +3582,7 @@ async fn test_pending_ddl_request_failed_on_region_dropped() {
         sender: OptionOutputTx::from(output_tx),
         request: crate::request::DdlRequest::EnterStaging(
             store_api::region_request::EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive:
                     store_api::region_request::StagingPartitionDirective::RejectAllWrites,
             },
@@ -3605,6 +3617,7 @@ async fn test_pending_ddl_request_failed_on_region_truncated() {
         sender: OptionOutputTx::from(output_tx),
         request: crate::request::DdlRequest::EnterStaging(
             store_api::region_request::EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive:
                     store_api::region_request::StagingPartitionDirective::RejectAllWrites,
             },
@@ -3653,6 +3666,7 @@ async fn test_on_compaction_finished_returns_pending_ddl_requests(
         sender: OptionOutputTx::from(output_tx),
         request: crate::request::DdlRequest::EnterStaging(
             store_api::region_request::EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive:
                     store_api::region_request::StagingPartitionDirective::RejectAllWrites,
             },
@@ -3702,6 +3716,7 @@ async fn test_planning_terminal_prioritizes_pending_ddl_over_automatic_followup(
         scheduler.try_cancel_and_add_ddl(region_id, OptionOutputTx::from(ddl_tx), (), |_| {
             crate::request::DdlRequest::EnterStaging(
                 store_api::region_request::EnterStagingRequest {
+                    requirements: store_api::region_request::RegionRequirements::empty(),
                     partition_directive:
                         store_api::region_request::StagingPartitionDirective::RejectAllWrites,
                 },
@@ -3754,6 +3769,7 @@ async fn test_on_compaction_finished_dispatches_pending_ddl_before_chained_regul
         sender: OptionOutputTx::from(ddl_tx),
         request: crate::request::DdlRequest::EnterStaging(
             store_api::region_request::EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive:
                     store_api::region_request::StagingPartitionDirective::RejectAllWrites,
             },
@@ -3832,6 +3848,7 @@ async fn test_on_compaction_finished_ddl_bypasses_failing_manual_scheduler() {
         sender: OptionOutputTx::from(ddl_tx),
         request: crate::request::DdlRequest::EnterStaging(
             store_api::region_request::EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive:
                     store_api::region_request::StagingPartitionDirective::RejectAllWrites,
             },
@@ -4852,6 +4869,7 @@ async fn test_cancel_compaction_task_keeps_ddl_priority(#[case] task_first: bool
                 region_id,
                 ddl_tx.into(),
                 store_api::region_request::EnterStagingRequest {
+                    requirements: store_api::region_request::RegionRequirements::empty(),
                     partition_directive:
                         store_api::region_request::StagingPartitionDirective::RejectAllWrites,
                 },

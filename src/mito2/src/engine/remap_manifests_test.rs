@@ -31,7 +31,8 @@ use store_api::region_engine::{
     RegionEngine, RegionRole, RemapManifestsRequest, SettableRegionRoleState, SplitPhase,
 };
 use store_api::region_request::{
-    EnterStagingRequest, RegionFlushRequest, RegionRequest, StagingPartitionDirective,
+    EnterStagingRequest, RegionFlushRequest, RegionRequest, RegionRequirements,
+    StagingPartitionDirective,
 };
 use store_api::storage::{FileId, RegionId};
 
@@ -327,6 +328,7 @@ async fn test_split_reuses_only_current_committed_manifest() {
             source,
             RegionRequest::EnterStaging(EnterStagingRequest {
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(left),
+                requirements: RegionRequirements::empty(),
             }),
         )
         .await
@@ -458,6 +460,7 @@ async fn test_merge_replay_cannot_overwrite_new_staging_session(#[case] direct: 
                     source,
                     RegionRequest::EnterStaging(EnterStagingRequest {
                         partition_directive: StagingPartitionDirective::RejectAllWrites,
+                        requirements: RegionRequirements::empty(),
                     }),
                 )
                 .await
@@ -565,6 +568,7 @@ async fn test_remap_replays_lost_response_before_later_commit() {
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(expr.clone()),
+                requirements: RegionRequirements::empty(),
             }),
         )
         .await
@@ -839,6 +843,7 @@ async fn assert_one_staged_file_per_target(region: &MitoRegionRef) {
 async fn enter_staging(engine: &MitoEngine, partition_directive: StagingPartitionDirective) {
     let request = EnterStagingRequest {
         partition_directive,
+        requirements: RegionRequirements::empty(),
     };
     engine
         .handle_request(SPLIT_SOURCE, RegionRequest::EnterStaging(request))
@@ -1619,6 +1624,7 @@ async fn test_remap_reads_committed_manifest_during_staged_edit(#[case] editing:
             source,
             RegionRequest::EnterStaging(EnterStagingRequest {
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(left),
+                requirements: RegionRequirements::empty(),
             }),
         )
         .await

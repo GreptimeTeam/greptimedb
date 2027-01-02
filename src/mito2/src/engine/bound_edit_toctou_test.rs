@@ -19,7 +19,9 @@ use std::time::Duration;
 use datatypes::value::Value;
 use partition::expr::{PartitionExpr, col};
 use store_api::region_engine::{RegionEngine, RegionRole};
-use store_api::region_request::{EnterStagingRequest, RegionRequest, StagingPartitionDirective};
+use store_api::region_request::{
+    EnterStagingRequest, RegionRequest, RegionRequirements, StagingPartitionDirective,
+};
 use store_api::storage::{FileId, RegionId};
 use tokio::sync::oneshot;
 
@@ -58,6 +60,7 @@ async fn create_staging_region(engine: &MitoEngine, region_id: RegionId) -> Stri
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                     partition_expr.clone(),
                 ),
+                requirements: RegionRequirements::empty(),
             }),
         )
         .await

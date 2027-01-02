@@ -21,6 +21,7 @@ use store_api::storage::RegionId;
 
 use crate::error::{RegionNotFoundSnafu, StagingPartitionExprMismatchSnafu};
 use crate::flush::FlushReason;
+use crate::region::opener::ensure_object_store_requirements;
 use crate::region::{MitoRegionRef, RegionAction, StagingPartitionInfo, StagingReentry};
 use crate::request::{
     BackgroundNotify, DdlRequest, EnterStagingResult, OptionOutputTx, SenderDdlRequest,
@@ -32,9 +33,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     pub(crate) async fn handle_enter_staging_request(
         &mut self,
         region_id: RegionId,
-        partition_directive: StagingPartitionDirective,
+        request: EnterStagingRequest,
         sender: OptionOutputTx,
     ) {
+        let EnterStagingRequest {
+            partition_directive,
+            requirements,
+        } = request;
         let region = match self.get_region_for_action(region_id, RegionAction::EnterStaging) {
             Ok(region) => region,
             Err(error) => {
@@ -42,6 +47,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return;
             }
         };
+
+        if let Err(e) = ensure_object_store_requirements(
+            region_id,
+            region.access_layer.object_store(),
+            requirements,
+        ) {
+            sender.send(Err(e));
+            return;
+        }
 
         match region.state_control().reenter_staging(&partition_directive) {
             StagingReentry::Refreshed => {
@@ -80,6 +94,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 sender,
                 request: DdlRequest::EnterStaging(EnterStagingRequest {
                     partition_directive,
+                    requirements,
                 }),
             });
             return;
@@ -112,6 +127,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 sender,
                 request: DdlRequest::EnterStaging(EnterStagingRequest {
                     partition_directive: partition_directive.clone(),
+                    requirements,
                 }),
             });
 

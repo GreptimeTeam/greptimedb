@@ -2208,6 +2208,7 @@ mod tests {
             .handle_request(
                 physical_region_id,
                 RegionRequest::EnterStaging(EnterStagingRequest {
+                    requirements: store_api::region_request::RegionRequirements::empty(),
                     partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                         partition_expr.clone(),
                     ),
