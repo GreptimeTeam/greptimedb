@@ -52,6 +52,7 @@ use crate::dist_plan::{MergeScanLogicalPlan, RemoteDynFilterProducerId};
 use crate::metrics::PUSH_DOWN_FALLBACK_ERRORS_TOTAL;
 use crate::optimizer::expr_depth;
 use crate::optimizer::infer_aggregate_input_bounds::InferAggregateInputBoundsRule;
+use crate::optimizer::infer_join_time_bounds::InferJoinTimeBoundsRule;
 use crate::options::ScheduledTimeExtension;
 use crate::promql::planner::native::regional_binary_pair;
 use crate::query_engine::DefaultSerializer;
@@ -234,6 +235,7 @@ fn pre_merge_scan_optimizer() -> Optimizer {
         Arc::new(FilterNullJoinKeys::default()),
         Arc::new(InferAggregateInputBoundsRule),
         Arc::new(PushDownFilter::new()),
+        Arc::new(InferJoinTimeBoundsRule),
         Arc::new(SimplifyExpressions::new()),
     ])
 }
