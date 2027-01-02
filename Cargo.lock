@@ -2580,6 +2580,7 @@ dependencies = [
  "pprof",
  "snafu 0.8.6",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2702,6 +2703,7 @@ dependencies = [
  "clap",
  "common-error",
  "common-macro",
+ "common-pprof",
  "common-telemetry",
  "futures",
  "lazy_static",
@@ -5525,7 +5527,6 @@ dependencies = [
  "common-memory-manager",
  "common-meta",
  "common-options",
- "common-pprof",
  "common-query",
  "common-recordbatch",
  "common-runtime",
@@ -11097,7 +11098,7 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 [[package]]
 name = "pprof"
 version = "0.15.0"
-source = "git+https://github.com/GreptimeTeam/pprof-rs?rev=8c5156c4e43534da67da30f512f7c9169e5af1b1#8c5156c4e43534da67da30f512f7c9169e5af1b1"
+source = "git+https://github.com/GreptimeTeam/pprof-rs?rev=a62a2a2e2e1ce9f13bcb7c14f9f90fbaf148cdf5#a62a2a2e2e1ce9f13bcb7c14f9f90fbaf148cdf5"
 dependencies = [
  "aligned-vec",
  "backtrace",
@@ -11815,6 +11816,7 @@ dependencies = [
  "common-macro",
  "common-meta",
  "common-plugins",
+ "common-pprof",
  "common-procedure",
  "common-query",
  "common-recordbatch",

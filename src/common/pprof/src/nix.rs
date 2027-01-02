@@ -17,7 +17,7 @@ use std::time::Duration;
 use pprof::protos::Message;
 use snafu::ResultExt;
 
-use crate::error::{PprofSnafu, Result};
+use crate::error::{PprofSnafu, ReportJoinSnafu, Result};
 
 /// CPU profiler utility.
 // Inspired by https://github.com/datafuselabs/databend/blob/67f445e83cd4eceda98f6c1c114858929d564029/src/common/base/src/base/profiling.rs
@@ -40,11 +40,20 @@ impl Profiling {
 
     /// Profiles and returns a generated pprof report.
     pub async fn report(&self) -> Result<pprof::Report> {
+        self.capture(true).await
+    }
+
+    async fn capture(&self, _attribute: bool) -> Result<pprof::Report> {
         let builder = pprof::ProfilerGuardBuilder::default().frequency(self.frequency);
-        #[cfg(all(feature = "query-token", target_arch = "x86_64", target_os = "linux"))]
-        // SAFETY: the callback reads one aligned local-exec TLS word, without
-        // initialization, allocation, locking or unwinding in SIGPROF.
-        let builder = if crate::query_attribution_enabled() {
+        #[cfg(feature = "query-token")]
+        let capture = (_attribute && crate::query_attribution_enabled())
+            .then(crate::token::capture::Capture::begin)
+            .transpose()
+            .context(PprofSnafu)?;
+        #[cfg(feature = "query-token")]
+        let builder = if capture.is_some() {
+            // SAFETY: the callback only loads a native, const-initialized TLS atomic without
+            // initialization, allocation, locking or unwinding in SIGPROF.
             unsafe { builder.sample_context("query_id", || crate::token::Token::current().0) }
         } else {
             builder
@@ -59,27 +68,72 @@ impl Profiling {
         let builder = builder.blocklist(&["libc", "libgcc", "pthread", "vdso"]);
         let guard = builder.build().context(PprofSnafu)?;
         tokio::time::sleep(self.duration).await;
-        guard.report().build().context(PprofSnafu)
+        // Symbolizing thousands of stacks can monopolize an RPC worker for
+        // seconds. Keep the guard and its metadata together until resolution.
+        tokio::task::spawn_blocking(move || {
+            let report = guard.report().build().context(PprofSnafu)?;
+            drop(guard);
+            #[cfg(feature = "query-token")]
+            if let Some(capture) = capture {
+                let mut report = report;
+                capture.resolve(&mut report);
+                return Ok(report);
+            }
+            Ok(report)
+        })
+        .await
+        .context(ReportJoinSnafu)?
     }
 
     /// Profiles and returns a generated text.
     pub async fn dump_text(&self) -> Result<String> {
-        let report = self.report().await?;
+        let report = self.capture(false).await?;
         let text = format!("{report:?}");
         Ok(text)
     }
 
     /// Profiles and returns a generated flamegraph.
     pub async fn dump_flamegraph(&self) -> Result<Vec<u8>> {
-        self.dump_view(false, None).await
+        self.dump_view(false, false, None).await
     }
 
-    pub async fn dump_view(&self, by_query: bool, query_id: Option<u64>) -> Result<Vec<u8>> {
+    pub async fn dump_view(
+        &self,
+        by_query: bool,
+        by_plan: bool,
+        query_id: Option<&str>,
+    ) -> Result<Vec<u8>> {
         let mut body: Vec<u8> = Vec::new();
 
         let mut report = self.report().await?;
-        if let Some(id) = query_id {
-            report.data.retain(|k, _| k.sample_context == id);
+        if let Some(labels) = &mut report.context_labels {
+            if let Some(id) = query_id {
+                report.data.retain(|k, _| {
+                    labels.get(&k.sample_context).is_some_and(|fields| {
+                        fields
+                            .iter()
+                            .any(|(key, value)| *key == "query_id" && value == id)
+                    })
+                });
+            }
+            if by_query {
+                for fields in labels.values_mut() {
+                    fields.retain(|(key, _)| {
+                        *key == "query_id" || (by_plan && *key == "physical_plan")
+                    });
+                    // Folded SVG stacks require one line per sample. Preserve
+                    // indentation in the protobuf, collapse line breaks only here.
+                    for (key, value) in fields.iter_mut() {
+                        if *key == "physical_plan" {
+                            *value = value
+                                .trim_end()
+                                .replace(['\r', '\n'], " / ")
+                                .replace(';', "；");
+                        }
+                    }
+                    fields.reverse();
+                }
+            }
         }
         if by_query {
             report.flamegraph_grouped_by_context(&mut body)

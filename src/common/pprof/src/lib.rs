@@ -15,14 +15,16 @@
 #[cfg(unix)]
 pub mod nix;
 
-#[cfg(all(feature = "query-token", target_arch = "x86_64", target_os = "linux"))]
+#[cfg(feature = "query-token")]
 pub mod token;
 
 static QUERY_ATTRIBUTION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-/// Initialize once when the frontend installs its process-wide task tracer.
+/// Initialize once when a query engine installs its process-wide task tracer.
 pub fn init_query_attribution(install: impl FnOnce() -> bool) {
-    QUERY_ATTRIBUTION.get_or_init(install);
+    // Only enable the signal callback with native, preallocated executable TLS.
+    // For example, Darwin can allocate on first TLS access inside SIGPROF.
+    QUERY_ATTRIBUTION.get_or_init(|| cfg!(target_os = "linux") && install());
 }
 
 /// Whether the SQL task tracer is installed in this process.
@@ -51,6 +53,15 @@ pub mod error {
             location: Location,
         },
 
+        #[cfg(unix)]
+        #[snafu(display("Failed to join CPU report generation"))]
+        ReportJoin {
+            #[snafu(source)]
+            error: tokio::task::JoinError,
+            #[snafu(implicit)]
+            location: Location,
+        },
+
         #[snafu(display("Pprof is unsupported on this platform"))]
         Unsupported {
             #[snafu(implicit)]
@@ -64,7 +75,7 @@ pub mod error {
         fn status_code(&self) -> StatusCode {
             match self {
                 #[cfg(unix)]
-                Error::Pprof { .. } => StatusCode::Unexpected,
+                Error::Pprof { .. } | Error::ReportJoin { .. } => StatusCode::Unexpected,
                 Error::Unsupported { .. } => StatusCode::Unsupported,
             }
         }

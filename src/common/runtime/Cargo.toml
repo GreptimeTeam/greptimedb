@@ -11,6 +11,9 @@ path = "src/lib.rs"
 name = "common-runtime-bin"
 path = "src/bin.rs"
 
+[features]
+query-token = ["common-pprof/query-token"]
+
 [lints]
 workspace = true
 
@@ -20,6 +23,7 @@ catio.workspace = true
 clap.workspace = true
 common-error.workspace = true
 common-macro.workspace = true
+common-pprof = { workspace = true, optional = true }
 common-telemetry.workspace = true
 futures.workspace = true
 lazy_static.workspace = true

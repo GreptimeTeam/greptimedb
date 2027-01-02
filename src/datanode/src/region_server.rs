@@ -173,6 +173,8 @@ impl RegionServer {
         concurrent_query_limiter_timeout: Duration,
         flight_compression: FlightCompression,
     ) -> Self {
+        #[cfg(feature = "query-token")]
+        query::query_cpu::init();
         Self {
             inner: Arc::new(RegionServerInner::new(
                 query_engine,
@@ -2504,6 +2506,18 @@ impl RegionServerInner {
     }
 
     pub async fn handle_read(
+        self: &Arc<Self>,
+        request: QueryRequest,
+        query_ctx: QueryContextRef,
+    ) -> Result<SendableRecordBatchStream> {
+        let execute = |ctx| self.execute_region_read(request, ctx);
+        #[cfg(feature = "query-token")]
+        return query::query_cpu::profile_region(query_ctx, execute).await;
+        #[cfg(not(feature = "query-token"))]
+        execute(query_ctx).await
+    }
+
+    async fn execute_region_read(
         self: &Arc<Self>,
         request: QueryRequest,
         query_ctx: QueryContextRef,

@@ -171,14 +171,33 @@ macro_rules! define_spawn {
     };
 }
 
+// Capture at submission, not on the worker's first poll. The submitting
+// statement can finish before a region read starts.
+fn propagate_query_token<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    #[cfg(feature = "query-token")]
+    {
+        let registration = common_pprof::token::Registration::inherit();
+        async move {
+            let Some(registration) = registration else {
+                return future.await;
+            };
+            let mut future = std::pin::pin!(future);
+            std::future::poll_fn(|cx| registration.token().enter(|| future.as_mut().poll(cx))).await
+        }
+    }
+    #[cfg(not(feature = "query-token"))]
+    future
+}
+
 macro_rules! define_scheduled_spawn {
-    ($type: ident, $class: ident) => {
+    ($type: ident, $class: ident $(, $wrap: ident)?) => {
         paste! {
             fn [<spawn_ $type>]<F>(&self, future: F) -> JoinHandle<F::Output>
             where
                 F: Future + Send + 'static,
                 F::Output: Send + 'static,
             {
+                $(let future = $wrap(future);)?
                 match &self.workload_scheduler {
                     Some(scheduler) => scheduler.spawn_in_on(
                         &self.[<$type _handle>],
@@ -208,7 +227,7 @@ impl GlobalRuntimes {
     define_spawn!(global);
     define_spawn!(compact);
     define_spawn!(hb);
-    define_scheduled_spawn!(query, QUERY_TASK_CLASS);
+    define_scheduled_spawn!(query, QUERY_TASK_CLASS, propagate_query_token);
     define_scheduled_spawn!(ingest, WRITE_TASK_CLASS);
 
     fn new(
@@ -711,6 +730,87 @@ mod tests {
         let stats = scheduler.stats();
         assert_eq!(1, stats.classes[&QUERY_TASK_CLASS].polls);
         assert_eq!(1, stats.classes[&WRITE_TASK_CLASS].polls);
+    }
+
+    #[cfg(feature = "query-token")]
+    #[test]
+    fn test_spawn_query_propagates_query_token() {
+        use common_pprof::token::{Registration, Token};
+
+        let runtime = create_runtime("test-query-token", "test-query-token-worker", 1);
+        let runtimes = GlobalRuntimes::new(
+            Some(runtime.clone()),
+            Some(runtime.clone()),
+            Some(runtime.clone()),
+            Some(runtime.clone()),
+            Some(runtime.clone()),
+            None,
+        );
+        let parent = Registration::new(Default::default(), 1);
+        let expected = parent.token();
+        assert_ne!(expected, Token(0));
+
+        let handle = expected.enter(|| {
+            runtimes.spawn_query(async move {
+                assert_eq!(Token::current(), expected);
+                tokio::task::yield_now().await;
+                assert_eq!(Token::current(), expected);
+
+                let nested = spawn_query(async { Token::current() });
+                assert_eq!(nested.await.unwrap(), expected);
+                assert_eq!(Token::current(), expected);
+                tokio::task::yield_now().await;
+                Token::current()
+            })
+        });
+        // The task's inherited registration must keep the token valid even if
+        // the submitting statement finishes first.
+        drop(parent);
+        assert_eq!(expected, runtime.block_on(handle).unwrap());
+
+        // A leaked TLS scope on the single worker would attribute this later
+        // unbound query to the previous statement.
+        let unbound = runtime
+            .block_on(runtimes.spawn_query(async { Token::current() }))
+            .unwrap();
+        assert_eq!(Token(0), unbound);
+    }
+
+    #[cfg(feature = "query-token")]
+    #[test]
+    fn test_scheduled_spawn_query_propagates_query_token() {
+        use common_pprof::token::{Registration, Token};
+
+        let runtime = create_runtime(
+            "test-scheduled-query-token",
+            "test-scheduled-query-token-worker",
+            1,
+        );
+        let scheduler = Scheduler::builder()
+            .max_concurrent_polls(4)
+            .weight(QUERY_TASK_CLASS, 2)
+            .weight(WRITE_TASK_CLASS, 8)
+            .build();
+        let runtimes = GlobalRuntimes::new(
+            Some(runtime.clone()),
+            Some(runtime.clone()),
+            Some(runtime.clone()),
+            Some(runtime.clone()),
+            Some(runtime.clone()),
+            Some(scheduler),
+        );
+        let parent = Registration::new(Default::default(), 1);
+        let expected = parent.token();
+        let handle = expected.enter(|| {
+            runtimes.spawn_query(async move {
+                assert_eq!(Token::current(), expected);
+                tokio::task::yield_now().await;
+                assert_eq!(Token::current(), expected);
+                Token::current()
+            })
+        });
+        assert_eq!(expected, runtime.block_on(handle).unwrap());
+        drop(parent);
     }
 
     #[test]

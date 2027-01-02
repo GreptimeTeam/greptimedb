@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+query-token = ["query/query-token"]
 testing = []
 enterprise = ["metric-engine/enterprise", "mito2/enterprise"]
 

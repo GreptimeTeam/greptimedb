@@ -77,6 +77,8 @@ pub mod constants {
     pub const GREPTIME_OTLP_METRIC_TRANSLATION_STRATEGY_HEADER_NAME: &str =
         "x-greptime-otlp-metric-translation-strategy";
 
+    pub const GREPTIME_QUERY_ID: &str = "x-greptime-query-id";
+
     /// Response header with the hostname of the server that ran the SQL request.
     pub const GREPTIME_DB_HEADER_HOSTNAME: &str = "x-greptime-db-hostname";
 

@@ -42,6 +42,7 @@ pub mod handler {
     #[serde(rename_all = "snake_case")]
     enum GroupBy {
         QueryId,
+        PhysicalPlan,
     }
 
     #[derive(Serialize, Deserialize, Debug)]
@@ -51,7 +52,7 @@ pub mod handler {
         frequency: NonZeroI32,
         output: Output,
         group_by: Option<GroupBy>,
-        query_id: Option<std::num::NonZeroU64>,
+        query_id: Option<uuid::Uuid>,
     }
 
     impl Default for PprofQuery {
@@ -84,7 +85,7 @@ pub mod handler {
         {
             return Ok((
                 StatusCode::NOT_IMPLEMENTED,
-                b"HTTP SQL CPU attribution is disabled".to_vec(),
+                b"HTTP query CPU attribution is disabled".to_vec(),
             ));
         }
         let profiling = Profiling::new(Duration::from_secs(req.seconds), req.frequency.into());
@@ -99,7 +100,11 @@ pub mod handler {
                 let svg = profiling.dump_flamegraph().await.context(DumpPprofSnafu)?;
                 #[cfg(unix)]
                 let svg = profiling
-                    .dump_view(req.group_by.is_some(), req.query_id.map(|v| v.get()))
+                    .dump_view(
+                        req.group_by.is_some(),
+                        matches!(req.group_by, Some(GroupBy::PhysicalPlan)),
+                        req.query_id.map(|v| v.to_string()).as_deref(),
+                    )
                     .await
                     .context(DumpPprofSnafu)?;
                 if svg.is_empty() && req.query_id.is_some() {

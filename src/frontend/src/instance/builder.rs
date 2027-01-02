@@ -480,7 +480,7 @@ impl FrontendBuilder {
             None => None,
         };
 
-        #[cfg(all(feature = "query-token", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(feature = "query-token")]
         super::query_cpu::init();
 
         Ok(Instance {

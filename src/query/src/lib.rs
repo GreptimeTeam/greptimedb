@@ -28,6 +28,8 @@ pub mod physical_wrapper;
 pub mod plan;
 pub mod planner;
 pub mod promql;
+#[cfg(feature = "query-token")]
+pub mod query_cpu;
 pub mod query_engine;
 mod range_select;
 pub mod region_query;

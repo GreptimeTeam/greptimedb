@@ -31,8 +31,6 @@ mod otlp;
 pub mod prom_store;
 mod promql;
 mod promql_rollup_cache;
-#[cfg(all(feature = "query-token", target_os = "linux", target_arch = "x86_64"))]
-mod query_cpu;
 mod query_option_value;
 mod region_query;
 mod schema_selection;
@@ -87,6 +85,8 @@ use promql_parser::util::ExprVisitor;
 use query::QueryEngineRef;
 use query::metrics::OnDone;
 use query::parser::{PromQuery, QueryStatement};
+#[cfg(feature = "query-token")]
+use query::query_cpu;
 use query::query_engine::DescribeResult;
 use query::query_engine::options::{QueryOptions, validate_catalog_and_schema};
 use servers_api::batcher::logical_table::LogicalTablePendingRowsBatcher;
@@ -1169,28 +1169,15 @@ impl Instance {
                         }
                     };
 
-                    let execution = self.query_statement(stmt.clone(), stmt_ctx);
-                    #[cfg(all(
-                        feature = "query-token",
-                        target_os = "linux",
-                        target_arch = "x86_64"
-                    ))]
+                    let execution = |ctx| self.query_statement(stmt.clone(), ctx);
+                    #[cfg(feature = "query-token")]
                     let result = if query_ctx.channel() == Channel::HttpSql {
-                        query_cpu::profile(
-                            query_ctx.remote_query_id(),
-                            results.len() + 1,
-                            execution,
-                        )
-                        .await
+                        query_cpu::profile(stmt_ctx, results.len() + 1, execution).await
                     } else {
-                        execution.await
+                        execution(stmt_ctx).await
                     };
-                    #[cfg(not(all(
-                        feature = "query-token",
-                        target_os = "linux",
-                        target_arch = "x86_64"
-                    )))]
-                    let result = execution.await;
+                    #[cfg(not(feature = "query-token"))]
+                    let result = execution(stmt_ctx).await;
                     match result {
                         Ok(output) => {
                             let output_result =
@@ -2160,30 +2147,8 @@ impl Instance {
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)
     }
-}
 
-#[async_trait]
-impl PrometheusHandler for Instance {
-    async fn query_exemplars(
-        &self,
-        query: servers_api::exemplar::query::Query,
-        ctx: QueryContextRef,
-    ) -> server_error::Result<Vec<servers_api::exemplar::query::Series>> {
-        self.query_exemplars_inner(query, ctx).await
-    }
-
-    #[tracing::instrument(skip_all)]
-    async fn do_query(
-        &self,
-        query: &PromQuery,
-        query_ctx: QueryContextRef,
-    ) -> server_error::Result<Output> {
-        let query = ParsedPromQuery::parse(query.clone(), &query_ctx)?;
-        self.do_query_parsed(query, query_ctx).await
-    }
-
-    #[tracing::instrument(skip_all)]
-    async fn do_query_parsed(
+    async fn execute_parsed_promql(
         &self,
         query: ParsedPromQuery,
         query_ctx: QueryContextRef,
@@ -2310,7 +2275,43 @@ impl PrometheusHandler for Instance {
             other => other,
         };
         let output = Output { data, meta };
-        Ok(interceptor.post_execute(output, query_ctx)?)
+        interceptor.post_execute(output, query_ctx)
+    }
+}
+
+#[async_trait]
+impl PrometheusHandler for Instance {
+    async fn query_exemplars(
+        &self,
+        query: servers_api::exemplar::query::Query,
+        ctx: QueryContextRef,
+    ) -> server_error::Result<Vec<servers_api::exemplar::query::Series>> {
+        self.query_exemplars_inner(query, ctx).await
+    }
+
+    #[tracing::instrument(skip_all)]
+    async fn do_query(
+        &self,
+        query: &PromQuery,
+        query_ctx: QueryContextRef,
+    ) -> server_error::Result<Output> {
+        let query = ParsedPromQuery::parse(query.clone(), &query_ctx)?;
+        self.do_query_parsed(query, query_ctx).await
+    }
+
+    #[tracing::instrument(skip_all)]
+    async fn do_query_parsed(
+        &self,
+        query: ParsedPromQuery,
+        query_ctx: QueryContextRef,
+    ) -> server_error::Result<Output> {
+        #[cfg(feature = "query-token")]
+        // Metric expansion can execute several plans for one PromQL statement.
+        // Each invocation gets its own profile, not a new statement number.
+        return query_cpu::profile(query_ctx, 1, |ctx| self.execute_parsed_promql(query, ctx))
+            .await;
+        #[cfg(not(feature = "query-token"))]
+        self.execute_parsed_promql(query, query_ctx).await
     }
 
     async fn pre_execute_unplanned(
