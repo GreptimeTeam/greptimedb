@@ -120,7 +120,14 @@ impl Default for Set {
 #[derive(Debug, Default)]
 struct OwnerScopes {
     version: u64,
+    /// (Bucket ID, scope ID) pairs, newest bucket first.
     buckets: Vec<(i64, u32)>,
+}
+
+impl OwnerScopes {
+    fn newest_id(&self) -> Option<u32> {
+        self.buckets.first().map(|(_, id)| *id)
+    }
 }
 
 /// Never reuses a scope id, so a stale scope cannot name a live entry.
@@ -130,8 +137,7 @@ struct Registry {
     active: HashSet<u32>,
     /// Active scope IDs that are currently the newest bucket of their owner.
     ///
-    /// Any active scope absent from this set belongs to a previous (`newest - 1`) bucket
-    /// and is preferred for conflict eviction ahead of current-bucket entries.
+    /// Older scopes are preferred for conflict eviction ahead of current-bucket entries.
     newest_active: HashSet<u32>,
     next_id: u32,
     exhausted: bool,
@@ -140,9 +146,8 @@ struct Registry {
 fn sync_owner_newest(
     newest_active: &mut HashSet<u32>,
     prev_newest: Option<u32>,
-    buckets: &[(i64, u32)],
+    next_newest: Option<u32>,
 ) {
-    let next_newest = buckets.first().map(|(_, id)| *id);
     if prev_newest != next_newest {
         if let Some(old_id) = prev_newest {
             newest_active.remove(&old_id);
@@ -354,18 +359,19 @@ impl SeriesIndexCache {
             exhausted,
         } = &mut *registry;
         let entry = owners.entry(owner).or_default();
-        let prev_newest = entry.buckets.first().map(|(_, id)| *id);
+        let prev_newest = entry.newest_id();
         if entry.version != version {
             for (_, id) in entry.buckets.drain(..) {
                 active.remove(&id);
-                newest_active.remove(&id);
             }
             entry.version = version;
         }
         // A newer bucket retires every window two buckets behind it, so a sparse or interrupted
         // writer cannot keep an old window alive by asking for it again.
-        let newest = entry.buckets.iter().map(|(bucket, _)| *bucket).max();
-        let floor = newest.map(|newest| newest.saturating_sub(1));
+        let floor = entry
+            .buckets
+            .first()
+            .map(|(bucket, _)| bucket.saturating_sub(1));
         if let Some(floor) = floor {
             let mut retired = Vec::new();
             entry.buckets.retain(|(bucket, id)| {
@@ -378,7 +384,6 @@ impl SeriesIndexCache {
             });
             for id in retired {
                 active.remove(&id);
-                newest_active.remove(&id);
             }
         }
         if let Some((_, id)) = entry
@@ -386,17 +391,14 @@ impl SeriesIndexCache {
             .iter()
             .find(|(bucket, _)| *bucket == bucket_id)
         {
-            let id = *id;
-            sync_owner_newest(newest_active, prev_newest, &entry.buckets);
             return Some(CacheScope {
                 owner,
                 version,
                 bucket_id,
-                id,
+                id: *id,
             });
         }
         if floor.is_some_and(|floor| bucket_id < floor) {
-            sync_owner_newest(newest_active, prev_newest, &entry.buckets);
             return None;
         }
         let id = *next_id;
@@ -415,11 +417,10 @@ impl SeriesIndexCache {
         while entry.buckets.len() > MAX_ACTIVE_BUCKETS {
             if let Some((_, dropped)) = entry.buckets.pop() {
                 active.remove(&dropped);
-                newest_active.remove(&dropped);
             }
         }
         active.insert(id);
-        sync_owner_newest(newest_active, prev_newest, &entry.buckets);
+        sync_owner_newest(newest_active, prev_newest, entry.newest_id());
         Some(CacheScope {
             owner,
             version,
@@ -437,9 +438,9 @@ impl SeriesIndexCache {
         let Some(entry) = registry.owners.remove(&owner) else {
             return;
         };
+        sync_owner_newest(&mut registry.newest_active, entry.newest_id(), None);
         for (_, id) in entry.buckets {
             registry.active.remove(&id);
-            registry.newest_active.remove(&id);
         }
     }
 
@@ -458,7 +459,7 @@ impl SeriesIndexCache {
         let Some(entry) = owners.get_mut(&owner) else {
             return;
         };
-        let prev_newest = entry.buckets.first().map(|(_, id)| *id);
+        let prev_newest = entry.newest_id();
         let mut dropped = Vec::new();
         entry.buckets.retain(|(bucket, id)| {
             if drop_bucket(*bucket) {
@@ -468,14 +469,12 @@ impl SeriesIndexCache {
                 true
             }
         });
-        let empty = entry.buckets.is_empty();
         for id in dropped {
             active.remove(&id);
-            newest_active.remove(&id);
         }
-        sync_owner_newest(newest_active, prev_newest, &entry.buckets);
+        sync_owner_newest(newest_active, prev_newest, entry.newest_id());
         // An owner without a window holds nothing and must not keep counting against capacity.
-        if empty {
+        if entry.buckets.is_empty() {
             owners.remove(&owner);
         }
     }
