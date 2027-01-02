@@ -354,39 +354,48 @@ impl RegionFlushTrigger {
             return Ok(Vec::new());
         }
 
-        // A transaction limit bounds the batch size when available. Otherwise write one region per request.
+        // Each checkpoint takes a compare and a put of the transaction budget.
         let max_txn_ops = self
             .table_metadata_manager
-            .kv_backend()
-            .txn_capability()
-            .map_or(1, |txn| txn.max_ops.max(1));
-        let batch_size = max_txn_ops.min(regions.len());
+            .max_txn_ops()
+            .context(error::TableMetadataManagerSnafu)?;
+        let batch_size = (max_txn_ops / 2).max(1).min(regions.len());
         debug!(
             "persisting {} region checkpoints for topic '{}', regions: {:?}",
             regions.len(),
             topic,
             regions,
         );
+        let mut written_region_ids = Vec::with_capacity(regions.len());
         for batch in regions.chunks(batch_size) {
-            let batch = batch
+            let values = batch
                 .iter()
-                .map(|(region_id, value)| (TopicRegionKey::new(*region_id, topic), Some(*value)))
+                .map(|(region_id, value)| (TopicRegionKey::new(*region_id, topic), *value))
                 .collect::<Vec<_>>();
-            self.table_metadata_manager
+            // A DROP TABLE may delete a key after `topic_regions` was read. Recreating it would leave
+            // a region without a leader in the topic forever and block WAL pruning of the topic.
+            // A failed batch is skipped; its live regions are retried on the next tick.
+            let written = self
+                .table_metadata_manager
                 .topic_region_manager()
-                .batch_put(&batch)
+                .batch_update_existing(&values)
                 .await
                 .context(error::TableMetadataManagerSnafu)?;
+            if written {
+                written_region_ids.extend(batch.iter().map(|(region_id, _)| *region_id));
+            } else {
+                debug!(
+                    "Skipped persisting region checkpoints for topic '{}' because some topic-region keys no longer exist, regions: {:?}",
+                    topic, batch
+                );
+            }
         }
 
         metrics::METRIC_META_TRIGGERED_REGION_CHECKPOINT_TOTAL
             .with_label_values(&[topic])
-            .inc_by(regions.len() as u64);
+            .inc_by(written_region_ids.len() as u64);
 
-        Ok(regions
-            .into_iter()
-            .map(|(region_id, _)| region_id)
-            .collect())
+        Ok(written_region_ids)
     }
 
     async fn flush_regions_in_topic(
@@ -673,12 +682,14 @@ fn is_recent(timestamp: i64, now: i64, duration: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use common_base::readable_size::ReadableSize;
     use common_meta::instruction::FlushStrategy;
     use common_meta::key::TableMetadataManager;
+    use common_meta::kv_backend::KvBackendRef;
     use common_meta::kv_backend::memory::MemoryKvBackend;
+    use common_meta::kv_backend::test_util::TxnOpLimitKvBackend;
     use common_meta::region_registry::{LeaderRegionManifestInfo, LeaderRegionRegistry};
     use common_meta::sequence::SequenceBuilder;
     use common_meta::stats::topic::TopicStatsRegistry;
@@ -996,23 +1007,22 @@ mod tests {
         assert!(result.is_none());
     }
 
-    #[tokio::test]
-    async fn test_persist_region_checkpoints_returns_written_region_ids() {
-        let kv_backend = Arc::new(MemoryKvBackend::new());
+    fn new_checkpoint_test_trigger() -> (RegionFlushTrigger, TableMetadataManagerRef) {
+        new_checkpoint_test_trigger_with(Arc::new(MemoryKvBackend::new()))
+    }
+
+    fn new_checkpoint_test_trigger_with(
+        kv_backend: KvBackendRef,
+    ) -> (RegionFlushTrigger, TableMetadataManagerRef) {
         let table_metadata_manager = Arc::new(TableMetadataManager::new(kv_backend.clone()));
-        let leader_region_registry = Arc::new(LeaderRegionRegistry::new());
-        let topic_stats_registry = Arc::new(TopicStatsRegistry::default());
-        let mailbox_sequence = SequenceBuilder::new(
-            "test_persist_region_checkpoints_returns_written_region_ids",
-            kv_backend,
-        )
-        .build();
+        let mailbox_sequence =
+            SequenceBuilder::new("test_persist_region_checkpoints", kv_backend).build();
         let mailbox_ctx = MailboxContext::new(mailbox_sequence);
 
         let (trigger, _ticker) = RegionFlushTrigger::new(
             table_metadata_manager.clone(),
-            leader_region_registry,
-            topic_stats_registry,
+            Arc::new(LeaderRegionRegistry::new()),
+            Arc::new(TopicStatsRegistry::default()),
             mailbox_ctx.mailbox().clone(),
             "127.0.0.1:3002".to_string(),
             ReadableSize(1),
@@ -1020,9 +1030,56 @@ mod tests {
             DEFAULT_REGION_FLUSH_TRIGGER_INTERVAL,
             DEFAULT_PERIODIC_CHECKPOINT_PERSIST_INTERVAL,
         );
+        (trigger, table_metadata_manager)
+    }
 
+    #[tokio::test]
+    async fn test_persist_region_checkpoints_fits_transaction_budget() {
+        let kv_backend = Arc::new(TxnOpLimitKvBackend {
+            inner: Arc::new(MemoryKvBackend::new()),
+            max_txn_ops: 4,
+            txn_op_counts: Mutex::new(Vec::new()),
+        });
+        let (trigger, table_metadata_manager) =
+            new_checkpoint_test_trigger_with(kv_backend.clone());
+        let topic = "test_topic";
+        let regions = (1..=3).map(|n| region_id(1, n)).collect::<Vec<_>>();
+        for region in &regions {
+            table_metadata_manager
+                .topic_region_manager()
+                .put(TopicRegionKey::new(*region, topic))
+                .await
+                .unwrap();
+        }
+        let topic_regions = regions
+            .iter()
+            .map(|region| (*region, TopicRegionValue::new(None)))
+            .collect::<HashMap<_, _>>();
+        let leader_regions = regions
+            .iter()
+            .map(|region| (*region, mito_leader_region(100)))
+            .collect::<HashMap<_, _>>();
+        kv_backend.txn_op_counts.lock().unwrap().clear();
+
+        let written_region_ids = trigger
+            .persist_region_checkpoints(topic, &regions, &topic_regions, &leader_regions)
+            .await
+            .unwrap();
+
+        assert_eq!(written_region_ids.len(), regions.len());
+        assert_eq!(*kv_backend.txn_op_counts.lock().unwrap(), vec![4, 2]);
+    }
+
+    #[tokio::test]
+    async fn test_persist_region_checkpoints_returns_written_region_ids() {
+        let (trigger, table_metadata_manager) = new_checkpoint_test_trigger();
         let topic = "test_topic";
         let region_to_write = region_id(1, 1);
+        table_metadata_manager
+            .topic_region_manager()
+            .put(TopicRegionKey::new(region_to_write, topic))
+            .await
+            .unwrap();
         let region_already_persisted = region_id(1, 2);
         let region_without_leader = region_id(1, 3);
         let topic_regions = HashMap::from([
@@ -1066,6 +1123,47 @@ mod tests {
             .await
             .unwrap();
         assert!(skipped.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_persist_region_checkpoints_does_not_recreate_dropped_keys() {
+        let (trigger, table_metadata_manager) = new_checkpoint_test_trigger();
+        let topic = "test_topic";
+        let live_region = region_id(1, 1);
+        let dropped_region = region_id(2, 1);
+        table_metadata_manager
+            .topic_region_manager()
+            .put(TopicRegionKey::new(live_region, topic))
+            .await
+            .unwrap();
+        // Both regions were read from KV before a DROP TABLE deleted `dropped_region`'s key.
+        let topic_regions = HashMap::from([
+            (live_region, TopicRegionValue::new(None)),
+            (dropped_region, TopicRegionValue::new(None)),
+        ]);
+        let leader_regions = HashMap::from([
+            (live_region, mito_leader_region(100)),
+            (dropped_region, mito_leader_region(100)),
+        ]);
+
+        let written_region_ids = trigger
+            .persist_region_checkpoints(
+                topic,
+                &[live_region, dropped_region],
+                &topic_regions,
+                &leader_regions,
+            )
+            .await
+            .unwrap();
+
+        assert!(written_region_ids.is_empty());
+        let regions = table_metadata_manager
+            .topic_region_manager()
+            .regions(topic)
+            .await
+            .unwrap();
+        assert_eq!(regions.len(), 1);
+        assert!(regions[&live_region].checkpoint.is_none());
     }
 
     #[tokio::test]
