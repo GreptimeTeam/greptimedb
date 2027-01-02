@@ -13,20 +13,51 @@
 // limitations under the License.
 
 use common_error::ext::RetryHint;
+use common_error::status_code::StatusCode;
+
+/// Returns whether an rskafka client error represents a transient transport, timeout or broker failure.
+fn is_transient_rskafka_error(error: &rskafka::client::error::Error) -> bool {
+    use rskafka::ConnectionError;
+    use rskafka::client::error::{Error, ProtocolError, RequestError};
+
+    matches!(
+        error,
+        Error::RetryFailed(_)
+            | Error::Timeout
+            | Error::Request(RequestError::IO(_))
+            | Error::Connection(ConnectionError::RetryFailed(_))
+            | Error::Connection(ConnectionError::Transport { .. })
+            | Error::Connection(ConnectionError::Metadata(RequestError::IO(_)))
+            | Error::ServerError {
+                protocol_error: ProtocolError::NotEnoughReplicas
+                    | ProtocolError::NotEnoughReplicasAfterAppend
+                    | ProtocolError::RequestTimedOut
+                    | ProtocolError::NetworkException
+                    | ProtocolError::KafkaStorageError,
+                ..
+            }
+    )
+}
 
 /// Maps an rskafka client error to a conservative retry hint.
 ///
 /// rskafka already retries most transient Kafka/network errors internally. This helper only
-/// marks errors retryable when rskafka has exhausted its own retry loop or returns an explicit
-/// client timeout.
+/// marks errors retryable for transient transport failures, exhausted retry loops, explicit
+/// client timeouts, or transient broker errors that rskafka does not retry.
 pub fn rskafka_client_error_to_retry_hint(error: &rskafka::client::error::Error) -> RetryHint {
-    use rskafka::client::error::Error;
+    if is_transient_rskafka_error(error) {
+        RetryHint::Retryable
+    } else {
+        RetryHint::NonRetryable
+    }
+}
 
-    match error {
-        Error::RetryFailed(_)
-        | Error::Timeout
-        | Error::Connection(rskafka::ConnectionError::RetryFailed(_)) => RetryHint::Retryable,
-        _ => RetryHint::NonRetryable,
+/// Maps an rskafka client error to a status code consistent with [`rskafka_client_error_to_retry_hint`].
+pub fn rskafka_client_error_to_status_code(error: &rskafka::client::error::Error) -> StatusCode {
+    if is_transient_rskafka_error(error) {
+        StatusCode::StorageUnavailable
+    } else {
+        StatusCode::Internal
     }
 }
 
@@ -79,18 +110,30 @@ mod tests {
     }
 
     #[test]
-    fn test_raw_protocol_error_hint_is_non_retryable() {
-        let err = KafkaClientError::ServerError {
-            protocol_error: ProtocolError::NetworkException,
-            error_message: None,
-            request: RequestContext::Topic("test_topic".to_string()),
-            response: None,
-            is_virtual: false,
-        };
+    fn test_protocol_error_hint() {
+        for (protocol_error, expected) in [
+            (ProtocolError::NotEnoughReplicas, RetryHint::Retryable),
+            (
+                ProtocolError::NotEnoughReplicasAfterAppend,
+                RetryHint::Retryable,
+            ),
+            (ProtocolError::RequestTimedOut, RetryHint::Retryable),
+            (ProtocolError::NetworkException, RetryHint::Retryable),
+            (ProtocolError::KafkaStorageError, RetryHint::Retryable),
+            (
+                ProtocolError::TopicAuthorizationFailed,
+                RetryHint::NonRetryable,
+            ),
+        ] {
+            let err = KafkaClientError::ServerError {
+                protocol_error,
+                error_message: None,
+                request: RequestContext::Topic("test_topic".to_string()),
+                response: None,
+                is_virtual: false,
+            };
 
-        assert_eq!(
-            rskafka_client_error_to_retry_hint(&err),
-            RetryHint::NonRetryable
-        );
+            assert_eq!(rskafka_client_error_to_retry_hint(&err), expected);
+        }
     }
 }

@@ -57,7 +57,7 @@ use crate::http::memory_limit::BodyMemoryAccounting;
 use crate::prom_remote_write::decode::PromSeriesProcessor;
 use crate::prom_remote_write::validation::PromValidationMode;
 use crate::prom_remote_write::{
-    self, REMOTE_WRITE_V1_VERSION, REMOTE_WRITE_V2_VERSION, decode_remote_write_request,
+    REMOTE_WRITE_V1_VERSION, REMOTE_WRITE_V2_VERSION, decode_remote_write_request,
     decode_remote_write_v2,
 };
 use crate::prom_store::{MAX_DECOMPRESSED_REQUEST_SIZE, snappy_decompress_limited};
@@ -370,11 +370,7 @@ async fn ingest_remote_write_v1_inner(
                 })
                 .map_err(no_progress)?
         } else {
-            memory_limiter
-                .acquire(bytes)
-                .await
-                .map_err(prom_remote_write::map_memory_acquire_timeout)
-                .map_err(no_progress)?
+            memory_limiter.acquire(bytes).await.map_err(no_progress)?
         });
         let mut ctx = query_ctx.fork();
         ctx.set_write_progress(Arc::new(
@@ -2178,7 +2174,7 @@ mod tests {
                     assert!(progress.is_some());
                     assert!(limiter.used_bytes() >= 64 * 1024);
                 } else {
-                    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
                     assert!(progress.is_none());
                 }
                 drop(progress);
@@ -2273,7 +2269,7 @@ mod tests {
             assert_eq!(
                 first.unwrap().status(),
                 match policy {
-                    OnExhaustedPolicy::Wait { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+                    OnExhaustedPolicy::Wait { .. } => StatusCode::SERVICE_UNAVAILABLE,
                     OnExhaustedPolicy::Fail => StatusCode::TOO_MANY_REQUESTS,
                 }
             );
@@ -2414,7 +2410,7 @@ mod tests {
                     assert_eq!(
                         response.status(),
                         if timed_out || fail_fast {
-                            StatusCode::INTERNAL_SERVER_ERROR
+                            StatusCode::SERVICE_UNAVAILABLE
                         } else if rejected {
                             StatusCode::TOO_MANY_REQUESTS
                         } else {
@@ -2501,7 +2497,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert!(handler.progress.lock().unwrap().is_none());
         assert_eq!(limiter.used_bytes(), 0);
     }
@@ -2566,7 +2562,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(started.elapsed(), Duration::ZERO);
         assert_eq!(limiter.used_bytes(), 0);
     }
@@ -2639,7 +2635,7 @@ mod tests {
                         if fits {
                             StatusCode::NO_CONTENT
                         } else {
-                            StatusCode::TOO_MANY_REQUESTS
+                            StatusCode::PAYLOAD_TOO_LARGE
                         },
                         "encoding={encoding}, chunked={chunked}, decoder_quota={decoder_quota}"
                     );

@@ -35,7 +35,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value as JsonValue;
 use servers_api::error::{
-    CollectRecordbatchSnafu, Error, InvalidJaegerQuerySnafu, Result, status_code_to_http_status,
+    CollectRecordbatchSnafu, Error, InvalidJaegerQuerySnafu, Result, error_to_http_status,
 };
 use session::context::{Channel, QueryContext};
 use snafu::{OptionExt, ResultExt};
@@ -703,7 +703,7 @@ fn handle_query_error(
 }
 
 fn error_response(err: Error) -> (HttpStatusCode, axum::Json<JaegerAPIResponse>) {
-    let status = status_code_to_http_status(&err.status_code());
+    let status = error_to_http_status(&err);
     (
         status,
         axum::Json(JaegerAPIResponse {

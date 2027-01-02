@@ -28,7 +28,7 @@ use arrow_flight::{
 use async_trait::async_trait;
 use bytes::{self, Bytes};
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
-use common_error::status_code::{StatusCode, with_error_metadata};
+use common_error::status_code::{StatusCode, status_to_tonic_code, with_error_metadata};
 use common_grpc::flight::do_put::DoPutMetadata;
 use common_grpc::flight::{
     FLOW_EXTENSIONS_METADATA_KEY, FlightDecoder, FlightMessage, SNAPSHOT_SEQS_METADATA_KEY,
@@ -577,9 +577,13 @@ impl Stream for PutRecordBatchRequestStream {
                                         .map_err(|e| {
                                             // Earlier batches may already have been written. Do not
                                             // advertise the whole stream as safe to replay.
+                                            let code = e.status_code();
                                             with_error_metadata(
-                                                Status::resource_exhausted(e.output_msg()),
-                                                e.status_code(),
+                                                Status::new(
+                                                    status_to_tonic_code(code),
+                                                    e.output_msg(),
+                                                ),
+                                                code,
                                                 RetryHint::NonRetryable,
                                             )
                                         }),
@@ -873,6 +877,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(request_ids, vec![0]);
+    }
+
+    #[tokio::test]
+    async fn test_put_stream_memory_rejection_does_not_advise_replay() {
+        use common_memory_manager::OnExhaustedPolicy;
+
+        // Valid JSON with enough trailing whitespace to exceed the entire quota.
+        let mut oversized = br#"{"request_id":1}"#.to_vec();
+        oversized.resize(2048, b' ');
+        for (metadata, grpc_code, code) in [
+            (
+                oversized.as_slice(),
+                Code::InvalidArgument,
+                StatusCode::InvalidArguments,
+            ),
+            (&[][..], Code::ResourceExhausted, StatusCode::RateLimited),
+        ] {
+            let limiter = ServerMemoryLimiter::new(1024, OnExhaustedPolicy::Fail);
+            let _held = limiter.try_acquire(1024).unwrap();
+            let mut stream = PutRecordBatchRequestStream::new(
+                futures::stream::iter(put_flight_data(metadata).into_iter().map(Ok)),
+                "greptime".to_string(),
+                "public".to_string(),
+                Some(limiter),
+            )
+            .await
+            .unwrap();
+            let Some(Err(status)) = stream.next().await else {
+                panic!("expected the batch to be rejected");
+            };
+            assert_flight_rejection(&status, grpc_code, code);
+        }
     }
 
     #[tokio::test]

@@ -476,13 +476,7 @@ impl Instance {
         Box::pin(try_stream! {
             // Process each request in the stream
             while let Some(request_result) = stream.next().await {
-                let request = request_result.map_err(|e| {
-                    if e.metadata().contains_key(GREPTIME_DB_HEADER_ERROR_CODE) {
-                        ExternalSnafu.into_error(BoxedError::new(client::Error::from(e)))
-                    } else {
-                        IncompleteGrpcRequestSnafu { err_msg: format!("Stream error: {e:?}") }.build()
-                    }
-                })?;
+                let request = request_result.map_err(map_flight_stream_error)?;
 
                 // Resolve table and check permissions on first RecordBatch (after schema is received)
                 if !table_checked {
@@ -746,5 +740,88 @@ impl Instance {
             .handle_row_deletes(requests, ctx)
             .await
             .context(TableOperationSnafu)
+    }
+}
+
+fn map_flight_stream_error(e: tonic::Status) -> crate::error::Error {
+    // Only a classified server error can tell us it is safe to retry. A bare
+    // transport failure may arrive after earlier batches were written.
+    if e.metadata().contains_key(GREPTIME_DB_HEADER_ERROR_CODE) {
+        ExternalSnafu.into_error(BoxedError::new(client::Error::from(e)))
+    } else {
+        IncompleteGrpcRequestSnafu {
+            err_msg: format!("Stream error: {e:?}"),
+        }
+        .build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_error::ext::{ErrorExt, RetryHint};
+    use common_error::status_code::StatusCode;
+    use snafu::IntoError;
+
+    use super::map_flight_stream_error;
+
+    #[test]
+    fn test_map_flight_stream_error_does_not_advise_replaying_a_partial_write() {
+        let disconnected = tonic::Status::unavailable("stream interrupted");
+        let err = map_flight_stream_error(disconnected);
+        assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+
+        let status = common_error::status_code::with_error_metadata(
+            tonic::Status::resource_exhausted("memory in use"),
+            StatusCode::RateLimited,
+            RetryHint::NonRetryable,
+        );
+        let err = map_flight_stream_error(status);
+        assert_eq!(err.status_code(), StatusCode::RateLimited);
+        assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+    }
+
+    #[test]
+    fn test_map_flight_stream_error_preserves_client_and_memory_errors() {
+        let missing_descriptor =
+            tonic::Status::failed_precondition("table to put is not found in flight descriptor");
+        let err = map_flight_stream_error(missing_descriptor);
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+
+        let oversized_memory_err = servers_api::error::MemoryLimitExceededSnafu.into_error(
+            common_memory_manager::Error::MemoryLimitExceeded {
+                requested_bytes: 2048,
+                limit_bytes: 1024,
+            },
+        );
+        let status = tonic::Status::from(oversized_memory_err);
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        let err = map_flight_stream_error(status);
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+
+        let contended_memory_err = servers_api::error::MemoryLimitExceededSnafu.into_error(
+            common_memory_manager::Error::MemoryLimitExceeded {
+                requested_bytes: 512,
+                limit_bytes: 1024,
+            },
+        );
+        let err = map_flight_stream_error(tonic::Status::from(contended_memory_err));
+        assert_eq!(err.status_code(), StatusCode::RateLimited);
+        assert_eq!(err.retry_hint(), RetryHint::Retryable);
+
+        let reason =
+            "Error, decoded message length too large: found 2048 bytes, the limit is: 1024 bytes";
+        let err = map_flight_stream_error(tonic::Status::out_of_range(reason));
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+        assert!(err.output_msg().contains(reason));
+
+        let reason =
+            "Error decompressing: size limit, of 1024 bytes, exceeded while decompressing message";
+        let err = map_flight_stream_error(tonic::Status::resource_exhausted(reason));
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+        assert!(err.output_msg().contains(reason));
     }
 }

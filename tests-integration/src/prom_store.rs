@@ -171,7 +171,7 @@ mod tests {
                     .send()
                     .await;
                 if limit == 320 * 1024 && !fits_alone {
-                    assert_eq!(response.status(), 429, "{}", response.text().await);
+                    assert_eq!(response.status(), 413, "{}", response.text().await);
                 } else {
                     assert!(response.status().is_success(), "{}", response.text().await);
                 }
@@ -274,7 +274,7 @@ mod tests {
             if store_exemplars {
                 assert_eq!(
                     response.status(),
-                    429,
+                    413,
                     "enabled storage must reject exemplar expansion over quota: {}",
                     response.text().await
                 );
@@ -474,7 +474,7 @@ mod tests {
                     .send()
                     .await;
                 if reject {
-                    assert_eq!(response.status(), 429, "{path}: {}", response.text().await);
+                    assert_eq!(response.status(), 413, "{path}: {}", response.text().await);
                 } else {
                     assert!(
                         response.status().is_success(),

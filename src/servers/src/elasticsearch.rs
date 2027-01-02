@@ -31,8 +31,7 @@ use pipeline::{
 };
 use serde_json::{Deserializer, Value, json};
 use servers_api::error::{
-    InvalidElasticsearchInputSnafu, ParseJsonSnafu, Result as ServersResult,
-    status_code_to_http_status,
+    InvalidElasticsearchInputSnafu, ParseJsonSnafu, Result as ServersResult, error_to_http_status,
 };
 use session::context::{Channel, QueryContext};
 use snafu::{ResultExt, ensure};
@@ -248,9 +247,7 @@ async fn do_handle_bulk_api(
         }
         // Insert failures come back as `Ok(HttpResponse::Error)`.
         Ok(HttpResponse::Error(resp)) => {
-            let code = common_error::status_code::StatusCode::from_u32(resp.code())
-                .unwrap_or(common_error::status_code::StatusCode::Unknown);
-            return bulk_failure_response(start, code, resp.error());
+            return bulk_failure_response(start, resp.http_status(), resp.error());
         }
         Ok(_) => {}
     }
@@ -323,17 +320,16 @@ fn bulk_error_response(
     start: Instant,
     error: &impl ErrorExt,
 ) -> (StatusCode, HeaderMap, axum::Json<Value>) {
-    bulk_failure_response(start, error.status_code(), &error.output_msg())
+    bulk_failure_response(start, error_to_http_status(error), &error.output_msg())
 }
 
 fn bulk_failure_response(
     start: Instant,
-    code: common_error::status_code::StatusCode,
+    http_status: StatusCode,
     reason: &str,
 ) -> (StatusCode, HeaderMap, axum::Json<Value>) {
     // Elasticsearch clients inspect `items[].create.status`, so report the
     // HTTP status rather than GreptimeDB's internal status code.
-    let http_status = status_code_to_http_status(&code);
     (
         http_status,
         elasticsearch_headers(),
@@ -500,6 +496,19 @@ mod tests {
                 "error": {"type": "illegal_argument_exception", "reason": err.output_msg()}
             })
         );
+    }
+
+    #[test]
+    fn test_bulk_error_response_preserves_retryable_status() {
+        use common_error::ext::RetryHint;
+        use common_error::mock::MockError;
+        use common_error::status_code::StatusCode as ErrorCode;
+
+        let err = MockError::new(ErrorCode::TableNotFound)
+            .with_retry_hint(RetryHint::RetryAfterRouteRefresh);
+        let (status, _, axum::Json(body)) = bulk_error_response(Instant::now(), &err);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["items"][0]["create"]["status"], 503);
     }
 
     #[test]
