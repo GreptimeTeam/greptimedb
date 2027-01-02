@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
+
 use ahash::HashMap;
 use lazy_static::lazy_static;
 use otel_arrow_rust::proto::opentelemetry::metrics::v1::Metric;
@@ -19,7 +21,6 @@ use regex::Regex;
 use session::protocol_ctx::{MetricType, OtlpMetricTranslationStrategy};
 
 const UNDERSCORE: &str = "_";
-const DOUBLE_UNDERSCORE: &str = "__";
 const TOTAL: &str = "total";
 const RATIO: &str = "ratio";
 const PER_PREFIX: &str = "per_";
@@ -89,11 +90,7 @@ pub fn translate_metric_name(
 }
 
 pub fn translate_label_name(name: &str, strategy: OtlpMetricTranslationStrategy) -> String {
-    if strategy.should_escape() {
-        normalize_label_name(name)
-    } else {
-        name.to_string()
-    }
+    translate_label_name_cow(name, strategy).into_owned()
 }
 
 // See https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/145942706622aba5c276ca47f48df438228bfea4/pkg/translator/prometheus/normalize_name.go#L55
@@ -269,21 +266,34 @@ pub(crate) fn clean_unit_name(name: &str) -> String {
 }
 
 // See https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/145942706622aba5c276ca47f48df438228bfea4/pkg/translator/prometheus/normalize_label.go#L27
-pub fn normalize_label_name(name: &str) -> String {
-    if name.is_empty() {
-        return name.to_string();
+pub(super) fn translate_label_name_cow(
+    name: &str,
+    strategy: OtlpMetricTranslationStrategy,
+) -> Cow<'_, str> {
+    if !strategy.should_escape() {
+        return Cow::Borrowed(name);
     }
 
-    let n = NON_ALPHA_NUM_CHAR.replace_all(name, UNDERSCORE);
-    if let Some((_, first)) = n.char_indices().next()
-        && first.is_ascii_digit()
-    {
-        return format!("key_{}", n);
+    // Escape once per Unicode scalar. Prefix rules apply to the escaped name,
+    // so e.g. ".foo" needs "key" but ".-foo" already starts with "__".
+    let escaped = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' });
+    let mut leading = escaped.clone();
+    let prefix = match leading.next() {
+        Some(c) if c.is_ascii_digit() => "key_",
+        Some('_') if leading.next() != Some('_') => "key",
+        _ => "",
+    };
+    // The row writer only needs to own a key when adding a new column.
+    if prefix.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Cow::Borrowed(name);
     }
-    if n.starts_with(UNDERSCORE) && !n.starts_with(DOUBLE_UNDERSCORE) {
-        return format!("key{}", n);
-    }
-    n.to_string()
+
+    let mut normalized = String::with_capacity(prefix.len() + name.len());
+    normalized.push_str(prefix);
+    normalized.extend(escaped);
+    Cow::Owned(normalized)
 }
 
 #[cfg(test)]
@@ -495,6 +505,33 @@ mod tests {
             "service.name"
         );
         assert_eq!(translate_label_name("_foo", NoTranslation), "_foo");
+    }
+
+    #[test]
+    fn test_label_escaping_and_borrowing() {
+        for name in ["", "host", "http_method", "__name__", "label_42"] {
+            assert!(matches!(
+                translate_label_name_cow(name, UnderscoreEscapingWithSuffixes),
+                Cow::Borrowed(key) if key == name
+            ));
+        }
+        for (name, expected) in [
+            ("7host", "key_7host"),
+            ("_", "key_"),
+            (".foo", "key_foo"),
+            (".-foo", "__foo"),
+            ("界2", "key_2"),
+            ("界🙂2", "__2"),
+            ("a.界-b", "a___b"),
+        ] {
+            assert_eq!(
+                translate_label_name(name, UnderscoreEscapingWithSuffixes),
+                expected
+            );
+            assert!(
+                matches!(translate_label_name_cow(name, NoTranslation), Cow::Borrowed(key) if key == name)
+            );
+        }
     }
 
     #[test]

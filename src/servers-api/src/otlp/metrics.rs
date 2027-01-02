@@ -985,9 +985,9 @@ fn write_plain_scalar_attributes(
         let Some(value) = scalar_value_string(attr.value.as_ref()) else {
             continue;
         };
-        let mut key = translate_label_name(&attr.key, strategy);
+        let mut key = translator::translate_label_name_cow(&attr.key, strategy);
         if let Some(prefix) = prefix {
-            key = format!("{prefix}{key}");
+            key = format!("{prefix}{key}").into();
         }
         // OTLP attribute keys may include __name__, but Prometheus metric identity comes from
         // the OTLP metric name. Reject collisions after translation and scope prefixing.
@@ -2332,6 +2332,45 @@ mod tests {
                 .error_message
                 .unwrap_or_default()
                 .contains("attribute set flattened into more than"),
+        );
+    }
+
+    #[test]
+    fn test_scalar_label_prefix_and_collisions() {
+        let mut tables = MultiTableData::default();
+        let gauge = Gauge {
+            data_points: vec![NumberDataPoint {
+                attributes: vec![
+                    keyvalue("http_method", "GET"),
+                    keyvalue("http界method", "POST"),
+                ],
+                time_unix_nano: 100,
+                value: Some(Value::AsInt(1)),
+                ..Default::default()
+            }],
+        };
+        encode_gauge(
+            &mut tables,
+            "requests",
+            &gauge,
+            None,
+            Some(&vec![
+                keyvalue("7zone", "east"),
+                keyvalue("..name..", "scope"),
+            ]),
+            &OtlpMetricCtx::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let (requests, _) = tables.into_row_insert_requests();
+        assert_eq!(tag_values(&requests, "requests", "http_method"), ["POST"]);
+        assert_eq!(
+            tag_values(&requests, "requests", "otel_scope_key_7zone"),
+            ["east"]
+        );
+        assert_eq!(
+            tag_values(&requests, "requests", "otel_scope___name__"),
+            ["scope"]
         );
     }
 
