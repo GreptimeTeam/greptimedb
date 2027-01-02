@@ -402,23 +402,8 @@ impl FormatReader for ColumnarReader {
             // a block with thousands of tags fill it.
             let mut blocks: VecDeque<(JoinHandle<Result<_>>, _, _)> = VecDeque::new();
             loop {
-                while blocks.len() < BLOCK_READ_AHEAD {
-                    if selected.is_empty() {
-                        // Do not hold back a finished block to read another page.
-                        if blocks.front().is_some_and(|(task, _, _)| task.is_finished()) {
-                            break;
-                        }
-                        let Some((area, page)) = leaves.try_next().await? else { break; };
-                        for (i, block) in page.blocks()?.iter().enumerate() {
-                            if matches_range(block.first_id(), block.last_id(), &request)
-                                && matches_statistics(block, &request.filters)
-                            {
-                                selected.push_back((area.clone(), page.clone(), i));
-                            }
-                        }
-                        continue;
-                    }
-                    // The next block is always read. Those after it need a permit.
+                'fill: while blocks.len() < BLOCK_READ_AHEAD {
+                    // The next block is always read. Those after it, and their pages, need a permit.
                     let permit = if blocks.is_empty() {
                         None
                     } else {
@@ -427,6 +412,20 @@ impl FormatReader for ColumnarReader {
                             Err(_) => break,
                         }
                     };
+                    while selected.is_empty() {
+                        // Do not hold back a finished block to read another page.
+                        if blocks.front().is_some_and(|(task, _, _)| task.is_finished()) {
+                            break 'fill;
+                        }
+                        let Some((area, page)) = leaves.try_next().await? else { break 'fill; };
+                        for (i, block) in page.blocks()?.iter().enumerate() {
+                            if matches_range(block.first_id(), block.last_id(), &request)
+                                && matches_statistics(block, &request.filters)
+                            {
+                                selected.push_back((area.clone(), page.clone(), i));
+                            }
+                        }
+                    }
                     let Some((area, page, i)) = selected.pop_front() else { break; };
                     let (request, projected, projection, projected_names) = (
                         request.clone(),

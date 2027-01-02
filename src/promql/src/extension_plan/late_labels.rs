@@ -51,32 +51,39 @@ pub(super) fn late_label_source(
     tags: &[String],
     metric: Option<&Arc<str>>,
     sources: usize,
-) -> Option<(usize, Vec<String>)> {
-    let (source, drops_series) = result_series_source(tree)?;
+) -> DataFusionResult<Option<(usize, Vec<String>)>> {
+    let Some((source, drops_series)) = result_series_source(tree) else {
+        return Ok(None);
+    };
     // An operator that drops the metric name drops the metadata labels too, which would come back.
     let metadata = tags
         .iter()
         .any(|tag| METADATA_LABELS.contains(&tag.as_str()));
     if !drops_series || metadata {
-        return None;
+        return Ok(None);
     }
     let mut demands = source_label_demands(
         tree,
         &LabelDemand::none(),
         &vec![tags.to_vec(); sources],
         &vec![metric.cloned(); sources],
-    );
-    let dropped = demands.remove(&source)?.dropped(tags)?;
+    )?;
+    let Some(dropped) = demands
+        .remove(&source)
+        .and_then(|demand| demand.dropped(tags))
+    else {
+        return Ok(None);
+    };
     // To compare label sets, the scan has to read all the labels first anyway.
     if dropped.compared {
-        return None;
+        return Ok(None);
     }
     let early = tags
         .iter()
         .filter(|tag| !dropped.labels.contains(*tag))
         .cloned()
         .collect();
-    Some((source, early))
+    Ok(Some((source, early)))
 }
 
 /// The scan below `input` that leaves its labels to the node above it.

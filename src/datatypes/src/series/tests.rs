@@ -508,7 +508,15 @@ fn a_digest_ignores_empty_values_and_follows_dropped_labels() {
     };
     let complete = series(&[("a", "1"), ("b", "2"), ("c", "3")]);
     let dropped = label_digest("a", "1").wrapping_add(label_digest("c", "3"));
-    let narrowed = series(&[("b", "2"), (UNREAD_LABELS, &unread_labels_value(dropped))]);
+    let narrowed = |id| {
+        series(&[
+            ("b", "2"),
+            (UNREAD_LABELS, &unread_labels_value(dropped, id)),
+        ])
+    };
+    assert_eq!(complete.digest(all), narrowed(Some(7)).digest(all));
+    assert_ne!(narrowed(Some(7)), narrowed(None));
+    let narrowed = narrowed(None);
     assert_eq!(complete.digest(all), narrowed.digest(all));
     assert_eq!(
         complete.digest(|name| name != "b"),
@@ -525,8 +533,4 @@ fn a_digest_ignores_empty_values_and_follows_dropped_labels() {
     ] {
         assert_ne!(complete.digest(all), other.digest(all), "{other:?}");
     }
-    // A user can name a label like this. Its values stay apart.
-    let digest = |value| series(&[(UNREAD_LABELS, value)]).digest(all);
-    assert_ne!(digest("1"), digest("01"));
-    assert_ne!(digest(&"A".repeat(32)), digest(&"a".repeat(32)));
 }

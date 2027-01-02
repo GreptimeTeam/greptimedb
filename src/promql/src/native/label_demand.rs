@@ -31,6 +31,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use common_query::prelude::OTLP_AGGREGATION_TEMPORALITY_LABEL;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datatypes::series::UNREAD_LABELS;
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 
@@ -173,24 +174,30 @@ impl DroppedLabels {
 /// run: a label set that two series can share is handled by the merge it adds.
 ///
 /// Empty when the query or a source has a label of its own with the name of a stand-in, so that no
-/// input is narrowed.
+/// input is narrowed. A query that names [`UNREAD_LABELS`] itself is an error.
 pub fn source_label_demands(
     tree: &NativeTree,
     output: &LabelDemand,
     source_tags: &[Vec<String>],
     source_metrics: &[Option<Arc<str>>],
-) -> HashMap<usize, LabelDemand> {
+) -> DataFusionResult<HashMap<usize, LabelDemand>> {
     let mut demands = Demands {
         source_tags,
         source_metrics,
         sources: HashMap::new(),
         names_stand_in: source_tags.iter().flatten().any(|tag| is_stand_in(tag)),
+        names_unread_labels: false,
     };
     demands.visit(tree.root(), output);
-    match demands.names_stand_in {
+    if demands.names_unread_labels {
+        return Err(DataFusionError::Plan(format!(
+            "invalid label name {UNREAD_LABELS:?}"
+        )));
+    }
+    Ok(match demands.names_stand_in {
         true => HashMap::new(),
         false => demands.sources,
-    }
+    })
 }
 
 /// The source whose series `tree` answers with, labels unchanged except for the metric name, and
@@ -294,6 +301,7 @@ struct Demands<'a> {
     sources: HashMap<usize, LabelDemand>,
     /// Whether the query or a source has a label that a stand-in could be taken for.
     names_stand_in: bool,
+    names_unread_labels: bool,
 }
 
 impl Demands<'_> {
@@ -303,9 +311,15 @@ impl Demands<'_> {
         })
     }
 
+    /// Notes that the query reads or writes `label`.
+    fn name(&mut self, label: &str) {
+        self.names_stand_in |= is_stand_in(label);
+        self.names_unread_labels |= label == UNREAD_LABELS;
+    }
+
     fn visit_within_stack(&mut self, node: &NativeNode, demand: &LabelDemand) {
         if let LabelDemand::Only { labels, .. } = demand {
-            self.names_stand_in |= labels.iter().any(|label| is_stand_in(label));
+            labels.iter().for_each(|label| self.name(label));
         }
         // The first child is the vector and the others are scalar parameters, unless the arm says
         // otherwise. A scalar has no labels.
@@ -344,7 +358,7 @@ impl Demands<'_> {
                         // `label_replace` keeps the destination when its expression does not match.
                         demand = demand.with_names(rewrite.source_labels());
                         let destination = rewrite.destination();
-                        self.names_stand_in |= is_stand_in(destination);
+                        self.name(destination);
                         if demand.compares() {
                             demand = demand.with_names([destination]);
                         }
@@ -357,9 +371,15 @@ impl Demands<'_> {
             }
             NativeExpr::Vector { op, .. } => match op {
                 // `absent` takes its labels from the matchers.
-                BoundVectorOp::Absent { .. } => LabelDemand::none(),
+                BoundVectorOp::Absent { labels } => {
+                    labels
+                        .tags()
+                        .iter()
+                        .for_each(|label| self.name(&label.name));
+                    LabelDemand::none()
+                }
                 BoundVectorOp::CountValues { label, group } => {
-                    self.names_stand_in |= is_stand_in(label);
+                    self.name(label);
                     grouping_demand(group, &demand.with(std::slice::from_ref(label)))
                 }
                 BoundVectorOp::Sort(_) => demand.clone(),

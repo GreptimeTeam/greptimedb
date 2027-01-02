@@ -2191,8 +2191,19 @@ impl PromPlanner {
                         || inputs.iter().any(|input| is_typed_empty_input(&input.scan)))));
         // Every proof above used the complete labels. From here on the inputs read only the labels
         // the tree needs. One node over several bare scans binds one tag list for all of them.
+        if runtime_source_tags
+            .iter()
+            .flatten()
+            .any(|tag| tag == UNREAD_LABELS)
+        {
+            return Err(DataFusionError::Plan(format!(
+                "invalid label name {UNREAD_LABELS:?}"
+            )))
+            .context(DataFusionPlanningSnafu);
+        }
         let demands =
-            source_label_demands(&tree, demand, &runtime_source_tags, &runtime_source_metrics);
+            source_label_demands(&tree, demand, &runtime_source_tags, &runtime_source_metrics)
+                .context(DataFusionPlanningSnafu)?;
         let mut bare_scans = bare_scans;
         let narrowed =
             read_only_needed_labels(&mut inputs, &mut bare_scans, demands, !per_source_inputs)?;

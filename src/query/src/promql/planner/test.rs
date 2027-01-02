@@ -55,8 +55,8 @@ use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::{Distinct, Extension, UserDefinedLogicalNodeCore, col};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema, is_metric_name_field};
-use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{FrameContent, FrameLabelMode, SeriesFrameDeclaration};
+use datatypes::series::{SeriesOrdering, UNREAD_LABELS};
 use datatypes::value::Value;
 use moka::future::CacheBuilder;
 use partition::cache::new_partition_info_cache;
@@ -6763,12 +6763,8 @@ async fn native_scans_read_only_the_labels_a_statement_needs() {
         ("m_a and on(__tsid) m_b", &[ALL, ALL]),
         ("quantile by (__tsid) (0.5, m_a)", &[ALL]),
         (
-            "count(m_a and on(tag_0) label_replace(m_b, \"__unread_labels\", \"1\", \"tag_0\", \".*\"))",
+            "count(m_a and on(tag_0) label_replace(m_b, \"__tsid\", \"1\", \"tag_0\", \".*\"))",
             &[ALL, ALL],
-        ),
-        (
-            "label_replace(m_a, \"__unread_labels\", \"1\", \"tag_0\", \".*\")",
-            &[ALL],
         ),
     ] {
         for state in [&proven, &unproven, &standalone] {
@@ -6810,6 +6806,40 @@ async fn native_scans_read_only_the_labels_a_statement_needs() {
     }
 }
 
+/// A label that the query makes can have the name of the series ID, but not that of the digest.
+#[tokio::test]
+async fn native_queries_cannot_name_the_digest_of_unread_labels() {
+    let state = build_query_engine_state();
+    for (query, valid) in [
+        ("absent(some_metric{__tsid=\"user\"}) and on() some_metric".to_string(), true),
+        (
+            "count by (__unread_labels) (label_replace(some_metric, \"__unread_labels\", \"1\", \"tag_0\", \".*\"))"
+                .to_string(),
+            true,
+        ),
+        (
+            format!("label_replace(some_metric, \"{UNREAD_LABELS}\", \"1\", \"tag_0\", \".*\")"),
+            false,
+        ),
+    ] {
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            count_projection_metric_provider(&["tag_0", "tag_1"], true).await,
+            &build_eval_stmt(&query),
+            &state,
+            None,
+            true,
+        )
+        .await;
+        match plan {
+            Ok(_) => assert!(valid, "{query}"),
+            Err(error) => assert!(
+                !valid && format!("{error:?}").to_lowercase().contains("invalid"),
+                "{query}: {error:?}"
+            ),
+        }
+    }
+}
+
 /// A selector whose labels are only compared binds a digest of the labels that nothing names. Its
 /// scan still reads them all.
 #[tokio::test]
@@ -6817,7 +6847,7 @@ async fn native_sources_bind_a_digest_of_the_labels_they_only_compare() {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 
     const ALL: &[&str] = &["tag_0", "tag_1", "tag_2"];
-    const DIGEST: &[&str] = &["__unread_labels"];
+    const DIGEST: &[&str] = &[UNREAD_LABELS];
     let state = build_query_engine_state();
     for (query, expected) in [
         ("m_a and m_b", &[ALL, DIGEST][..]),
@@ -6831,12 +6861,12 @@ async fn native_sources_bind_a_digest_of_the_labels_they_only_compare() {
         // "one" side.
         (
             "quantile(0.5, m_a and on(tag_0) m_b)",
-            &[&["__unread_labels", "tag_0"], &["__tsid", "tag_0"]],
+            &[&[UNREAD_LABELS, "tag_0"], &["__tsid", "tag_0"]],
         ),
         (
             "quantile(0.5, m_a * on(tag_0) group_left(tag_1) m_b)",
             &[
-                &["__unread_labels", "tag_0", "tag_1"],
+                &[UNREAD_LABELS, "tag_0", "tag_1"],
                 &["__tsid", "tag_0", "tag_1"],
             ],
         ),
@@ -6844,23 +6874,23 @@ async fn native_sources_bind_a_digest_of_the_labels_they_only_compare() {
             "quantile(0.5, m_b * on(tag_0) group_right(tag_1) m_a)",
             &[
                 &["__tsid", "tag_0", "tag_1"],
-                &["__unread_labels", "tag_0", "tag_1"],
+                &[UNREAD_LABELS, "tag_0", "tag_1"],
             ],
         ),
         (
             "quantile by (tag_1) (0.5, m_a / ignoring(tag_0) m_b)",
             &[
-                &["__unread_labels", "tag_0", "tag_1"],
-                &["__unread_labels", "tag_0"],
+                &[UNREAD_LABELS, "tag_0", "tag_1"],
+                &[UNREAD_LABELS, "tag_0"],
             ],
         ),
         (
             "quantile(0.5, sum without (tag_0) (m_a))",
-            &[&["__unread_labels", "tag_0"]],
+            &[&[UNREAD_LABELS, "tag_0"]],
         ),
         (
             "quantile(0.5, label_replace(m_a, \"tag_2\", \"$1\", \"tag_1\", \"(.*)\") and m_b)",
-            &[&["__unread_labels", "tag_1", "tag_2"], DIGEST],
+            &[&[UNREAD_LABELS, "tag_1", "tag_2"], DIGEST],
         ),
     ] {
         let specs =

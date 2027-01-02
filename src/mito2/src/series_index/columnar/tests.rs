@@ -2369,9 +2369,13 @@ impl object_store::layers::mock::Read for GatedRead {
     }
 }
 
-/// Blocks loaded ahead hold cache initializers, so they must finish without their stream.
+/// Blocks loaded ahead hold cache initializers, so they must finish without their stream. They are
+/// loaded ahead also when a page holds a single block, as those of a wide table do.
+#[rstest::rstest]
+#[case::one_page(metadata::PAGE_TARGET)]
+#[case::page_per_block(64)]
 #[tokio::test]
-async fn paused_stream_does_not_stall_other_readers() {
+async fn paused_stream_does_not_stall_other_readers(#[case] page_bytes: usize) {
     use object_store::layers::mock::MockLayerBuilder;
 
     let store = store();
@@ -2381,41 +2385,32 @@ async fn paused_stream_does_not_stall_other_readers() {
         .collect::<Vec<_>>();
     let format = ColumnarSeriesFormat {
         block_rows: 1,
+        page_bytes,
         ..Default::default()
     };
-    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
-    let catalog = manifest(&store, &handle).await;
-    let bytes = store.read(&part_path(&handle, 0)).await.unwrap().to_bytes();
-    let trailer = Trailer::decode(
-        &bytes[bytes.len() - metadata::TRAILER_SIZE as usize..],
-        bytes.len() as u64,
-    )
-    .unwrap();
-    let root = &trailer.root.payload;
-    let page = metadata::Page::decode(
-        &root
-            .unpack(&bytes[root.offset as usize..root.end().unwrap() as usize])
-            .unwrap(),
-        &trailer.root,
-        1,
-        trailer.payload_end,
-        &catalog.tags,
-        true,
-    )
-    .unwrap();
-    let second_block = page.blocks().unwrap()[1]
-        .columns
-        .iter()
-        .map(|column| column.payload.offset)
-        .min()
+    let payload_end = async |keys: &[Vec<u8>]| {
+        let handle = build(&format, &store, &[batch(keys, false, 0)]).await;
+        let bytes = store.read(&part_path(&handle, 0)).await.unwrap().to_bytes();
+        let trailer = Trailer::decode(
+            &bytes[bytes.len() - metadata::TRAILER_SIZE as usize..],
+            bytes.len() as u64,
+        )
         .unwrap();
+        assert_eq!(
+            page_bytes == metadata::PAGE_TARGET || keys.len() == 1,
+            trailer.depth == 1
+        );
+        (handle, trailer.payload_end)
+    };
+    let (_, second_block) = payload_end(&keys[..1]).await;
+    let (handle, end) = payload_end(&keys).await;
 
     let waiting = Arc::new(tokio::sync::Notify::new());
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let layer = MockLayerBuilder::default()
         .reader_factory({
             let (waiting, gate) = (waiting.clone(), gate.clone());
-            let gated = second_block..trailer.payload_end;
+            let gated = second_block..end;
             Arc::new(move |_, _, inner| {
                 Box::new(GatedRead {
                     inner,

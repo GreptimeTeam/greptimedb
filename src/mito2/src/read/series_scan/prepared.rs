@@ -644,7 +644,10 @@ impl PreparedData {
         };
         let mut read_ahead = VecDeque::new();
         // Skipping a series saves an index its labels, and a memtable also the key.
-        let index_labels = !required.is_empty();
+        let index_labels = metadata.primary_key_columns().any(|column| {
+            !ReservedColumnId::is_reserved(column.column_id)
+                && required.contains(&column.column_schema.name)
+        });
         let discovered_reservation = reservation.new_empty();
         let discovered = (index_labels || series.iter().any(|(_, range)| range.is_none()))
             .then(|| Arc::new(DiscoveredSeries::default()));
@@ -1988,9 +1991,11 @@ impl UnreadLabels {
         fresh: &[(MetricSeriesId, usize)],
     ) -> Result<Option<(usize, ArrayRef)>> {
         let mut digests: Vec<Option<u128>> = vec![None; fresh.len()];
-        let mut add = |index: usize, digest: u128| {
+        let mut has_empty = vec![false; fresh.len()];
+        let mut add = |index: usize, digest: Option<u128>| {
+            has_empty[index] |= digest.is_none();
             let sum = digests[index].get_or_insert(0);
-            *sum = sum.wrapping_add(digest);
+            *sum = sum.wrapping_add(digest.unwrap_or(0));
         };
         for (label, index) in &self.columns {
             let array = batch.column(*index);
@@ -2011,18 +2016,15 @@ impl UnreadLabels {
                     if values.is_null(slot) {
                         continue;
                     }
-                    if let Some(digest) =
-                        *slots[slot].get_or_insert_with(|| digest(values.value(slot)))
-                    {
-                        add(index, digest);
-                    }
+                    add(
+                        index,
+                        *slots[slot].get_or_insert_with(|| digest(values.value(slot))),
+                    );
                 }
             } else if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
                 for (index, (_, row)) in fresh.iter().enumerate() {
-                    if !values.is_null(*row)
-                        && let Some(digest) = digest(values.value(*row))
-                    {
-                        add(index, digest);
+                    if !values.is_null(*row) {
+                        add(index, digest(values.value(*row)));
                     }
                 }
             } else {
@@ -2034,7 +2036,11 @@ impl UnreadLabels {
         }
         let values: StringArray = digests
             .into_iter()
-            .map(|digest| digest.map(unread_labels_value))
+            .zip(fresh)
+            .zip(has_empty)
+            .map(|((digest, (id, _)), has_empty)| {
+                digest.map(|digest| unread_labels_value(digest, has_empty.then_some(id.tsid)))
+            })
             .collect();
         Ok(Some((self.name, Arc::new(values))))
     }
