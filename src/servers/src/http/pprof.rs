@@ -79,6 +79,14 @@ pub mod handler {
                 b"group_by and query_id require output=flamegraph".to_vec(),
             ));
         }
+        if (req.group_by.is_some() || req.query_id.is_some())
+            && !common_pprof::query_attribution_enabled()
+        {
+            return Ok((
+                StatusCode::NOT_IMPLEMENTED,
+                b"HTTP SQL CPU attribution is disabled".to_vec(),
+            ));
+        }
         let profiling = Profiling::new(Duration::from_secs(req.seconds), req.frequency.into());
         let body = match req.output {
             Output::Proto => profiling.dump_proto().await.context(DumpPprofSnafu)?,

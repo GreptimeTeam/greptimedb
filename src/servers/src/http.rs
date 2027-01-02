@@ -1365,6 +1365,27 @@ impl HttpServer {
         let hostname = hostname::get()
             .ok()
             .and_then(|name| HeaderValue::from_str(&name.to_string_lossy()).ok());
+        let sql = routing::get(handler::sql).post(handler::sql);
+        #[cfg(feature = "pprof")]
+        let sql = if common_pprof::query_attribution_enabled() {
+            sql.layer::<_, Infallible>(middleware::from_fn(|req: Request, next: Next| async move {
+                let id = req
+                    .extensions()
+                    .get::<QueryContext>()
+                    .and_then(QueryContext::remote_query_id_value);
+                let mut response = next.run(req).await;
+                if let Some(id) = id
+                    && let Ok(value) = HeaderValue::from_str(&id.to_string())
+                {
+                    response
+                        .headers_mut()
+                        .insert("x-greptime-request-id", value);
+                }
+                response
+            }))
+        } else {
+            sql
+        };
         Router::new()
             .route(
                 "/capabilities",
@@ -1384,17 +1405,15 @@ impl HttpServer {
             )
             .route(
                 "/sql",
-                routing::get(handler::sql)
-                    .post(handler::sql)
-                    .layer::<_, Infallible>(middleware::from_fn_with_state(
-                        BatchingProtocol::HttpSql,
-                        set_http_write_batching,
-                    ))
-                    // Tells clients behind a load balancer whose logs to read.
-                    .layer(SetResponseHeaderLayer::overriding(
-                        header::GREPTIME_DB_HEADER_HOSTNAME.clone(),
-                        hostname,
-                    )),
+                sql.layer::<_, Infallible>(middleware::from_fn_with_state(
+                    BatchingProtocol::HttpSql,
+                    set_http_write_batching,
+                ))
+                // Tells clients behind a load balancer whose logs to read.
+                .layer(SetResponseHeaderLayer::overriding(
+                    header::GREPTIME_DB_HEADER_HOSTNAME.clone(),
+                    hostname,
+                )),
             )
             .route(
                 "/sql/parse",

@@ -1176,7 +1176,12 @@ impl Instance {
                         target_arch = "x86_64"
                     ))]
                     let result = if query_ctx.channel() == Channel::HttpSql {
-                        query_cpu::profile(execution).await
+                        query_cpu::profile(
+                            query_ctx.remote_query_id(),
+                            results.len() + 1,
+                            execution,
+                        )
+                        .await
                     } else {
                         execution.await
                     };

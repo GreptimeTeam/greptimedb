@@ -17,7 +17,6 @@
 use std::any::Any;
 use std::future::poll_fn;
 use std::pin::Pin;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
@@ -62,9 +61,8 @@ impl JoinSetTracer for PartitionTracer {
     }
 }
 
-fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
+pub(super) fn init() {
+    common_pprof::init_query_attribution(|| {
         if std::env::var("GREPTIME_EXPERIMENTAL_QUERY_TOKEN").as_deref() != Ok("1") {
             return false;
         }
@@ -73,12 +71,16 @@ fn enabled() -> bool {
             return false;
         }
         true
-    })
+    });
 }
 
-pub(super) async fn profile(future: impl Future<Output = Result<Output>>) -> Result<Output> {
+pub(super) async fn profile(
+    request_id: Option<&str>,
+    statement_number: usize,
+    future: impl Future<Output = Result<Output>>,
+) -> Result<Output> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    if !enabled() {
+    if !common_pprof::query_attribution_enabled() {
         return future.await;
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -88,7 +90,7 @@ pub(super) async fn profile(future: impl Future<Output = Result<Output>>) -> Res
     let traceparent = TracingContext::from_current_span()
         .to_w3c()
         .remove("traceparent");
-    info!(execution_ref = id, traceparent = ?traceparent, "HTTP SQL execution");
+    info!(execution_ref = id, request_id, statement_number, traceparent = ?traceparent, "HTTP SQL execution");
     run(Token(id), future).await
 }
 
@@ -159,9 +161,10 @@ mod tests {
             );
             return;
         }
+        init();
         let mut tokens = Vec::new();
         for _ in 0..2 {
-            profile(async {
+            profile(None, 1, async {
                 let id = Token::current();
                 assert_ne!(id, Token(0));
                 tokens.push(id);

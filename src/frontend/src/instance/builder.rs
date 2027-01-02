@@ -480,6 +480,9 @@ impl FrontendBuilder {
             None => None,
         };
 
+        #[cfg(all(feature = "query-token", target_os = "linux", target_arch = "x86_64"))]
+        super::query_cpu::init();
+
         Ok(Instance {
             server_memory_limiter,
             logical_batcher: Default::default(),

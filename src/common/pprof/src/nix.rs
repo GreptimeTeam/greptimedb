@@ -44,8 +44,11 @@ impl Profiling {
         #[cfg(all(feature = "query-token", target_arch = "x86_64", target_os = "linux"))]
         // SAFETY: the callback reads one aligned local-exec TLS word, without
         // initialization, allocation, locking or unwinding in SIGPROF.
-        let builder =
-            unsafe { builder.sample_context("query_id", || crate::token::Token::current().0) };
+        let builder = if crate::query_attribution_enabled() {
+            unsafe { builder.sample_context("query_id", || crate::token::Token::current().0) }
+        } else {
+            builder
+        };
         // `pprof` provides the blocklist only on these architectures.
         #[cfg(any(
             target_arch = "x86_64",

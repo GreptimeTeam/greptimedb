@@ -27,7 +27,8 @@ curl -X POST -s '0:4000/debug/prof/cpu?seconds=10&frequency=49&output=text' > /t
 
 On Linux x86-64, build `greptime` with `--features query-token` and start
 standalone with `GREPTIME_EXPERIMENTAL_QUERY_TOKEN=1`. The server logs one
-`execution_ref` per statement. This process-local number is the `query_id`
+`execution_ref` per statement alongside its one-based `statement_number` and
+`request_id`. Match the latter to the `x-greptime-request-id` response header. This process-local number is the `query_id`
 label in CPU profiles, not a distributed query ID or a SQL fingerprint.
 Correlate it only within the same server process lifetime. Neither the label
 nor the execution reference contains SQL text.
@@ -53,7 +54,7 @@ curl -fsS -X POST 'localhost:4000/debug/prof/cpu?seconds=30&output=flamegraph&gr
 ```
 
 `query_id=55` filters the SVG to samples for that execution in the **new**
-capture (404 if none). Both options require `output=flamegraph`. There is no
+capture (404 if none). Both options require `output=flamegraph` and return 501 when attribution is disabled. There is no
 server-side history. Short queries may not be sampled. Widths reflect sample
 counts, not exact CPU accounting; signal delivery can bias thread shares.
 

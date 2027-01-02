@@ -18,6 +18,18 @@ pub mod nix;
 #[cfg(all(feature = "query-token", target_arch = "x86_64", target_os = "linux"))]
 pub mod token;
 
+static QUERY_ATTRIBUTION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Initialize once when the frontend installs its process-wide task tracer.
+pub fn init_query_attribution(install: impl FnOnce() -> bool) {
+    QUERY_ATTRIBUTION.get_or_init(install);
+}
+
+/// Whether the SQL task tracer is installed in this process.
+pub fn query_attribution_enabled() -> bool {
+    QUERY_ATTRIBUTION.get().copied().unwrap_or(false)
+}
+
 pub mod error {
     use std::any::Any;
 
