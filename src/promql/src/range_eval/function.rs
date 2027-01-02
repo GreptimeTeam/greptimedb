@@ -164,6 +164,25 @@ impl RangeFunction {
         match self {
             Self::Rate => Some(Box::new(extrapolated_rate_batch::<true, true>)),
             Self::Increase => Some(Box::new(extrapolated_rate_batch::<true, false>)),
+            Self::Delta => Some(Box::new(extrapolated_rate_batch::<false, false>)),
+            Self::Irate => Some(sample_batch(last_two::<true>)),
+            Self::Idelta => Some(sample_batch(last_two::<false>)),
+            Self::CountOverTime => Some(sample_batch(|_, values| Some(values.len() as f64))),
+            Self::PresentOverTime => Some(sample_batch(|_, _| Some(1.0))),
+            Self::FirstOverTime => Some(sample_batch(|_, values| values.first().copied())),
+            Self::LastOverTime => Some(sample_batch(|_, values| values.last().copied())),
+            Self::SumOverTime => Some(sample_batch(|_, values| Some(sum(values)))),
+            Self::AvgOverTime => Some(sample_batch(|_, values| Some(avg(values)))),
+            Self::MinOverTime => Some(sample_batch(|_, values| {
+                extremum(values.iter().copied(), true)
+            })),
+            Self::MaxOverTime => Some(sample_batch(|_, values| {
+                extremum(values.iter().copied(), false)
+            })),
+            Self::StddevOverTime => Some(sample_batch(|_, values| Some(variance(values).sqrt()))),
+            Self::StdvarOverTime => Some(sample_batch(|_, values| Some(variance(values)))),
+            Self::Changes => Some(edge_batch(EdgeKind::Changes)),
+            Self::Resets => Some(edge_batch(EdgeKind::Resets)),
             _ => None,
         }
     }
@@ -188,8 +207,8 @@ impl RangeFunction {
             Self::Rate => Box::new(extrapolated_rate::<true, true>),
             Self::Increase => Box::new(extrapolated_rate::<true, false>),
             Self::Delta => Box::new(extrapolated_rate::<false, false>),
-            Self::Irate => Box::new(last_two::<true>),
-            Self::Idelta => Box::new(last_two::<false>),
+            Self::Irate => Box::new(|w| last_two::<true>(w.timestamps, w.values)),
+            Self::Idelta => Box::new(|w| last_two::<false>(w.timestamps, w.values)),
             Self::AvgOverTime => Box::new(|window| Some(avg(window.values))),
             Self::MinOverTime => Box::new(|window| extremum(window.values.iter().copied(), true)),
             Self::MaxOverTime => Box::new(|window| extremum(window.values.iter().copied(), false)),
@@ -775,11 +794,47 @@ pub(super) fn extrapolation_factor(
     factor
 }
 
-fn last_two<const IS_RATE: bool>(window: FloatWindow<'_>) -> Option<f64> {
-    let [.., prev_ts, last_ts] = window.timestamps else {
+/// An edge belongs to a window only while both endpoints are inside it. Consecutive
+/// spans advance monotonically, so overlapping windows can retain their shared edges.
+fn edge_batch(kind: EdgeKind) -> BatchKernel {
+    Box::new(move |batch, out| {
+        let mut previous = 0..0;
+        let mut count = 0;
+        out.clear();
+        out.extend(batch.windows.iter().map(|span| {
+            if span.start >= previous.end
+                || span.start - previous.start >= previous.end - span.start
+            {
+                count = count_edges(&batch.values[span.clone()], kind);
+            } else {
+                count -= count_edges(&batch.values[previous.start..=span.start], kind);
+                count += count_edges(&batch.values[previous.end - 1..span.end], kind);
+            }
+            previous = span.clone();
+            (!span.is_empty()).then_some(count as f64)
+        }));
+    })
+}
+
+fn sample_batch(fold: impl Fn(&[i64], &[f64]) -> Option<f64> + Send + 'static) -> BatchKernel {
+    Box::new(move |batch, out| {
+        out.clear();
+        out.extend(batch.windows.iter().map(|span| {
+            // A field can be empty at a grid point where another field has samples.
+            if span.is_empty() {
+                None
+            } else {
+                fold(&batch.timestamps[span.clone()], &batch.values[span.clone()])
+            }
+        }));
+    })
+}
+
+fn last_two<const IS_RATE: bool>(timestamps: &[i64], values: &[f64]) -> Option<f64> {
+    let [.., prev_ts, last_ts] = timestamps else {
         return None;
     };
-    let [.., prev, last] = window.values else {
+    let [.., prev, last] = values else {
         return None;
     };
     instant_delta::<IS_RATE>((*prev_ts, *prev), (*last_ts, *last))
