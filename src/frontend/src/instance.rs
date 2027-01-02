@@ -31,6 +31,8 @@ mod otlp;
 pub mod prom_store;
 mod promql;
 mod promql_rollup_cache;
+#[cfg(all(feature = "query-token", target_os = "linux", target_arch = "x86_64"))]
+mod query_cpu;
 mod query_option_value;
 mod region_query;
 mod schema_selection;
@@ -1167,7 +1169,24 @@ impl Instance {
                         }
                     };
 
-                    match self.query_statement(stmt.clone(), stmt_ctx).await {
+                    let execution = self.query_statement(stmt.clone(), stmt_ctx);
+                    #[cfg(all(
+                        feature = "query-token",
+                        target_os = "linux",
+                        target_arch = "x86_64"
+                    ))]
+                    let result = if query_ctx.channel() == Channel::HttpSql {
+                        query_cpu::profile(execution).await
+                    } else {
+                        execution.await
+                    };
+                    #[cfg(not(all(
+                        feature = "query-token",
+                        target_os = "linux",
+                        target_arch = "x86_64"
+                    )))]
+                    let result = execution.await;
+                    match result {
                         Ok(output) => {
                             let output_result =
                                 query_interceptor.post_execute(output, query_ctx.clone());

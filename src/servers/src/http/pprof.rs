@@ -39,11 +39,19 @@ pub mod handler {
     }
 
     #[derive(Serialize, Deserialize, Debug)]
+    #[serde(rename_all = "snake_case")]
+    enum GroupBy {
+        QueryId,
+    }
+
+    #[derive(Serialize, Deserialize, Debug)]
     #[serde(default)]
     pub struct PprofQuery {
         seconds: u64,
         frequency: NonZeroI32,
         output: Output,
+        group_by: Option<GroupBy>,
+        query_id: Option<std::num::NonZeroU64>,
     }
 
     impl Default for PprofQuery {
@@ -53,6 +61,8 @@ pub mod handler {
                 // Safety: 99 is non zero.
                 frequency: NonZeroI32::new(99).unwrap(),
                 output: Output::Proto,
+                group_by: None,
+                query_id: None,
             }
         }
     }
@@ -61,6 +71,14 @@ pub mod handler {
     pub async fn pprof_handler(Query(req): Query<PprofQuery>) -> Result<impl IntoResponse> {
         info!("start pprof, request: {:?}", req);
 
+        if (req.group_by.is_some() || req.query_id.is_some())
+            && !matches!(req.output, Output::Flamegraph)
+        {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                b"group_by and query_id require output=flamegraph".to_vec(),
+            ));
+        }
         let profiling = Profiling::new(Duration::from_secs(req.seconds), req.frequency.into());
         let body = match req.output {
             Output::Proto => profiling.dump_proto().await.context(DumpPprofSnafu)?,
@@ -68,7 +86,22 @@ pub mod handler {
                 let report = profiling.dump_text().await.context(DumpPprofSnafu)?;
                 report.into_bytes()
             }
-            Output::Flamegraph => profiling.dump_flamegraph().await.context(DumpPprofSnafu)?,
+            Output::Flamegraph => {
+                #[cfg(not(unix))]
+                let svg = profiling.dump_flamegraph().await.context(DumpPprofSnafu)?;
+                #[cfg(unix)]
+                let svg = profiling
+                    .dump_view(req.group_by.is_some(), req.query_id.map(|v| v.get()))
+                    .await
+                    .context(DumpPprofSnafu)?;
+                if svg.is_empty() && req.query_id.is_some() {
+                    return Ok((
+                        StatusCode::NOT_FOUND,
+                        b"no samples for query in this capture".to_vec(),
+                    ));
+                }
+                svg
+            }
         };
 
         info!("finish pprof");

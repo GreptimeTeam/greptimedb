@@ -41,6 +41,11 @@ impl Profiling {
     /// Profiles and returns a generated pprof report.
     pub async fn report(&self) -> Result<pprof::Report> {
         let builder = pprof::ProfilerGuardBuilder::default().frequency(self.frequency);
+        #[cfg(all(feature = "query-token", target_arch = "x86_64", target_os = "linux"))]
+        // SAFETY: the callback reads one aligned local-exec TLS word, without
+        // initialization, allocation, locking or unwinding in SIGPROF.
+        let builder =
+            unsafe { builder.sample_context("query_id", || crate::token::Token::current().0) };
         // `pprof` provides the blocklist only on these architectures.
         #[cfg(any(
             target_arch = "x86_64",
@@ -63,10 +68,22 @@ impl Profiling {
 
     /// Profiles and returns a generated flamegraph.
     pub async fn dump_flamegraph(&self) -> Result<Vec<u8>> {
+        self.dump_view(false, None).await
+    }
+
+    pub async fn dump_view(&self, by_query: bool, query_id: Option<u64>) -> Result<Vec<u8>> {
         let mut body: Vec<u8> = Vec::new();
 
-        let report = self.report().await?;
-        report.flamegraph(&mut body).context(PprofSnafu)?;
+        let mut report = self.report().await?;
+        if let Some(id) = query_id {
+            report.data.retain(|k, _| k.sample_context == id);
+        }
+        if by_query {
+            report.flamegraph_grouped_by_context(&mut body)
+        } else {
+            report.flamegraph(&mut body)
+        }
+        .context(PprofSnafu)?;
 
         Ok(body)
     }

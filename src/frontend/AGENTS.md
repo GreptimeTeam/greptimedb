@@ -49,7 +49,9 @@ including caches owned by pipeline and protocol handlers.
 
 - **SQL query** (`instance.rs`): `do_query_inner` handles parsing, interceptors,
   permission checks, timeout/cancellation, and delegates planning/execution to
-  `StatementExecutor`. Distributed scans enter through `region_query.rs`.
+  `StatementExecutor`. Linux x86-64 HTTP SQL can expose a statement token
+  during polls for CPU attribution (`instance/query_cpu.rs`); do not hold a
+  thread-local scope across suspension. Distributed scans enter through `region_query.rs`.
   PostgreSQL queries and prepared statements resolve remaining bare catalog
   reads against the current schema, then `pg_catalog`, before authorization and planning.
   MySQL, HTTP SQL, and gRPC SQL requests without a selected database validate

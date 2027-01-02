@@ -15,6 +15,9 @@
 #[cfg(unix)]
 pub mod nix;
 
+#[cfg(all(feature = "query-token", target_arch = "x86_64", target_os = "linux"))]
+pub mod token;
+
 pub mod error {
     use std::any::Any;
 
