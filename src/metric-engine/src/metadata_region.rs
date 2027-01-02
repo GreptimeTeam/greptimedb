@@ -28,7 +28,6 @@ use base64::engine::general_purpose::STANDARD_NO_PAD;
 use common_base::readable_size::ReadableSize;
 use common_error::ext::BoxedError;
 use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
-use datafusion::prelude::{col, lit};
 use futures_util::TryStreamExt;
 use futures_util::future::{join_all, try_join_all};
 use futures_util::stream::BoxStream;
@@ -316,24 +315,31 @@ impl MetadataRegion {
     }
 
     /// Return all logical regions associated with the physical region.
+    ///
+    /// Scans the metadata region instead of the cache: a metadata sync reads the markers
+    /// that `copy_region_from` imported without invalidating the cache.
     pub async fn logical_regions(&self, physical_region_id: RegionId) -> Result<Vec<RegionId>> {
         let metadata_region_id = utils::to_metadata_region_id(physical_region_id);
-
-        let mut regions = vec![];
-        for k in self
-            .get_all_key_with_prefix(metadata_region_id, REGION_PREFIX)
-            .await?
-        {
-            if !k.starts_with(REGION_PREFIX) {
-                continue;
-            }
-            // Safety: we have checked the prefix
-            let region_id = Self::parse_region_key(&k).unwrap();
-            let region_id = region_id.parse::<u64>().unwrap().into();
-            regions.push(region_id);
-        }
-
-        Ok(regions)
+        let request = ScanRequest {
+            projection: Some(vec![METADATA_SCHEMA_KEY_COLUMN_INDEX]),
+            ..Default::default()
+        };
+        let stream = self
+            .mito
+            .scan_to_stream(metadata_region_id, request)
+            .await
+            .context(MitoReadOperationSnafu)?;
+        let keys = decode_batch_stream(stream, decode_record_batch_to_key)
+            .try_collect::<Vec<_>>()
+            .await?;
+        keys.iter()
+            .filter_map(|key| Self::parse_region_key(key))
+            .map(|raw| {
+                raw.parse::<u64>()
+                    .map(RegionId::from)
+                    .with_context(|_| ParseRegionIdSnafu { raw })
+            })
+            .collect()
     }
 }
 
@@ -445,24 +451,6 @@ fn decode_record_batch_to_key(batch: RecordBatch) -> Vec<String> {
 //
 // methods in this block assume the given region id is transformed.
 impl MetadataRegion {
-    fn build_prefix_read_request(prefix: &str, key_only: bool) -> ScanRequest {
-        let filter_expr = col(METADATA_SCHEMA_KEY_COLUMN_NAME).like(lit(prefix));
-
-        let projection = if key_only {
-            vec![METADATA_SCHEMA_KEY_COLUMN_INDEX]
-        } else {
-            vec![
-                METADATA_SCHEMA_KEY_COLUMN_INDEX,
-                METADATA_SCHEMA_VALUE_COLUMN_INDEX,
-            ]
-        };
-        ScanRequest {
-            projection: Some(projection),
-            filters: vec![filter_expr],
-            ..Default::default()
-        }
-    }
-
     fn build_read_request() -> ScanRequest {
         let projection = vec![
             METADATA_SCHEMA_KEY_COLUMN_INDEX,
@@ -561,23 +549,6 @@ impl MetadataRegion {
             Ok(())
         })?;
         Ok(result)
-    }
-
-    pub async fn get_all_key_with_prefix(
-        &self,
-        region_id: RegionId,
-        prefix: &str,
-    ) -> Result<Vec<String>> {
-        let scan_req = MetadataRegion::build_prefix_read_request(prefix, true);
-        let record_batch_stream = self
-            .mito
-            .scan_to_stream(region_id, scan_req)
-            .await
-            .context(MitoReadOperationSnafu)?;
-
-        decode_batch_stream(record_batch_stream, decode_record_batch_to_key)
-            .try_collect::<Vec<_>>()
-            .await
     }
 
     /// Removes source markers and columns left in the target by a previous metadata import.
@@ -1075,6 +1046,31 @@ mod test {
             .collect::<HashMap<_, _>>();
         assert_eq!(logical_columns.len(), 2);
         assert_eq!(column_metadatas, logical_columns);
+    }
+
+    #[tokio::test]
+    async fn logical_regions_rejects_malformed_region_key() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let metadata_region = env.metadata_region();
+        let metadata_region_id = to_metadata_region_id(env.default_physical_region_id());
+        let put = MetadataRegion::build_put_request_from_iter(std::iter::once((
+            "__region_bad".to_string(),
+            String::new(),
+        )));
+        metadata_region
+            .write_metadata(metadata_region_id, [RegionRequest::Put(put)])
+            .await
+            .unwrap();
+
+        let err = metadata_region
+            .logical_regions(metadata_region_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::error::Error::ParseRegionId { .. }),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
