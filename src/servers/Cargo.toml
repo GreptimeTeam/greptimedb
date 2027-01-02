@@ -91,7 +91,6 @@ prometheus.workspace = true
 promql-parser.workspace = true
 prost.workspace = true
 query.workspace = true
-quoted-string = "0.6"
 rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true
