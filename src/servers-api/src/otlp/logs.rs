@@ -519,13 +519,15 @@ fn build_otlp_build_in_row(
             value_data: parse_ctx.scope_version.clone().map(ValueData::StringValue),
         },
         GreptimeValue {
-            value_data: Some(ValueData::BinaryValue(parse_ctx.scope_attrs.to_vec())),
+            value_data: Some(ValueData::BinaryValue(parse_ctx.scope_attrs_bytes.clone())),
         },
         GreptimeValue {
             value_data: Some(ValueData::StringValue(parse_ctx.scope_url.clone())),
         },
         GreptimeValue {
-            value_data: Some(ValueData::BinaryValue(parse_ctx.resource_attr.to_vec())),
+            value_data: Some(ValueData::BinaryValue(
+                parse_ctx.resource_attr_bytes.clone(),
+            )),
         },
         GreptimeValue {
             value_data: Some(ValueData::StringValue(parse_ctx.resource_url.clone())),
@@ -976,7 +978,7 @@ fn parse_resource(
 
     for r in resource_logs_vec {
         let mut resource_service = None;
-        parse_ctx.resource_attr = match r.resource {
+        let resource_attr = match r.resource {
             Some(resource) => {
                 if parse_ctx.v1_schema {
                     resource_service = resource_service_name(&resource.attributes);
@@ -989,7 +991,7 @@ fn parse_resource(
         parse_ctx.resource_url = r.schema_url;
         if parse_ctx.v1_schema {
             let extracted = if parse_ctx.extract_service_name {
-                extracted_service_name(&parse_ctx.resource_attr)?
+                extracted_service_name(&resource_attr)?
             } else {
                 None
             };
@@ -999,11 +1001,17 @@ fn parse_resource(
         parse_ctx.resource_uplift_values = extract_field_from_attr_and_combine_schema(
             &parse_ctx.select_info,
             &mut parse_ctx.select_schema,
-            &parse_ctx.resource_attr,
+            &resource_attr,
             parse_ctx.existing_schema,
             parse_ctx.table_name,
         )?;
 
+        if r.scope_logs
+            .iter()
+            .any(|scope| !scope.log_records.is_empty())
+        {
+            parse_ctx.resource_attr_bytes = resource_attr.to_vec();
+        }
         let rows = parse_scope(r.scope_logs, parse_ctx)?;
         results.extend(rows);
     }
@@ -1028,11 +1036,11 @@ struct ParseContext<'a> {
 
     // passdown values
     resource_url: String,
-    resource_attr: JsonbValue<'a>,
+    resource_attr_bytes: Vec<u8>,
     scope_name: Option<String>,
     scope_version: Option<String>,
     scope_url: String,
-    scope_attrs: JsonbValue<'a>,
+    scope_attrs_bytes: Vec<u8>,
     // `service_name` values resolved at the resource and scope levels; a log
     // record falls back to them when its own attributes don't carry one
     resource_service_name: Option<String>,
@@ -1059,11 +1067,11 @@ impl<'a> ParseContext<'a> {
             resource_uplift_values: vec![],
             scope_uplift_values: vec![],
             resource_url: String::new(),
-            resource_attr: JsonbValue::Null,
+            resource_attr_bytes: Vec::new(),
             scope_name: None,
             scope_version: None,
             scope_url: String::new(),
-            scope_attrs: JsonbValue::Null,
+            scope_attrs_bytes: Vec::new(),
             resource_service_name: None,
             scope_service_name: None,
         }
@@ -1079,9 +1087,8 @@ fn parse_scope(scopes_log_vec: Vec<ScopeLogs>, parse_ctx: &mut ParseContext) -> 
         parse_ctx.scope_name = scope_name;
         parse_ctx.scope_version = scope_version;
         parse_ctx.scope_url = scope_logs.schema_url;
-        parse_ctx.scope_attrs = scope_attrs;
         parse_ctx.scope_service_name = if parse_ctx.extract_service_name {
-            extracted_service_name(&parse_ctx.scope_attrs)?
+            extracted_service_name(&scope_attrs)?
         } else {
             None
         };
@@ -1089,11 +1096,14 @@ fn parse_scope(scopes_log_vec: Vec<ScopeLogs>, parse_ctx: &mut ParseContext) -> 
         parse_ctx.scope_uplift_values = extract_field_from_attr_and_combine_schema(
             &parse_ctx.select_info,
             &mut parse_ctx.select_schema,
-            &parse_ctx.scope_attrs,
+            &scope_attrs,
             parse_ctx.existing_schema,
             parse_ctx.table_name,
         )?;
 
+        if !scope_logs.log_records.is_empty() {
+            parse_ctx.scope_attrs_bytes = scope_attrs.to_vec();
+        }
         let rows = parse_log(scope_logs.log_records, parse_ctx)?;
         results.extend(rows);
     }
@@ -1949,5 +1959,80 @@ mod tests {
             err.to_string()
                 .contains("failed to align log column 'counter'")
         );
+    }
+
+    #[test]
+    fn test_group_jsonb_bytes_and_empty_group_uplift() {
+        let group =
+            |resource: Option<Vec<KeyValue>>, scope: Option<Vec<KeyValue>>, count| ResourceLogs {
+                resource: resource.map(|attributes| {
+                    opentelemetry_proto::tonic::resource::v1::Resource {
+                        attributes,
+                        ..Default::default()
+                    }
+                }),
+                scope_logs: vec![ScopeLogs {
+                    scope: scope.map(|attributes| InstrumentationScope {
+                        attributes,
+                        ..Default::default()
+                    }),
+                    log_records: vec![LogRecord::default(); count],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+        let resource = vec![kv("host", OtlpValue::StringValue("node".into()))];
+        let scope = vec![kv("host", OtlpValue::StringValue("lib".into()))];
+        let rows = parse_with_select(
+            ExportLogsServiceRequest {
+                resource_logs: vec![
+                    group(Some(resource.clone()), Some(scope.clone()), 2),
+                    group(None, None, 1),
+                    group(Some(vec![]), Some(vec![]), 1),
+                    group(
+                        Some(vec![kv("rack", OtlpValue::IntValue(1))]),
+                        Some(vec![kv("version", OtlpValue::IntValue(2))]),
+                        0,
+                    ),
+                ],
+            },
+            "host,rack,version",
+            None,
+        )
+        .unwrap();
+        assert_eq!(4, rows.rows.len());
+        for (name, attrs) in [
+            ("resource_attributes", resource),
+            ("scope_attributes", scope),
+        ] {
+            let idx = column_index(&rows, name);
+            let populated = key_value_to_jsonb(attrs);
+            for (row, expected) in rows.rows.iter().zip([
+                &populated,
+                &populated,
+                &JsonbValue::Null,
+                &JsonbValue::Object(Default::default()),
+            ]) {
+                assert_eq!(
+                    row.values[idx].value_data,
+                    Some(ValueData::BinaryValue(expected.to_vec()))
+                );
+            }
+        }
+        for row in &rows.rows[..2] {
+            assert_eq!(
+                row.values[column_index(&rows, "host")].value_data,
+                Some(ValueData::StringValue("lib".into()))
+            );
+        }
+        for name in ["rack", "version"] {
+            let idx = column_index(&rows, name);
+            assert_eq!(rows.schema[idx].datatype(), ColumnDataType::Int64);
+            assert!(
+                rows.rows
+                    .iter()
+                    .all(|row| row.values[idx].value_data.is_none())
+            );
+        }
     }
 }

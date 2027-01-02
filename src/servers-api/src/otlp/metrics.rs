@@ -18,7 +18,7 @@ use api::greptime_proto::io::prometheus::write::v2::histogram::{
 };
 use api::greptime_proto::io::prometheus::write::v2::{BucketSpan, Histogram as PromHistogram};
 use api::v1::value::ValueData;
-use api::v1::{ColumnSchema, RowInsertRequests, SemanticType, Value};
+use api::v1::{ColumnDataType, ColumnSchema, RowInsertRequests, SemanticType, Value};
 use common_grpc::precision::Precision;
 use common_query::native_histogram::{
     encode_native_histogram, native_histogram_column_schema, native_histogram_value_type,
@@ -32,7 +32,7 @@ use lazy_static::lazy_static;
 use otel_arrow_rust::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
 use otel_arrow_rust::proto::opentelemetry::common::v1::{AnyValue, KeyValue, any_value};
 use otel_arrow_rust::proto::opentelemetry::metrics::v1::{metric, number_data_point, *};
-use session::protocol_ctx::{MetricType, OtlpMetricCtx};
+use session::protocol_ctx::{MetricType, OtlpMetricCtx, OtlpMetricTranslationStrategy};
 use snafu::OptionExt;
 use table::requests::{
     METADATA_QUALITY_DECLARED, METRIC_TEMPORALITY_CUMULATIVE, METRIC_TEMPORALITY_DELTA,
@@ -131,10 +131,17 @@ pub struct MetricsConversion {
     pub outcome: MetricsIngestOutcome,
 }
 
+struct DistributionTables {
+    series: String,
+    sum: String,
+    count: String,
+}
+
 struct MetricMetadata {
     name: String,
     original_name: String,
     native_schema: Option<ColumnSchema>,
+    distribution: Option<DistributionTables>,
     semantics: SemanticIndex,
 }
 
@@ -153,7 +160,21 @@ impl MetricMetadata {
                 }
                 .build()
             })?;
+        // Reuse the names generated for semantic metadata. Histograms emit
+        // bucket/sum/count, summaries emit quantiles/count/sum.
+        let distribution =
+            <[_; 3]>::try_from(emitted)
+                .ok()
+                .map(|[(series, _), (second, _), (third, _)]| {
+                    let (sum, count) = if matches!(ctx.metric_type, MetricType::Histogram) {
+                        (second, third)
+                    } else {
+                        (third, second)
+                    };
+                    DistributionTables { series, sum, count }
+                });
         Ok(Self {
+            distribution,
             name,
             original_name: metric.name.clone(),
             native_schema,
@@ -430,13 +451,21 @@ fn encode_metrics(
     table_writer: &mut MultiTableData,
     metric: &Metric,
     metadata: &MetricMetadata,
-    resource_attrs: Option<&Vec<KeyValue>>,
-    scope_attrs: Option<&Vec<KeyValue>>,
+    resource_attrs: Option<&ResolvedAttributes>,
+    scope_attrs: Option<&ResolvedAttributes>,
     metric_ctx: &OtlpMetricCtx,
     outcome: &mut MetricsIngestOutcome,
     exemplars: &mut Vec<exemplars::RowExemplars>,
 ) -> Result<()> {
     let name = &metadata.name;
+    let distribution = || {
+        metadata
+            .distribution
+            .as_ref()
+            .context(error::InternalSnafu {
+                err_msg: "missing distribution tables",
+            })
+    };
 
     if let Some(data) = &metric.data {
         match data {
@@ -467,7 +496,7 @@ fn encode_metrics(
             metric::Data::Summary(summary) => {
                 encode_summary(
                     table_writer,
-                    name,
+                    distribution()?,
                     summary,
                     resource_attrs,
                     scope_attrs,
@@ -478,6 +507,7 @@ fn encode_metrics(
             metric::Data::Histogram(hist) => encode_histogram(
                 table_writer,
                 name,
+                distribution()?,
                 hist,
                 resource_attrs,
                 scope_attrs,
@@ -583,8 +613,8 @@ fn encode_exponential_histogram(
     table_writer: &mut MultiTableData,
     metadata: &MetricMetadata,
     histogram: &ExponentialHistogram,
-    resource_attrs: Option<&Vec<KeyValue>>,
-    scope_attrs: Option<&Vec<KeyValue>>,
+    resource_attrs: Option<&ResolvedAttributes>,
+    scope_attrs: Option<&ResolvedAttributes>,
     metric_ctx: &OtlpMetricCtx,
     outcome: &mut MetricsIngestOutcome,
     exemplars: &mut Vec<exemplars::RowExemplars>,
@@ -632,7 +662,11 @@ fn encode_exponential_histogram(
             &mut row,
             resource_attrs,
             scope_attrs,
-            Some(data_point.attributes.as_ref()),
+            resolve_attributes(
+                &data_point.attributes,
+                AttributeType::DataPoint,
+                metric_ctx.metric_translation_strategy,
+            ),
             timestamp_nanos,
             metric_ctx,
         )?;
@@ -917,92 +951,59 @@ enum AttributeType {
     DataPoint,
 }
 
-fn write_attributes(
-    writer: &mut TableData,
-    row: &mut Vec<Value>,
-    attrs: Option<&Vec<KeyValue>>,
-    attribute_type: AttributeType,
-    metric_ctx: &OtlpMetricCtx,
-) -> Result<()> {
-    let Some(attrs) = attrs else {
-        return Ok(());
-    };
+// Keep failures until the point has passed its timestamp and payload checks.
+type ResolvedAttributes = std::result::Result<Vec<(String, String)>, String>;
 
+fn resolve_attributes(
+    attrs: &[KeyValue],
+    attribute_type: AttributeType,
+    strategy: OtlpMetricTranslationStrategy,
+) -> ResolvedAttributes {
     let prefix = (attribute_type == AttributeType::Scope).then_some(OTEL_SCOPE_LABEL_PREFIX);
-    // Scalar-only sets with at most the per-set cap cannot exceed it even if
-    // every original key is distinct. Write them the same way as pre-flattening
-    // ingest: one translated `(key, value)` per scalar, no HashMap. Nested,
-    // array, or bytes attributes, and oversized sets, go through flattening so
-    // the 256-label cap and composite rules stay exact.
-    if attrs.len() <= MAX_FLATTENED_LABELS_PER_SET && is_plain_scalar_attribute_set(attrs) {
-        write_plain_scalar_attributes(
-            writer,
-            row,
-            attrs,
-            prefix,
-            metric_ctx.metric_translation_strategy,
-        )?;
-        return Ok(());
-    }
-    let tags =
-        flatten_metric_attributes(attrs, metric_ctx.metric_translation_strategy, prefix, true)?;
-    // OTLP attribute keys may include __name__, but Prometheus metric identity comes from
-    // the OTLP metric name. Reject collisions after translation and scope prefixing.
-    // https://opentelemetry.io/docs/specs/otel/compatibility/prometheus_and_openmetrics/#metric-metadata-1
-    for (key, _) in &tags {
+    let validate = |key: &str| {
         if key == OTLP_AGGREGATION_TEMPORALITY_LABEL || key == crate::prom_store::METRIC_NAME_LABEL
         {
-            return Err(error::InvalidOtlpMetricInputSnafu {
-                reason: format!("OTLP attribute resolves to reserved label `{key}`"),
-            }
-            .build());
+            return Err(format!("OTLP attribute resolves to reserved label `{key}`"));
         }
+        Ok(())
+    };
+    if attrs.len() > MAX_FLATTENED_LABELS_PER_SET || !is_plain_scalar_attribute_set(attrs) {
+        let tags =
+            flatten_metric_attributes(attrs, strategy, prefix, true).map_err(|err| match err {
+                error::Error::InvalidOtlpMetricInput { reason } => reason,
+                other => other.to_string(),
+            })?;
+        for (key, _) in &tags {
+            validate(key)?;
+        }
+        return Ok(tags);
     }
-    row_writer::write_tags(writer, tags.into_iter(), row)?;
 
-    Ok(())
-}
-
-fn write_plain_scalar_attributes(
-    writer: &mut TableData,
-    row: &mut Vec<Value>,
-    attrs: &[KeyValue],
-    prefix: Option<&str>,
-    strategy: session::protocol_ctx::OtlpMetricTranslationStrategy,
-) -> Result<()> {
-    // Same shape as pre-flattening ingest: one translated pair per scalar, no
-    // HashMap. `write_tags` last-write-wins on a repeated generated name
-    // (`http.method` vs `http_method` under underscore escaping). Reserved
-    // labels are rejected before any column is written.
     let mut tags = Vec::with_capacity(attrs.len());
     for attr in attrs {
-        snafu::ensure!(
-            !attr.key.is_empty(),
-            error::InvalidOtlpMetricInputSnafu {
-                reason: "OTLP attribute key is empty".to_string(),
-            }
-        );
+        if attr.key.is_empty() {
+            return Err("OTLP attribute key is empty".to_string());
+        }
         let Some(value) = scalar_value_string(attr.value.as_ref()) else {
             continue;
         };
         let mut key = translate_label_name(&attr.key, strategy);
         if let Some(prefix) = prefix {
-            key = format!("{prefix}{key}");
+            key.insert_str(0, prefix);
         }
-        // OTLP attribute keys may include __name__, but Prometheus metric identity comes from
-        // the OTLP metric name. Reject collisions after translation and scope prefixing.
-        // https://opentelemetry.io/docs/specs/otel/compatibility/prometheus_and_openmetrics/#metric-metadata-1
-        if key == OTLP_AGGREGATION_TEMPORALITY_LABEL || key == crate::prom_store::METRIC_NAME_LABEL
-        {
-            return Err(error::InvalidOtlpMetricInputSnafu {
-                reason: format!("OTLP attribute resolves to reserved label `{key}`"),
-            }
-            .build());
-        }
+        validate(&key)?;
         tags.push((key, value));
     }
-    row_writer::write_tags(writer, tags.into_iter(), row)?;
-    Ok(())
+    Ok(tags)
+}
+
+fn shared_tags(
+    attrs: &ResolvedAttributes,
+) -> std::result::Result<impl Iterator<Item = (&str, String)>, String> {
+    attrs
+        .as_ref()
+        .map(|tags| tags.iter().map(|(k, v)| (k.as_str(), v.clone())))
+        .map_err(Clone::clone)
 }
 
 fn write_timestamp(
@@ -1078,35 +1079,27 @@ fn has_no_recorded_value(flags: u32) -> bool {
     flags & DataPointFlags::NoRecordedValueMask as u32 != 0
 }
 
-fn write_tags_and_timestamp(
+fn write_tags_and_timestamp<K: AsRef<str> + Into<String>>(
     table: &mut TableData,
     row: &mut Vec<Value>,
-    resource_attrs: Option<&Vec<KeyValue>>,
-    scope_attrs: Option<&Vec<KeyValue>>,
-    data_point_attrs: Option<&Vec<KeyValue>>,
+    resource_attrs: Option<&ResolvedAttributes>,
+    scope_attrs: Option<&ResolvedAttributes>,
+    data_point_attrs: std::result::Result<impl IntoIterator<Item = (K, String)>, String>,
     timestamp_nanos: i64,
     metric_ctx: &OtlpMetricCtx,
 ) -> Result<()> {
-    // TODO(shuiyisong): check `__type__` and `__unit__` tags in prometheus
-    write_attributes(
-        table,
-        row,
-        resource_attrs,
-        AttributeType::Resource,
-        metric_ctx,
-    )?;
-    write_attributes(table, row, scope_attrs, AttributeType::Scope, metric_ctx)?;
-    write_attributes(
-        table,
-        row,
-        data_point_attrs,
-        AttributeType::DataPoint,
-        metric_ctx,
-    )?;
-
-    write_timestamp(table, row, timestamp_nanos, metric_ctx)?;
-
-    Ok(())
+    let invalid = |reason: String| error::InvalidOtlpMetricInputSnafu { reason }.build();
+    let resource_tags = resource_attrs
+        .map(shared_tags)
+        .transpose()
+        .map_err(invalid)?;
+    let scope_tags = scope_attrs.map(shared_tags).transpose().map_err(invalid)?;
+    let data_point_tags = data_point_attrs.map_err(invalid)?;
+    for tags in [resource_tags, scope_tags].into_iter().flatten() {
+        row_writer::write_tags(table, tags, row)?;
+    }
+    row_writer::write_tags(table, data_point_tags.into_iter(), row)?;
+    write_timestamp(table, row, timestamp_nanos, metric_ctx)
 }
 
 /// encode this gauge metric
@@ -1117,8 +1110,8 @@ fn encode_gauge(
     table_writer: &mut MultiTableData,
     name: &str,
     gauge: &Gauge,
-    resource_attrs: Option<&Vec<KeyValue>>,
-    scope_attrs: Option<&Vec<KeyValue>>,
+    resource_attrs: Option<&ResolvedAttributes>,
+    scope_attrs: Option<&ResolvedAttributes>,
     metric_ctx: &OtlpMetricCtx,
     exemplars: &mut Vec<exemplars::RowExemplars>,
 ) -> Result<()> {
@@ -1135,7 +1128,11 @@ fn encode_gauge(
             &mut row,
             resource_attrs,
             scope_attrs,
-            Some(data_point.attributes.as_ref()),
+            resolve_attributes(
+                &data_point.attributes,
+                AttributeType::DataPoint,
+                metric_ctx.metric_translation_strategy,
+            ),
             data_point.time_unix_nano as i64,
             metric_ctx,
         )?;
@@ -1160,8 +1157,8 @@ fn encode_sum(
     table_writer: &mut MultiTableData,
     name: &str,
     sum: &Sum,
-    resource_attrs: Option<&Vec<KeyValue>>,
-    scope_attrs: Option<&Vec<KeyValue>>,
+    resource_attrs: Option<&ResolvedAttributes>,
+    scope_attrs: Option<&ResolvedAttributes>,
     metric_ctx: &OtlpMetricCtx,
     exemplars: &mut Vec<exemplars::RowExemplars>,
 ) -> Result<()> {
@@ -1182,7 +1179,11 @@ fn encode_sum(
             &mut row,
             resource_attrs,
             scope_attrs,
-            Some(data_point.attributes.as_ref()),
+            resolve_attributes(
+                &data_point.attributes,
+                AttributeType::DataPoint,
+                metric_ctx.metric_translation_strategy,
+            ),
             data_point.time_unix_nano as i64,
             metric_ctx,
         )?;
@@ -1199,6 +1200,32 @@ fn encode_sum(
     }
 
     Ok(())
+}
+
+fn distribution_rows<I: ExactSizeIterator<Item = (f64, f64)>>(
+    table: &mut TableData,
+    mut template: Vec<Value>,
+    label: &str,
+    values: I,
+) -> Result<impl Iterator<Item = Vec<Value>> + use<I>> {
+    let tag = table.ensure_column_by_name(label, ColumnDataType::String, SemanticType::Tag)?;
+    let field = table.ensure_column_by_name(
+        greptime_value(),
+        ColumnDataType::Float64,
+        SemanticType::Field,
+    )?;
+    template.resize(table.num_columns(), Value::default());
+    let len = values.len();
+    Ok(values.enumerate().map(move |(i, (bound, value))| {
+        let mut row = if i + 1 == len {
+            std::mem::take(&mut template)
+        } else {
+            template.clone()
+        };
+        row[tag].value_data = Some(ValueData::StringValue(bound.to_string()));
+        row[field].value_data = Some(ValueData::F64Value(value));
+        row
+    }))
 }
 
 const HISTOGRAM_LE_COLUMN: &str = "le";
@@ -1220,19 +1247,19 @@ const HISTOGRAM_LE_COLUMN: &str = "le";
 fn encode_histogram(
     table_writer: &mut MultiTableData,
     name: &str,
+    tables: &DistributionTables,
     hist: &Histogram,
-    resource_attrs: Option<&Vec<KeyValue>>,
-    scope_attrs: Option<&Vec<KeyValue>>,
+    resource_attrs: Option<&ResolvedAttributes>,
+    scope_attrs: Option<&ResolvedAttributes>,
     metric_ctx: &OtlpMetricCtx,
     outcome: &mut MetricsIngestOutcome,
     exemplars: &mut Vec<exemplars::RowExemplars>,
 ) -> Result<()> {
-    let normalized_name = name;
-
-    let bucket_table_name = format!("{}{}", normalized_name, BUCKET_TABLE_SUFFIX);
-    let sum_table_name = format!("{}{}", normalized_name, SUM_TABLE_SUFFIX);
-    let count_table_name = format!("{}{}", normalized_name, COUNT_TABLE_SUFFIX);
-
+    let DistributionTables {
+        series: bucket_table_name,
+        sum: sum_table_name,
+        count: count_table_name,
+    } = tables;
     let is_delta = matches!(
         AggregationTemporality::try_from(hist.aggregation_temporality),
         Ok(AggregationTemporality::Delta)
@@ -1244,8 +1271,13 @@ fn encode_histogram(
             continue;
         }
 
+        let point_attrs = resolve_attributes(
+            &data_point.attributes,
+            AttributeType::DataPoint,
+            metric_ctx.metric_translation_strategy,
+        );
         let bucket_table =
-            table_writer.get_or_default_table_data(&bucket_table_name, APPROXIMATE_COLUMN_COUNT, 0);
+            table_writer.get_or_default_table_data(bucket_table_name, APPROXIMATE_COLUMN_COUNT, 0);
         let no_recorded_value = has_no_recorded_value(data_point.flags);
         if no_recorded_value {
             bucket_table.reserve_rows(data_point.explicit_bounds.len());
@@ -1312,27 +1344,28 @@ fn encode_histogram(
             }
         }
         let mut by_bucket = by_bucket.into_iter();
-        for (bound, value) in bucket_values {
-            let mut bucket_row = bucket_table.alloc_one_row();
-            write_tags_and_timestamp(
-                bucket_table,
-                &mut bucket_row,
-                resource_attrs,
-                scope_attrs,
-                Some(data_point.attributes.as_ref()),
-                data_point.time_unix_nano as i64,
-                metric_ctx,
-            )?;
-            write_temporality_tag(bucket_table, &mut bucket_row, is_delta)?;
-            // Preserve existing OTLP series identities, including the "inf" bucket.
-            row_writer::write_tag(bucket_table, HISTOGRAM_LE_COLUMN, bound, &mut bucket_row)?;
-            row_writer::write_f64(bucket_table, greptime_value(), value, &mut bucket_row)?;
-
+        let mut template = bucket_table.alloc_one_row();
+        write_tags_and_timestamp(
+            bucket_table,
+            &mut template,
+            resource_attrs,
+            scope_attrs,
+            shared_tags(&point_attrs),
+            data_point.time_unix_nano as i64,
+            metric_ctx,
+        )?;
+        write_temporality_tag(bucket_table, &mut template, is_delta)?;
+        for bucket_row in distribution_rows(
+            bucket_table,
+            template,
+            HISTOGRAM_LE_COLUMN,
+            bucket_values.into_iter(),
+        )? {
             if let Some(bucket_exemplars) = by_bucket.next() {
                 exemplars::append(
                     exemplars,
                     bucket_exemplars,
-                    &bucket_table_name,
+                    bucket_table_name,
                     bucket_table.num_rows(),
                     metric_ctx,
                 );
@@ -1342,7 +1375,7 @@ fn encode_histogram(
 
         if let Some(sum) = data_point.sum {
             let sum_table = table_writer.get_or_default_table_data(
-                &sum_table_name,
+                sum_table_name,
                 APPROXIMATE_COLUMN_COUNT,
                 hist.data_points.len(),
             );
@@ -1352,7 +1385,7 @@ fn encode_histogram(
                 &mut sum_row,
                 resource_attrs,
                 scope_attrs,
-                Some(data_point.attributes.as_ref()),
+                shared_tags(&point_attrs),
                 data_point.time_unix_nano as i64,
                 metric_ctx,
             )?;
@@ -1367,7 +1400,7 @@ fn encode_histogram(
         }
 
         let count_table = table_writer.get_or_default_table_data(
-            &count_table_name,
+            count_table_name,
             APPROXIMATE_COLUMN_COUNT,
             hist.data_points.len(),
         );
@@ -1377,7 +1410,7 @@ fn encode_histogram(
             &mut count_row,
             resource_attrs,
             scope_attrs,
-            Some(data_point.attributes.as_ref()),
+            shared_tags(&point_attrs),
             data_point.time_unix_nano as i64,
             metric_ctx,
         )?;
@@ -1450,21 +1483,23 @@ pub(crate) fn histogram_data_point_rejection(data_point: &HistogramDataPoint) ->
 
 fn encode_summary(
     table_writer: &mut MultiTableData,
-    name: &str,
+    tables: &DistributionTables,
     summary: &Summary,
-    resource_attrs: Option<&Vec<KeyValue>>,
-    scope_attrs: Option<&Vec<KeyValue>>,
+    resource_attrs: Option<&ResolvedAttributes>,
+    scope_attrs: Option<&ResolvedAttributes>,
     metric_ctx: &OtlpMetricCtx,
 ) -> Result<()> {
-    // 1. quantile table
-    // 2. count table
-    // 3. sum table
-
-    let metric_name = name;
-    let count_name = format!("{}{}", metric_name, COUNT_TABLE_SUFFIX);
-    let sum_name = format!("{}{}", metric_name, SUM_TABLE_SUFFIX);
-
+    let DistributionTables {
+        series: metric_name,
+        sum: sum_name,
+        count: count_name,
+    } = tables;
     for data_point in &summary.data_points {
+        let point_attrs = resolve_attributes(
+            &data_point.attributes,
+            AttributeType::DataPoint,
+            metric_ctx.metric_translation_strategy,
+        );
         let stale = has_no_recorded_value(data_point.flags);
         let value_or_stale = |value: f64| {
             if stale {
@@ -1473,37 +1508,33 @@ fn encode_summary(
                 value
             }
         };
-        {
-            let quantile_table = table_writer.get_or_default_table_data(
+        if !data_point.quantile_values.is_empty() {
+            let table = table_writer.get_or_default_table_data(
                 metric_name,
                 APPROXIMATE_COLUMN_COUNT,
-                summary.data_points.len(),
+                data_point.quantile_values.len(),
             );
-
-            for quantile in &data_point.quantile_values {
-                let mut row = quantile_table.alloc_one_row();
-                write_tags_and_timestamp(
-                    quantile_table,
-                    &mut row,
-                    resource_attrs,
-                    scope_attrs,
-                    Some(data_point.attributes.as_ref()),
-                    data_point.time_unix_nano as i64,
-                    metric_ctx,
-                )?;
-                row_writer::write_tag(quantile_table, "quantile", quantile.quantile, &mut row)?;
-                row_writer::write_f64(
-                    quantile_table,
-                    greptime_value(),
-                    value_or_stale(quantile.value),
-                    &mut row,
-                )?;
-                quantile_table.add_row(row);
+            let mut template = table.alloc_one_row();
+            write_tags_and_timestamp(
+                table,
+                &mut template,
+                resource_attrs,
+                scope_attrs,
+                shared_tags(&point_attrs),
+                data_point.time_unix_nano as i64,
+                metric_ctx,
+            )?;
+            let values = data_point
+                .quantile_values
+                .iter()
+                .map(|q| (q.quantile, value_or_stale(q.value)));
+            for row in distribution_rows(table, template, "quantile", values)? {
+                table.add_row(row);
             }
         }
         {
             let count_table = table_writer.get_or_default_table_data(
-                &count_name,
+                count_name,
                 APPROXIMATE_COLUMN_COUNT,
                 summary.data_points.len(),
             );
@@ -1513,7 +1544,7 @@ fn encode_summary(
                 &mut row,
                 resource_attrs,
                 scope_attrs,
-                Some(data_point.attributes.as_ref()),
+                shared_tags(&point_attrs),
                 data_point.time_unix_nano as i64,
                 metric_ctx,
             )?;
@@ -1529,7 +1560,7 @@ fn encode_summary(
         }
         {
             let sum_table = table_writer.get_or_default_table_data(
-                &sum_name,
+                sum_name,
                 APPROXIMATE_COLUMN_COUNT,
                 summary.data_points.len(),
             );
@@ -1540,7 +1571,7 @@ fn encode_summary(
                 &mut row,
                 resource_attrs,
                 scope_attrs,
-                Some(data_point.attributes.as_ref()),
+                shared_tags(&point_attrs),
                 data_point.time_unix_nano as i64,
                 metric_ctx,
             )?;
@@ -2335,6 +2366,14 @@ mod tests {
         );
     }
 
+    fn test_scope_attrs() -> ResolvedAttributes {
+        resolve_attributes(
+            &[keyvalue("scope", "otel")],
+            AttributeType::Scope,
+            Default::default(),
+        )
+    }
+
     #[test]
     fn test_encode_gauge() {
         let mut tables = MultiTableData::default();
@@ -2358,8 +2397,8 @@ mod tests {
             &mut tables,
             "datamon",
             &gauge,
-            Some(&vec![]),
-            Some(&vec![keyvalue("scope", "otel")]),
+            None,
+            Some(&test_scope_attrs()),
             &OtlpMetricCtx::default(),
             &mut Vec::new(),
         )
@@ -2409,8 +2448,8 @@ mod tests {
             &mut tables,
             "datamon",
             &sum,
-            Some(&vec![]),
-            Some(&vec![keyvalue("scope", "otel")]),
+            None,
+            Some(&test_scope_attrs()),
             &OtlpMetricCtx::default(),
             &mut Vec::new(),
         )
@@ -2458,10 +2497,14 @@ mod tests {
         let summary = Summary { data_points };
         encode_summary(
             &mut tables,
-            "datamon",
+            &DistributionTables {
+                series: "datamon".into(),
+                sum: "datamon_sum".into(),
+                count: "datamon_count".into(),
+            },
             &summary,
-            Some(&vec![]),
-            Some(&vec![keyvalue("scope", "otel")]),
+            None,
+            Some(&test_scope_attrs()),
             &OtlpMetricCtx::default(),
         )
         .unwrap();
@@ -2544,9 +2587,14 @@ mod tests {
         encode_histogram(
             &mut tables,
             "histo",
+            &DistributionTables {
+                series: "histo_bucket".into(),
+                sum: "histo_sum".into(),
+                count: "histo_count".into(),
+            },
             &histogram,
-            Some(&vec![]),
-            Some(&vec![keyvalue("scope", "otel")]),
+            None,
+            Some(&test_scope_attrs()),
             &OtlpMetricCtx::default(),
             &mut outcome,
             &mut Vec::new(),
@@ -4067,5 +4115,188 @@ mod tests {
             tag_values(&conversion.requests, "cpu", "raw"),
             vec!["abcd".to_string()]
         );
+    }
+
+    #[test]
+    fn test_invalid_data_point_leaves_table_without_columns() {
+        let mut table = TableData::new(0, 1);
+        let mut row = table.alloc_one_row();
+        let ctx = OtlpMetricCtx::default();
+        let resource = Ok(vec![("host".to_string(), "server".to_string())]);
+        let point = resolve_attributes(
+            &[keyvalue("__name__", "bad")],
+            AttributeType::DataPoint,
+            ctx.metric_translation_strategy,
+        );
+        let result =
+            write_tags_and_timestamp(&mut table, &mut row, Some(&resource), None, point, 0, &ctx);
+        assert!(matches!(
+            result,
+            Err(error::Error::InvalidOtlpMetricInput { .. })
+        ));
+        assert_eq!(table.num_columns(), 0);
+    }
+
+    #[test]
+    fn test_boundary_errors_are_deferred_per_point() {
+        for resource_error in [true, false] {
+            let mut ctx = OtlpMetricCtx {
+                promote_all_resource_attrs: true,
+                promote_scope_attrs: true,
+                ..Default::default()
+            };
+            let mut request = gauge_request(
+                if resource_error {
+                    vec![keyvalue("__name__", "bad")]
+                } else {
+                    vec![]
+                },
+                "requests",
+            );
+            let scope = &mut request.resource_metrics[0].scope_metrics[0];
+            scope.scope = Some(InstrumentationScope {
+                attributes: vec![keyvalue("", "bad")],
+                ..Default::default()
+            });
+            let Some(metric::Data::Gauge(gauge)) = &mut scope.metrics[0].data else {
+                unreachable!()
+            };
+            let mut point = gauge.data_points.pop().unwrap();
+            point
+                .attributes
+                .push(keyvalue(OTLP_AGGREGATION_TEMPORALITY_LABEL, "bad"));
+            let empty = to_grpc_insert_requests(request.clone(), &mut ctx).unwrap();
+            assert_eq!(empty.outcome.rejected_data_points, 0);
+            assert!(empty.outcome.error_message.is_none());
+            request.resource_metrics[0].scope_metrics[0].metrics[0].data =
+                Some(metric::Data::Gauge(Gauge {
+                    data_points: vec![
+                        NumberDataPoint {
+                            time_unix_nano: u64::MAX,
+                            ..Default::default()
+                        },
+                        point.clone(),
+                        point,
+                    ],
+                }));
+            let result = to_grpc_insert_requests(request, &mut ctx).unwrap();
+            assert_eq!(3, result.outcome.rejected_data_points);
+            assert_eq!(0, result.rows);
+            let message = result.outcome.error_message.unwrap();
+            assert!(
+                message.starts_with("Invalid OTLP metric input: invalid OTLP data-point timestamp")
+            );
+            let reason = if resource_error {
+                "reserved label `__name__`"
+            } else {
+                "attribute key is empty"
+            };
+            assert_eq!(2, message.matches(reason).count());
+        }
+    }
+
+    #[test]
+    fn test_distribution_templates_preserve_attribute_precedence() {
+        set_default_prefix(None).unwrap();
+        let attrs = vec![keyvalue("otel_scope_team", "point")];
+        let mut hist = histogram_metric("latency");
+        let Some(metric::Data::Histogram(h)) = &mut hist.data else {
+            unreachable!()
+        };
+        let point = &mut h.data_points[0];
+        point.attributes = attrs.clone();
+        point.bucket_counts = vec![0, 1, 0];
+        point.explicit_bounds = vec![0.5, 1.0];
+        let summary = Metric {
+            name: "size".into(),
+            data: Some(metric::Data::Summary(Summary {
+                data_points: vec![
+                    SummaryDataPoint {
+                        attributes: attrs.clone(),
+                        quantile_values: vec![
+                            ValueAtQuantile {
+                                quantile: 0.5,
+                                value: 1.0,
+                            },
+                            ValueAtQuantile {
+                                quantile: 0.9,
+                                value: 2.0,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    SummaryDataPoint {
+                        attributes: attrs,
+                        ..Default::default()
+                    },
+                ],
+            })),
+            ..Default::default()
+        };
+        let mut request = metrics_request(vec![hist, summary]);
+        let resource = &mut request.resource_metrics[0];
+        resource.resource = Some(Resource {
+            attributes: vec![
+                keyvalue("otel_scope_team", "resource"),
+                keyvalue("otel_scope_zone", "resource"),
+            ],
+            ..Default::default()
+        });
+        resource.scope_metrics[0].scope = Some(InstrumentationScope {
+            attributes: vec![
+                keyvalue("team", "scope"),
+                keyvalue("zone", "scope"),
+                keyvalue("__name__", "safe"),
+            ],
+            ..Default::default()
+        });
+        let mut ctx = OtlpMetricCtx {
+            promote_all_resource_attrs: true,
+            promote_scope_attrs: true,
+            ..Default::default()
+        };
+        let result = to_grpc_insert_requests(request, &mut ctx).unwrap();
+        assert_eq!(3, result.outcome.accepted_data_points);
+        let rows = &result.requests;
+        for (name, n) in [
+            ("latency_bucket", 3),
+            ("latency_sum", 1),
+            ("latency_count", 1),
+            ("size", 2),
+            ("size_sum", 2),
+            ("size_count", 2),
+        ] {
+            assert_eq!(tag_values(rows, name, "otel_scope_team"), vec!["point"; n]);
+            assert_eq!(tag_values(rows, name, "otel_scope_zone"), vec!["scope"; n]);
+            assert_eq!(
+                tag_values(rows, name, "otel_scope___name__"),
+                vec!["safe"; n]
+            );
+        }
+        assert_eq!(
+            tag_values(rows, "latency_bucket", "le"),
+            ["0.5", "1", "inf"]
+        );
+        assert_eq!(tag_values(rows, "size", "quantile"), ["0.5", "0.9"]);
+    }
+
+    #[test]
+    fn test_distribution_template_rejects_builtin_collisions() {
+        set_default_prefix(None).unwrap();
+        for key in [greptime_timestamp(), greptime_value()] {
+            let mut metric = histogram_metric("latency");
+            let Some(metric::Data::Histogram(hist)) = &mut metric.data else {
+                unreachable!()
+            };
+            hist.data_points[0].attributes.push(keyvalue(key, "bad"));
+            let result = to_grpc_insert_requests(
+                metrics_request(vec![metric]),
+                &mut OtlpMetricCtx::default(),
+            )
+            .unwrap();
+            assert_eq!(1, result.outcome.rejected_data_points);
+            assert!(result.outcome.error_message.unwrap().contains(key));
+            assert_eq!(0, result.rows);
+        }
     }
 }
