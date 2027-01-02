@@ -14,6 +14,8 @@
 
 //! Constants.
 
+use datatypes::series::UNREAD_LABELS;
+
 use crate::storage::descriptors::ColumnId;
 
 // ---------- Reserved column ids ----------------------------------------------
@@ -98,10 +100,11 @@ pub const OP_TYPE_COLUMN_NAME: &str = "__op_type";
 pub const PRIMARY_KEY_COLUMN_NAME: &str = "__primary_key";
 
 /// Internal Column Name
-static INTERNAL_COLUMN_VEC: [&str; 3] = [
+static INTERNAL_COLUMN_VEC: [&str; 4] = [
     SEQUENCE_COLUMN_NAME,
     OP_TYPE_COLUMN_NAME,
     PRIMARY_KEY_COLUMN_NAME,
+    UNREAD_LABELS,
 ];
 
 pub fn is_internal_column(name: &str) -> bool {
@@ -127,6 +130,7 @@ mod tests {
         assert!(is_internal_column(SEQUENCE_COLUMN_NAME));
         assert!(is_internal_column(OP_TYPE_COLUMN_NAME));
         assert!(is_internal_column(PRIMARY_KEY_COLUMN_NAME));
+        assert!(is_internal_column(UNREAD_LABELS));
 
         // don't contain internal column names
         assert!(!is_internal_column("my__column"));

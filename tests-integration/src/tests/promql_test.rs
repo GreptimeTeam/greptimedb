@@ -23936,6 +23936,9 @@ async fn assert_wide_label_queries_match_reference(instance: &Arc<Instance>) {
         "count(wide_a or wide_b)",
         "quantile(0.5, wide_a / wide_b)",
         "count by (job) (wide_a unless wide_b)",
+        "wide_a and ignoring(__unread_labels) wide_b",
+        "sum by (job, __unread_labels) (wide_a)",
+        "count(sum without (pod, __unread_labels) (wide_a))",
         "sum without (pod) (wide_a)",
         "count(sum without (pod) (wide_a))",
         "label_replace(wide_a, \"label_01\", \"\", \"pod\", \"p0\") and wide_b",
@@ -24064,23 +24067,6 @@ async fn native_promql_over_wide_labels_matches_reference() {
         .build()
         .await;
     assert_wide_label_queries_match_reference(standalone.fe_instance()).await;
-    // A label of another table can have the name, and the form, of the digest.
-    let ctx = QueryContext::arc();
-    for sql in [
-        "CREATE TABLE moo (`<unread labels>` STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, \
-         PRIMARY KEY(`<unread labels>`))",
-        "INSERT INTO moo VALUES (NULL, 60000, 1), ('00000000000000000000000000000000', 60000, 2), \
-         ('x', 60000, 3)",
-    ] {
-        execute_all(standalone.fe_instance(), sql, ctx.clone()).await;
-    }
-    for query in ["count(moo)", "count(moo and moo)", "count(moo / moo)"] {
-        let (rows, ran_natively) =
-            time_split_rows(standalone.fe_instance(), "public", true, query).await;
-        assert!(ran_natively, "{query}: the native route must run");
-        assert!(!rows.is_empty(), "{query}");
-        assert!(rows.iter().all(|row| row.2 == 3.0), "{query}: {rows:?}");
-    }
     // The region reads the labels after evaluation when it can drop series itself.
     for (query, late) in [
         ("wide_a > 20", true),

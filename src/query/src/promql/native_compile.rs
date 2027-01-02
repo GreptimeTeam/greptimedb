@@ -34,7 +34,7 @@ use std::time::Duration;
 use datafusion::error::{DataFusionError, Result};
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use datatypes::series::time::{EvalGrid, GridSpec};
-use datatypes::series::{SeriesLabels, SeriesOrdering};
+use datatypes::series::{SeriesLabels, SeriesOrdering, UNREAD_LABELS};
 use promql::extension_plan::FieldKind;
 use promql::histogram_eval::{HistogramFunction, NativeHistogramFunction};
 use promql::info::InfoSelector;
@@ -917,6 +917,7 @@ fn vector_aggregate(context: &Context, aggregate: &AggregateExpr) -> Result<Nati
                      literal"
                 )));
             };
+            check_written_label(val)?;
             BoundVectorOp::CountValues {
                 label: Arc::from(val.as_str()),
                 group,
@@ -1809,7 +1810,20 @@ fn absent_labels_of(expr: &PromExpr) -> Result<SeriesLabels> {
             matches_empty: matcher.is_match(""),
         })
         .collect::<Vec<_>>();
+    for matcher in &matchers {
+        check_written_label(&matcher.name)?;
+    }
     absent_labels(&matchers)
+}
+
+/// Rejects a label that the query gives to a series when its name is taken by [`UNREAD_LABELS`].
+fn check_written_label(name: &str) -> Result<()> {
+    if name == UNREAD_LABELS {
+        return Err(DataFusionError::Plan(format!(
+            "invalid label name {name:?}"
+        )));
+    }
+    Ok(())
 }
 
 /// Binds `function` over the range selector `vs[range]` into a window over the raw input.
@@ -2514,6 +2528,7 @@ fn label_rewrite<'a>(
             )));
         }
     };
+    check_written_label(rewrite.destination())?;
     Ok(Some((rewrite, vector)))
 }
 

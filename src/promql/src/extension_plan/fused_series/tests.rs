@@ -6037,8 +6037,8 @@ fn absent_tags_share_a_null_array_but_empty_strings_are_present() {
 /// Long labels end a batch before its rows do, and the series that did not fit starts the next one.
 #[tokio::test]
 async fn a_batch_holds_a_bounded_size_of_labels() {
-    let long = "x".repeat(20 << 20);
-    let chunks = ["a", long.as_str(), long.as_str(), "b"].map(|host| {
+    let (long, other) = ("x".repeat(20 << 20), "x".repeat(17 << 20));
+    let chunks = ["a", long.as_str(), other.as_str(), "b"].map(|host| {
         EvaluatedChunk::try_new(
             Series {
                 metric: metric(&[(HOST, host)], None),
@@ -6064,7 +6064,7 @@ async fn a_batch_holds_a_bounded_size_of_labels() {
         hosts.map(str::len).collect::<Vec<_>>()
     });
     assert_eq!(
-        vec![vec![1], vec![20 << 20], vec![20 << 20, 1]],
+        vec![vec![1], vec![20 << 20], vec![17 << 20, 1]],
         lengths.collect::<Vec<_>>()
     );
 }

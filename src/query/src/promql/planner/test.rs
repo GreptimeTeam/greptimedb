@@ -6808,45 +6808,60 @@ async fn native_scans_read_only_the_labels_a_statement_needs() {
     }
 }
 
-/// A label that the query makes can have the name of a label that stands for others.
+/// A label that the query makes can have the name of the series ID, but not that of the digest.
 #[tokio::test]
-async fn native_queries_can_make_a_label_with_the_name_of_a_stand_in() {
+async fn native_queries_cannot_make_a_label_with_the_name_of_the_digest() {
     let state = build_query_engine_state();
     for query in [
         "vector(1) and label_replace(vector(2), \"{}\", \"0\", \"src\", \".*\")",
         "count(label_replace(some_metric, \"{}\", \"1\", \"tag_0\", \".*\"))",
         "label_join(some_metric, \"{}\", \"-\", \"tag_0\", \"tag_1\")",
         "count_values(\"{}\", some_metric)",
+        "absent(some_metric{{}=\"1\"})",
     ] {
-        for label in [UNREAD_LABELS, "__tsid"] {
+        for (label, valid) in [(UNREAD_LABELS, false), ("__tsid", true)] {
             let query = query.replace("{}", label);
-            PromPlanner::stmt_to_plan_with_annotations(
+            let plan = PromPlanner::stmt_to_plan_with_annotations(
                 count_projection_metric_provider(&["tag_0", "tag_1"], true).await,
                 &build_eval_stmt(&query),
                 &state,
                 None,
                 true,
             )
-            .await
-            .unwrap_or_else(|error| panic!("{query}: {error:?}"));
+            .await;
+            match plan {
+                Ok(_) => assert!(valid, "{query}"),
+                Err(error) => {
+                    let error = format!("{error:?}");
+                    assert!(
+                        !valid && error.contains("invalid label name"),
+                        "{query}: {error}"
+                    );
+                }
+            }
         }
     }
 }
 
-/// A Narthex scan binds the name to the digest, so it cannot read a column that has it.
+/// A Narthex scan binds this name to the digest, so a column that has it must not reach one.
 #[tokio::test]
-async fn native_sources_reject_a_narthex_column_with_the_name_of_the_digest() {
-    let error = PromPlanner::stmt_to_plan_with_annotations(
-        count_projection_metric_provider(&["tag_0", UNREAD_LABELS], true).await,
-        &build_eval_stmt("count(some_metric)"),
-        &build_query_engine_state(),
-        None,
-        true,
-    )
-    .await
-    .unwrap_err();
-    let error = format!("{error:?}");
-    assert!(error.contains("invalid label name"), "{error}");
+async fn native_sources_decline_a_column_with_the_name_of_the_digest() {
+    for query in ["count(some_metric)", "count({__name__=~\"some_metric\"})"] {
+        let error = PromPlanner::stmt_to_plan_with_annotations(
+            count_projection_metric_provider(&["tag_0", UNREAD_LABELS], true).await,
+            &build_eval_stmt(query),
+            &build_query_engine_state(),
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains("tag_named_unread_labels"),
+            "{query}: {error}"
+        );
+    }
 }
 
 /// A selector whose labels are only compared binds a digest of the labels that nothing names. Its

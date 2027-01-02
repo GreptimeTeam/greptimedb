@@ -533,10 +533,4 @@ fn a_digest_ignores_empty_values_and_follows_dropped_labels() {
     ] {
         assert_ne!(complete.digest(all), other.digest(all), "{other:?}");
     }
-    // A user's label of the same name is an ordinary one, even if its value is a hex number.
-    let zeros = "0".repeat(32);
-    assert_ne!(
-        series(&[(UNREAD_LABELS, &zeros)]).digest(all),
-        series(&[]).digest(all)
-    );
 }

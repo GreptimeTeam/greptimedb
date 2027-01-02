@@ -70,9 +70,9 @@ pub struct Label {
 /// The label that stands for the labels a scan read but did not keep. Its value is the sum of their
 /// [`label_digest`]s, as [`unread_labels_value`] writes it.
 ///
-/// A user's label can have this name too. Its value does not have the form of a digest, so it stays
-/// an ordinary label.
-pub const UNREAD_LABELS: &str = "<unread labels>";
+/// No other label can have this name, whatever its value: a table cannot have a column of this
+/// name, and a query cannot write it.
+pub const UNREAD_LABELS: &str = "__unread_labels";
 
 /// The digest of one label. The digest of a label set is the wrapping sum of those of its labels,
 /// so a set can be digested in parts and in any order.
@@ -87,14 +87,13 @@ pub fn label_digest(name: &str, value: &str) -> u128 {
 /// apart from the series without that label, and still compares equal to it.
 pub fn unread_labels_value(digest: u128, series_id: Option<u64>) -> String {
     match series_id {
-        Some(id) => format!("\0{digest:032x} {id}"),
-        None => format!("\0{digest:032x}"),
+        Some(id) => format!("{digest:032x} {id}"),
+        None => format!("{digest:032x}"),
     }
 }
 
-/// The digest that `value` carries, or `None` when [`unread_labels_value`] did not write it.
-pub fn unread_labels_digest(value: &str) -> Option<u128> {
-    u128::from_str_radix(value.strip_prefix('\0')?.get(..32)?, 16).ok()
+fn unread_labels_digest(value: &str) -> Option<u128> {
+    u128::from_str_radix(value.get(..32)?, 16).ok()
 }
 
 /// The PromQL-visible labels of one series: an optional metric name (`__name__`)
