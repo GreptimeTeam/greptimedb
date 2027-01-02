@@ -520,13 +520,8 @@ impl SeriesState {
             .primary_key
             .as_ref()
             .map_or(0, SeriesIdentity::retained_bytes);
-        let metric: usize = self.metric.name().map_or(0, |name| name.len())
-            + self
-                .metric
-                .tags()
-                .iter()
-                .map(|tag| tag.name.len() + tag.value.len())
-                .sum::<usize>();
+        let metric: usize =
+            self.metric.name().map_or(0, |name| name.len()) + self.metric.tag_sizes().1;
         std::mem::size_of::<SeriesState>() + primary_key + metric
     }
 }
@@ -1841,10 +1836,7 @@ impl RowEvaluator<'_> {
 
 /// Whether `metric` is marked as OTLP delta temporality.
 pub(crate) fn is_delta_temporality(metric: &SeriesLabels) -> bool {
-    metric.tags().iter().any(|label| {
-        &*label.name == OTLP_AGGREGATION_TEMPORALITY_LABEL
-            && &*label.value == GREPTIME_TEMPORALITY_DELTA
-    })
+    metric.get(OTLP_AGGREGATION_TEMPORALITY_LABEL) == Some(GREPTIME_TEMPORALITY_DELTA)
 }
 
 /// Rejects a modifier on a function Prometheus does not allow it with

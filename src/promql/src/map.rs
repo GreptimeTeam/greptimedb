@@ -39,7 +39,7 @@ use datatypes::series::samples::{
     DenseSamplesRef, HistogramSamples, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
 use datatypes::series::time::{GridRange, TimeAxis};
-use datatypes::series::{Label, SeriesLabels};
+use datatypes::series::SeriesLabels;
 
 use crate::histogram_eval::float_histogram::FloatHistogram;
 
@@ -337,9 +337,8 @@ pub(crate) fn drop_metric_name(metric: &SeriesLabels) -> Result<SeriesLabels> {
         result.remove("__name__");
         return Ok(result);
     }
-    let kept = metric.tags().iter();
-    let kept = kept.filter(|label| !reject(&label.name, &label.value));
-    SeriesLabels::try_new(None, kept.cloned().collect()).map_err(series_error)
+    let tags = metric.kept_tags(|name, value| !reject(name, value));
+    SeriesLabels::try_new(None, tags).map_err(series_error)
 }
 
 /// Builds a label set from the selected nonempty tags and the supplied metric name.
@@ -348,8 +347,8 @@ pub(crate) fn rebuild_labels(
     name: Option<Arc<str>>,
     keep: impl Fn(&str) -> bool,
 ) -> Result<SeriesLabels> {
-    let kept = |(name, value): &(&str, &str)| !value.is_empty() && keep(name);
-    if metric.iter_tags().all(|label| kept(&label)) {
+    let kept = |name: &str, value: &str| !value.is_empty() && keep(name);
+    if metric.iter_tags().all(|(name, value)| kept(name, value)) {
         // Nothing to drop: the shared label array already is the result, so hand it on
         // instead of copying it into a vector that the caller would then discard. A group key
         // outlives the scan, so it takes the materialized array rather than the batch view that
@@ -365,15 +364,7 @@ pub(crate) fn rebuild_labels(
         return Ok(unchanged);
     }
 
-    let tags = metric
-        .iter_tags()
-        .filter(kept)
-        .map(|(name, value)| Label {
-            name: Arc::from(name),
-            value: Arc::from(value),
-        })
-        .collect();
-    SeriesLabels::try_new(name, tags).map_err(series_error)
+    SeriesLabels::try_new(name, metric.kept_tags(kept)).map_err(series_error)
 }
 
 impl MathOp {

@@ -25,8 +25,9 @@ use datatypes::series::samples::{
 use datatypes::series::time::{EvalGrid, GridRange, GridSpec, TimeAxis};
 
 use super::{
-    GroupKey, Grouping, LabelMatcher, MatchOp, SortOrder, absent, absent_labels, calls, group_key,
-    limit_ratio, limitk, natural_less, sample_offset, scalar, sort_instant, topk, topk_at,
+    Grouping, LabelMatcher, LabelSetKey, MatchOp, SortOrder, absent, absent_labels, calls,
+    group_key, limit_ratio, limitk, natural_less, sample_offset, scalar, sort_instant, topk,
+    topk_at,
 };
 use crate::golden::{fold_pieces, parse_metric as metric};
 use crate::grid_series::reference::{
@@ -472,10 +473,8 @@ fn topk_ranks_a_point_with_a_partial_selection() {
         })
         .collect();
 
-    calls::take_label_lists();
     calls::take_ranks();
     let kept = topk(8.0, true, &Grouping::By(Vec::new()), &schema, &series).unwrap();
-    let lists = calls::take_label_lists();
     let comparisons = calls::take_ranks();
 
     let mut kept = rendered(&kept);
@@ -492,11 +491,6 @@ fn topk_ranks_a_point_with_a_partial_selection() {
             "__name__=s006",
             "__name__=s007"
         ],
-    );
-    assert_eq!(
-        lists,
-        series.len(),
-        "topk rebuilt a series' label list instead of reading the one it built"
     );
     // A full sort would make O(n log n) comparisons.
     assert!(
@@ -541,7 +535,7 @@ fn topk_breaks_ties_by_label_order() {
 /// Asserts that a single-point result holds each group's members in one run, in the order
 /// `expected` gives them; which group comes first is up to the implementation.
 fn assert_grouped_rank_order(result: &[Series], grouping: &Grouping, expected: &[&[&str]]) {
-    let mut runs: Vec<(GroupKey, Vec<String>)> = Vec::new();
+    let mut runs: Vec<(LabelSetKey, Vec<String>)> = Vec::new();
     for item in result {
         let key = group_key(&item.metric, grouping);
         match runs.last_mut() {
@@ -751,22 +745,22 @@ fn assert_same_membership(
     actual: &BTreeMap<String, Series>,
 ) {
     let grouping = grouping(spec[3], spec[4]);
-    let mut expected_counts: BTreeMap<(GroupKey, usize), usize> = BTreeMap::new();
+    let mut expected_counts: BTreeMap<(LabelSetKey, usize), usize> = BTreeMap::new();
     for (labels, dense) in expected {
         let key = group_key(&metric(labels), &grouping);
         for (point, row) in dense.iter().enumerate() {
             if row[0].is_some() {
-                *expected_counts.entry((key.clone(), point)).or_default() += 1;
+                *expected_counts.entry((key, point)).or_default() += 1;
             }
         }
     }
-    let mut actual_counts: BTreeMap<(GroupKey, usize), usize> = BTreeMap::new();
+    let mut actual_counts: BTreeMap<(LabelSetKey, usize), usize> = BTreeMap::new();
     for (labels, series) in actual {
         let key = group_key(&metric(labels), &grouping);
         let samples = &series.fields.as_slice()[0];
         for (point, row) in series.time.positions() {
             if !matches!(samples.sample(row), SampleRef::Missing) {
-                *actual_counts.entry((key.clone(), point)).or_default() += 1;
+                *actual_counts.entry((key, point)).or_default() += 1;
             }
         }
     }

@@ -10451,10 +10451,8 @@ fn join_raw(mut chunks: Vec<DecodedChunk>) -> Vec<DecodedChunk> {
 /// [`join_raw`] for evaluated pieces.
 fn join_evaluated(mut series: Vec<DecodedSeries>) -> Vec<DecodedSeries> {
     series.sort_by(|left, right| {
-        let (a, b) = (&left.metric, &right.metric);
-        (a.name().cmp(&b.name()))
-            .then_with(|| a.iter_tags().cmp(b.iter_tags()))
-            .then_with(|| left.positions.cmp(&right.positions))
+        (format!("{:?}", left.metric), &left.positions)
+            .cmp(&(format!("{:?}", right.metric), &right.positions))
     });
     let mut joined: Vec<DecodedSeries> = Vec::new();
     for chunk in series {

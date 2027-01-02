@@ -107,7 +107,7 @@ fn parse_omitted_labels_digest(value: &str) -> Option<u128> {
 /// The metric name is only the `__name__` value (see [`Self::name`]); this type is
 /// the whole label set a PromQL series shows. It is neither a canonical
 /// matching/grouping identity nor a storage identity (read key / primary key).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SeriesLabels {
     name: Option<Arc<str>>,
     tags: LabelStorage,
@@ -567,15 +567,35 @@ impl PartialEq for SeriesLabels {
         {
             return true;
         }
-        self.tags() == other.tags()
+        match (self.owned_tags(), other.owned_tags()) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.iter_tags().eq(other.iter_tags()),
+        }
     }
 }
 impl Eq for SeriesLabels {}
 
+impl std::fmt::Debug for SeriesLabels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        /// The labels of a series, as a map.
+        struct Tags<'a>(&'a SeriesLabels);
+        impl std::fmt::Debug for Tags<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_map().entries(self.0.iter_tags()).finish()
+            }
+        }
+        f.debug_struct("SeriesLabels")
+            .field("name", &self.name)
+            .field("tags", &Tags(self))
+            .finish()
+    }
+}
+
 impl std::hash::Hash for SeriesLabels {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::hash::Hash::hash(&self.name, state);
-        std::hash::Hash::hash(self.tags(), state);
+        self.iter_tags()
+            .for_each(|tag| std::hash::Hash::hash(&tag, state));
     }
 }
 
@@ -620,6 +640,31 @@ impl SeriesLabels {
                 .map(|(name, value)| (names.0[name].as_ref(), value))
         });
         owned.chain(view)
+    }
+
+    /// The label array, unless this is a view that nothing has expanded.
+    fn owned_tags(&self) -> Option<&[Label]> {
+        match &self.tags {
+            LabelStorage::Owned(tags) => Some(tags),
+            LabelStorage::Batch { row, .. } => row.materialized.get().map(|tags| &tags[..]),
+        }
+    }
+
+    /// Copies the ordinary labels that `keep` accepts, sharing the strings that are already owned.
+    pub fn kept_tags(&self, keep: impl Fn(&str, &str) -> bool) -> Vec<Label> {
+        match (self.owned_tags(), &self.tags) {
+            (None, LabelStorage::Batch { names, row }) => (row.batch.labels(row.row))
+                .filter(|(name, value)| keep(&names.0[*name], value))
+                .map(|(name, value)| Label {
+                    name: names.0[name].clone(),
+                    value: Arc::from(value),
+                })
+                .collect(),
+            (tags, _) => (tags.unwrap_or_default().iter())
+                .filter(|tag| keep(&tag.name, &tag.value))
+                .cloned()
+                .collect(),
+        }
     }
 
     /// The number of ordinary labels and the bytes of their names and values.
@@ -769,12 +814,7 @@ impl SeriesLabels {
         if !self.iter_tags().any(|(name, _)| !labels.contains(&name)) {
             return;
         }
-        let kept: Vec<_> = self
-            .tags()
-            .iter()
-            .filter(|tag| labels.contains(&tag.name.as_ref()))
-            .cloned()
-            .collect();
+        let kept = self.kept_tags(|name, _| labels.contains(&name));
         self.tags = LabelStorage::Owned(kept.into());
     }
 
@@ -788,12 +828,7 @@ impl SeriesLabels {
         if !self.iter_tags().any(|(name, _)| labels.contains(&name)) {
             return;
         }
-        let kept: Vec<_> = self
-            .tags()
-            .iter()
-            .filter(|tag| !labels.contains(&tag.name.as_ref()))
-            .cloned()
-            .collect();
+        let kept = self.kept_tags(|name, _| !labels.contains(&name));
         self.tags = LabelStorage::Owned(kept.into());
     }
 }

@@ -496,6 +496,38 @@ fn detached_batch_labels_release_the_batch() {
     assert!(Arc::ptr_eq(a, b));
 }
 
+/// The chunks of a series come as rows of different batches, and each is compared with the last.
+#[test]
+fn batch_labels_compare_without_expanding() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    use arrow::array::StringArray;
+
+    let view = |host: &str| {
+        let columns: Vec<(&str, arrow::array::ArrayRef)> = vec![
+            ("host", Arc::new(StringArray::from(vec![host]))),
+            ("pod", Arc::new(StringArray::from(vec![None::<&str>]))),
+        ];
+        let batch = label_batch(1, columns, Arc::new(())).unwrap();
+        SeriesLabels::from_batch(Some(Arc::from("cpu")), batch, 0).unwrap()
+    };
+    let hash = |labels: &SeriesLabels| {
+        let mut hasher = DefaultHasher::new();
+        labels.hash(&mut hasher);
+        hasher.finish()
+    };
+    let owned = SeriesLabels::try_new(Some(Arc::from("cpu")), vec![label("host", "a")]).unwrap();
+    let (a, again, b) = (view("a"), view("a"), view("b"));
+    assert_eq!(a, again);
+    assert_eq!(a, owned);
+    assert_ne!(a, b);
+    assert_eq!(hash(&a), hash(&owned));
+    assert_eq!(format!("{a:?}"), format!("{owned:?}"));
+    for labels in [&a, &again, &b] {
+        assert!(labels.owned_tags().is_none());
+    }
+}
+
 /// A narrowed series compares equal to a complete one, whichever labels it dropped.
 #[test]
 fn a_digest_ignores_empty_values_and_follows_dropped_labels() {

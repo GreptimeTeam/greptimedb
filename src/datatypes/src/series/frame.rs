@@ -2814,14 +2814,14 @@ impl SeriesFrameDecoder {
         let time = down::<StructArray>(&cols[2], "time")?;
         let fields = down::<StructArray>(&cols[3], "fields")?;
         let (names, labels) = explicit_label_columns(cols)?;
-        let mut views = label_views(names, labels)?;
+        let views = label_views(names, labels)?;
         let grid = self
             .schema
             .eval_grid
             .clone()
             .ok_or_else(|| err("an aggregate state frame needs an evaluation grid"))?;
         let mut rows = Vec::with_capacity(batch.num_rows());
-        for row in 0..batch.num_rows() {
+        for (row, view) in views.into_iter().enumerate() {
             if lasts.is_null(row) || time.is_null(row) || fields.is_null(row) || labels.is_null(row)
             {
                 return invalid_series("null required aggregate state parent");
@@ -2849,9 +2849,7 @@ impl SeriesFrameDecoder {
                 spans.push(GridSpan::new(start, len));
             }
             let axis = TimeAxis::from_grid_spans(grid.clone(), spans)?;
-            let metric = views[row]
-                .take()
-                .ok_or_else(|| err("null required aggregate state parent"))?;
+            let metric = view.ok_or_else(|| err("null required aggregate state parent"))?;
             let row_fields = fields.slice(row, 1);
             let validated = StateFieldsBatch::try_from_arrow(row_fields.clone(), state)?;
             if validated.len() != self.schema.fields.len() {
@@ -2999,11 +2997,11 @@ impl SeriesFrameDecoder {
         // `series_frame_schema` refuses an evaluated frame in key mode, so every evaluated decoder
         // reads explicit labels.
         let (names, labels) = explicit_label_columns(cols)?;
-        let mut views = label_views(names, labels)?;
+        let views = label_views(names, labels)?;
         let spans_list = down::<ListArray>(time_struct.column(0), "spans")?;
         let payloads = field_columns(fs)?;
         let mut rows = Vec::with_capacity(batch.num_rows());
-        for row in 0..batch.num_rows() {
+        for (row, view) in views.into_iter().enumerate() {
             if lasts.is_null(row) || time_struct.is_null(row) || fs.is_null(row) {
                 return invalid_series("null required frame parent");
             }
@@ -3039,7 +3037,7 @@ impl SeriesFrameDecoder {
                     .checked_add(span.len())
                     .ok_or_else(|| err("grid span length overflow"))
             })?;
-            let metric = views[row].take().ok_or_else(|| err("null labels list"))?;
+            let metric = view.ok_or_else(|| err("null labels list"))?;
             let samples = payloads
                 .iter()
                 .map(|payload| payload.samples(row, positions))
