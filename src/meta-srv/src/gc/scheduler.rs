@@ -408,6 +408,7 @@ mod tests {
     use std::collections::HashMap;
     #[cfg(feature = "enterprise")]
     use std::sync::Mutex as StdMutex;
+    #[cfg(feature = "enterprise")]
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -423,59 +424,16 @@ mod tests {
 
     use super::*;
 
-    #[derive(Default)]
-    struct CountingSchedulerCtx {
-        get_table_to_region_stats_calls: AtomicUsize,
-        get_table_reparts_calls: AtomicUsize,
-        gc_regions_calls: AtomicUsize,
-        #[cfg(feature = "enterprise")]
-        list_dropped_tables_calls: AtomicUsize,
-        #[cfg(feature = "enterprise")]
-        purge_dropped_table_calls: AtomicUsize,
-    }
-
-    impl CountingSchedulerCtx {
-        fn assert_no_scheduler_work(&self) {
-            assert_eq!(
-                0,
-                self.get_table_to_region_stats_calls.load(Ordering::Relaxed),
-                "get_table_to_region_stats should not be called"
-            );
-            assert_eq!(
-                0,
-                self.get_table_reparts_calls.load(Ordering::Relaxed),
-                "get_table_reparts should not be called"
-            );
-            assert_eq!(
-                0,
-                self.gc_regions_calls.load(Ordering::Relaxed),
-                "gc_regions should not be called"
-            );
-            #[cfg(feature = "enterprise")]
-            assert_eq!(
-                0,
-                self.list_dropped_tables_calls.load(Ordering::Relaxed),
-                "list_dropped_tables should not be called"
-            );
-            #[cfg(feature = "enterprise")]
-            assert_eq!(
-                0,
-                self.purge_dropped_table_calls.load(Ordering::Relaxed),
-                "purge_dropped_table should not be called"
-            );
-        }
-    }
+    /// Fails the test at the call site if maintenance mode lets any GC work through.
+    struct UnreachableSchedulerCtx;
 
     #[async_trait::async_trait]
-    impl SchedulerCtx for CountingSchedulerCtx {
+    impl SchedulerCtx for UnreachableSchedulerCtx {
         async fn get_table_to_region_stats(&self) -> Result<HashMap<TableId, Vec<RegionStat>>> {
-            self.get_table_to_region_stats_calls
-                .fetch_add(1, Ordering::Relaxed);
             panic!("get_table_to_region_stats should not be called in maintenance mode")
         }
 
         async fn get_table_reparts(&self) -> Result<Vec<(TableId, TableRepartValue)>> {
-            self.get_table_reparts_calls.fetch_add(1, Ordering::Relaxed);
             panic!("get_table_reparts should not be called in maintenance mode")
         }
 
@@ -501,21 +459,16 @@ mod tests {
             _region_routes_override: Region2Peers,
             _procedure_context: ProcedureContext,
         ) -> Result<GcReport> {
-            self.gc_regions_calls.fetch_add(1, Ordering::Relaxed);
             panic!("gc_regions should not be called in maintenance mode")
         }
 
         #[cfg(feature = "enterprise")]
         async fn list_dropped_tables(&self) -> Result<Vec<DroppedTableName>> {
-            self.list_dropped_tables_calls
-                .fetch_add(1, Ordering::Relaxed);
             panic!("list_dropped_tables should not be called in maintenance mode")
         }
 
         #[cfg(feature = "enterprise")]
         async fn purge_dropped_table(&self, _table_id: TableId) -> Result<()> {
-            self.purge_dropped_table_calls
-                .fetch_add(1, Ordering::Relaxed);
             panic!("purge_dropped_table should not be called in maintenance mode")
         }
 
@@ -975,9 +928,8 @@ mod tests {
         let runtime_switch_manager = new_test_runtime_switch_manager();
         runtime_switch_manager.set_maintenance_mode().await.unwrap();
 
-        let ctx = Arc::new(CountingSchedulerCtx::default());
         let scheduler = GcScheduler {
-            ctx: ctx.clone(),
+            ctx: Arc::new(UnreachableSchedulerCtx),
             runtime_switch_manager,
             receiver: rx,
             config: GcSchedulerOptions::default(),
@@ -1000,7 +952,6 @@ mod tests {
             error::Error::ManualGcRejectedByMaintenanceMode { .. }
         ));
         assert!(err.to_string().contains("maintenance mode is enabled"));
-        ctx.assert_no_scheduler_work();
     }
 
     #[tokio::test]
@@ -1010,9 +961,8 @@ mod tests {
         let runtime_switch_manager = new_test_runtime_switch_manager();
         runtime_switch_manager.set_maintenance_mode().await.unwrap();
 
-        let ctx = Arc::new(CountingSchedulerCtx::default());
         let scheduler = GcScheduler {
-            ctx: ctx.clone(),
+            ctx: Arc::new(UnreachableSchedulerCtx),
             runtime_switch_manager,
             receiver: rx,
             config: GcSchedulerOptions::default(),
@@ -1023,6 +973,5 @@ mod tests {
         let result = scheduler.handle_tick().await;
 
         assert!(result.is_ok());
-        ctx.assert_no_scheduler_work();
     }
 }

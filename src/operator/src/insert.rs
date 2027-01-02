@@ -7150,10 +7150,18 @@ mod tests {
             .unwrap();
         assert!(matches!(result.data, OutputData::AffectedRows(0)));
         assert!(datanode_rx.try_recv().is_err());
-        assert!(flownode_rx.try_recv().is_err());
         assert_eq!(
             crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.get(),
             dropped_before + 3
+        );
+        // The inserter owns every sender of the recording flownode, so the channel
+        // closes once any spawned notification has been delivered or dropped.
+        drop(inserter);
+        assert_eq!(
+            Ok(None),
+            tokio::time::timeout(Duration::from_secs(5), flownode_rx.recv())
+                .await
+                .map(|notified| notified.map(|(peer, _)| peer.id))
         );
     }
 
@@ -7933,18 +7941,6 @@ mod tests {
     #[tokio::test]
     async fn failed_write_notifies_nothing() {
         let _guard = lock_notification_metrics().await;
-        let kv_backend = prepare_mocked_backend().await;
-        let (inserter, _datanode_rx, mut flownode_rx) =
-            ack_test_inserter(&kv_backend, 0, None, Vec::new(), true).await;
-        cache_test_flow(
-            &inserter.table_flownode_set_cache,
-            CreateFlow {
-                flow_id: 1,
-                source_table_ids: vec![1],
-                partition_to_peer_mapping: vec![(0, flownode_peer())],
-            },
-        )
-        .await;
         let mut info = new_test_table_info(1, "source", [1].into_iter());
         info.catalog_name = DEFAULT_CATALOG_NAME.to_string();
         info.schema_name = DEFAULT_SCHEMA_NAME.to_string();
@@ -7956,6 +7952,18 @@ mod tests {
         };
 
         for confirmed in [false, true] {
+            let kv_backend = prepare_mocked_backend().await;
+            let (inserter, mut datanode_rx, mut flownode_rx) =
+                ack_test_inserter(&kv_backend, 0, None, Vec::new(), true).await;
+            cache_test_flow(
+                &inserter.table_flownode_set_cache,
+                CreateFlow {
+                    flow_id: 1,
+                    source_table_ids: vec![1],
+                    partition_to_peer_mapping: vec![(0, flownode_peer())],
+                },
+            )
+            .await;
             let ctx = Arc::new(QueryContext::with(
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
@@ -7965,17 +7973,29 @@ mod tests {
             } else {
                 ctx
             };
-            let result = inserter
+            let output = inserter
                 .do_request(request.clone(), &table_infos, &ctx)
-                .await;
-            if let Ok(output) = result {
-                // Storage acknowledged no rows, so nothing is persisted or marked.
-                assert!(
-                    matches!(output.data, OutputData::AffectedRows(0)),
-                    "confirmed={confirmed}"
-                );
+                .await
+                .unwrap();
+            // Storage received the row but acknowledged none, so nothing is marked.
+            assert_eq!(1, datanode_rx.try_recv().unwrap(), "confirmed={confirmed}");
+            assert!(
+                matches!(output.data, OutputData::AffectedRows(0)),
+                "confirmed={confirmed}"
+            );
+            if confirmed {
+                assert!(output.write_progress().await.error.is_some());
             }
-            assert!(flownode_rx.try_recv().is_err(), "confirmed={confirmed}");
+            // The inserter owns every sender of the recording flownode, so the channel
+            // closes once any spawned notification has been delivered or dropped.
+            drop(inserter);
+            assert_eq!(
+                Ok(None),
+                tokio::time::timeout(Duration::from_secs(5), flownode_rx.recv())
+                    .await
+                    .map(|notified| notified.map(|(peer, _)| peer.id)),
+                "confirmed={confirmed}"
+            );
         }
     }
 
