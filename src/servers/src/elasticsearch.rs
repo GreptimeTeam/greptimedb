@@ -499,6 +499,19 @@ mod tests {
     }
 
     #[test]
+    fn test_bulk_error_response_preserves_retryable_status() {
+        use common_error::ext::RetryHint;
+        use common_error::mock::MockError;
+        use common_error::status_code::StatusCode as ErrorCode;
+
+        let err = MockError::new(ErrorCode::TableNotFound)
+            .with_retry_hint(RetryHint::RetryAfterRouteRefresh);
+        let (status, _, axum::Json(body)) = bulk_error_response(Instant::now(), &err);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["items"][0]["create"]["status"], 503);
+    }
+
+    #[test]
     fn test_parse_bulk_request() {
         let test_cases = vec![
             // Normal case.
