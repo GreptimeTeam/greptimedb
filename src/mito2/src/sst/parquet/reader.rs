@@ -638,6 +638,8 @@ impl ParquetReaderBuilder {
             )
         };
 
+        let json2_projected_members =
+            super::json_align::projected_members(&region_meta, &read_cols);
         let file_metadata = parquet_meta.file_metadata();
         let parquet_schema_desc = file_metadata.schema_descr();
         let file_schema = Arc::new(
@@ -949,6 +951,7 @@ impl ParquetReaderBuilder {
             parquet_metadata_size,
             arrow_metadata,
             output_schema,
+            json2_projected_members: Arc::new(json2_projected_members),
             json2_rewrite_targets,
             object_store: self.object_store.clone(),
             projection: projection_plan,
@@ -2139,6 +2142,7 @@ pub(crate) struct RowGroupReaderBuilder {
     output_schema: SchemaRef,
     /// JSON2 columns that must be semantically rewritten into the projected target layout.
     json2_rewrite_targets: HashMap<String, Json2TargetLayout>,
+    json2_projected_members: Arc<HashMap<String, String>>,
     /// Object store as an Operator.
     object_store: ObjectStore,
     /// Projection mask.
@@ -2384,6 +2388,7 @@ impl RowGroupReaderBuilder {
             self.output_schema.clone(),
             mode,
         )?
+        .with_projected_members(self.json2_projected_members.clone())
         .boxed())
     }
 
@@ -4528,6 +4533,7 @@ mod tests {
                 arrow_metadata,
                 output_schema,
                 json2_rewrite_targets: HashMap::new(),
+                json2_projected_members: Arc::default(),
                 object_store,
                 projection,
                 has_nested_projection: false,

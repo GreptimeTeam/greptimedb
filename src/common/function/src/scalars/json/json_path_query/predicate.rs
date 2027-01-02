@@ -132,6 +132,7 @@ impl Evaluation<'_> {
         enum State {
             Start,
             Unwrapped,
+            Array(usize),
             Subscript(usize),
         }
         let mut pending = vec![(root, steps, State::Start)];
@@ -140,16 +141,35 @@ impl Evaluation<'_> {
             let Some((step, rest)) = steps.split_first() else {
                 return Ok(true);
             };
-            if matches!(state, State::Start)
-                && step.unwraps_array()
-                && let Some(values) = item.as_raw().array_values()?
+            if matches!(state, State::Start | State::Array(_))
+                && (step.unwraps_array() || matches!(step, Accessor::Array(None)))
+                && let Some(len) = item.as_raw().array_length()?
             {
-                pending.extend(
-                    values
-                        .into_iter()
-                        .rev()
-                        .map(|v| (v, steps, State::Unwrapped)),
-                );
+                let implicit = step.unwraps_array();
+                let index = if let State::Array(i) = state { i } else { 0 };
+                if index == 0 && !implicit {
+                    self.charge(1)?;
+                }
+                let child = |v| {
+                    if implicit {
+                        (v, steps, State::Unwrapped)
+                    } else {
+                        (v, rest, State::Start)
+                    }
+                };
+                // jsonb's indexed lookup scans from the start. Probe a bounded
+                // prefix lazily, then switch to one linear pass for long misses.
+                const LAZY_PREFIX: usize = 4;
+                if index < LAZY_PREFIX {
+                    if let Some(value) = item.as_raw().get_by_index(index)? {
+                        if index + 1 < len {
+                            pending.push((item, steps, State::Array(index + 1)));
+                        }
+                        pending.push(child(value));
+                    }
+                } else if let Some(values) = item.as_raw().array_values()? {
+                    pending.extend(values.into_iter().skip(index).rev().map(child));
+                }
                 continue;
             }
             if let Accessor::Array(Some(indices)) = step
@@ -181,7 +201,8 @@ impl Evaluation<'_> {
         scope: Scope<'_>,
     ) -> EvalResult<Vec<OwnedJsonb>> {
         let items = self.evaluate(expr, scope)?;
-        if self.strict {
+        // Scalar comparisons are common inside filters. Keep the original buffer.
+        if self.strict || (items.len() == 1 && !items[0].as_raw().is_array()?) {
             return Ok(items);
         }
         let mut unwrapped = Vec::new();

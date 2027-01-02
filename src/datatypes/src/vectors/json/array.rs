@@ -54,6 +54,8 @@ use crate::vectors::json::variant::variant_to_json_values;
 
 pub struct JsonArray<'a> {
     inner: &'a ArrayRef,
+    /// Only set on a temporary view used for a binary member projection.
+    projected_member: Option<&'a str>,
 }
 
 /// Keys of the selected object and top-level string columns in request order.
@@ -98,6 +100,16 @@ impl ObjectProjectionBuilder {
 }
 
 impl JsonArray<'_> {
+    /// Reconstruct one top-level member as a binary JSON object. Legacy layouts
+    /// without a remainder use the normal whole-document projection.
+    pub fn project_json2_member(&self, field: &Field, member: &str) -> Result<ArrayRef> {
+        JsonArray {
+            inner: self.inner,
+            projected_member: Some(member),
+        }
+        .project_to_v2(field, &DataType::Binary)
+    }
+
     /// Try to get the value (as a [Value]) at the index `i`.
     pub fn try_get_value(&self, i: usize) -> Result<Value> {
         let array = self.inner;
@@ -500,7 +512,10 @@ impl JsonArray<'_> {
         })?;
         let remainder = structs.column_by_name(JSON2_REMAINDER_FIELD_NAME);
         let mut remainders = if let Some(remainder) = remainder {
-            variant_to_json_values(remainder)?
+            match self.projected_member {
+                Some(key) => super::variant::project_variant_values(remainder, Some(key))?,
+                None => variant_to_json_values(remainder)?,
+            }
         } else {
             vec![None; structs.len()]
         };
@@ -524,7 +539,9 @@ impl JsonArray<'_> {
             };
 
             for (child, column) in structs.fields().iter().zip(structs.columns()) {
-                if child.name() == JSON2_REMAINDER_FIELD_NAME {
+                if child.name() == JSON2_REMAINDER_FIELD_NAME
+                    || self.projected_member.is_some_and(|key| child.name() != key)
+                {
                     continue;
                 }
                 let mut value = JsonArray::from(column).try_get_value(i)?;
@@ -794,7 +811,10 @@ fn project_json_values(values: Vec<Value>, to_type: &DataType) -> Result<ArrayRe
 
 impl<'a> From<&'a ArrayRef> for JsonArray<'a> {
     fn from(inner: &'a ArrayRef) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            projected_member: None,
+        }
     }
 }
 
@@ -1093,20 +1113,21 @@ mod test {
             Json2ExtensionType::new(Arc::new(JsonMetadata::new(JsonSettings::default()))),
         );
 
+        let full = JsonArray::from(&array).json2_values()?;
         assert_eq!(
             json!({
                 "cold": 1,
                 "count": 42,
                 "nested": {"left": "value", "right": true}
             }),
-            JsonArray::from(&array).json2_values()?[0]
+            full[0]
         );
         assert_eq!(
             json!({
                 "!__remainder__!": "user value",
                 "nested": {}
             }),
-            JsonArray::from(&array).json2_values()?[1]
+            full[1]
         );
         let keys = projected_keys(&array, &field)?;
         let keys = JsonArray::from(&keys);
@@ -1156,6 +1177,22 @@ mod test {
             json!({"cold": null, "count": null}),
             JsonArray::from(&projected).try_get_value(1)?
         );
+
+        for key in [
+            "cold",
+            "count",
+            "nested",
+            "missing",
+            JSON2_REMAINDER_FIELD_NAME,
+        ] {
+            let partial = JsonArray::from(&array).project_json2_member(&field, key)?;
+            for (row, doc) in full.iter().enumerate() {
+                let expected = doc
+                    .get(key)
+                    .map_or_else(|| json!({}), |v| json!({(key): v}));
+                assert_eq!(expected, JsonArray::from(&partial).try_get_value(row)?);
+            }
+        }
         Ok(())
     }
 

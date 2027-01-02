@@ -35,6 +35,7 @@ use futures::Stream;
 use futures::stream::BoxStream;
 use serde_json::from_str;
 use snafu::{ResultExt, ensure};
+use store_api::metadata::RegionMetadata;
 
 use crate::error::{
     CastColumnSnafu, ComputeArrowSnafu, DataTypeMismatchSnafu, NewRecordBatchSnafu, Result,
@@ -95,6 +96,8 @@ pub struct JsonSchemaAligner<S> {
     all_roots_present: bool,
     /// Alignment mode with parsed and validated rewrite settings.
     mode: ResolvedAlignMode,
+    /// Optional top-level member per JSON2 column, for binary query targets only.
+    projected_members: Arc<HashMap<String, String>>,
     /// The cache for whether incoming batches already match output schema.
     is_schema_matched: Option<bool>,
 }
@@ -136,9 +139,35 @@ where
             expected_input_col_num,
             all_roots_present,
             mode,
+            projected_members: Arc::default(),
             is_schema_matched: None,
         })
     }
+
+    pub(crate) fn with_projected_members(mut self, members: Arc<HashMap<String, String>>) -> Self {
+        self.projected_members = members;
+        self
+    }
+}
+
+/// Resolve scan column IDs against the input layout, which may predate a rename.
+pub(crate) fn projected_members(
+    metadata: &RegionMetadata,
+    read_cols: &crate::read::read_columns::ReadColumns,
+) -> HashMap<String, String> {
+    use datatypes::types::json_type::JsonNativeType;
+
+    read_cols
+        .json_target_types()
+        .keys()
+        .filter_map(|id| {
+            let JsonNativeType::ProjectedVariant(key) = read_cols.json_target_type(*id)? else {
+                return None;
+            };
+            let name = &metadata.column_by_id(*id)?.column_schema.name;
+            Some((name.clone(), key.clone()))
+        })
+        .collect()
 }
 
 impl<S> Stream for JsonSchemaAligner<S>
@@ -167,6 +196,7 @@ where
                         &this.projected_root_presence,
                         this.expected_input_col_num,
                         &this.mode,
+                        &this.projected_members,
                     )))
                 }
             }
@@ -177,12 +207,33 @@ where
     }
 }
 
-/// Aligns existing JSON2 columns to the Arrow types of matching fields in
-/// `query_schema`, matching columns by name.
-/// Preserves column order and skips columns absent from the batch.
+pub(crate) fn align_query_batch_with_members(
+    batch: RecordBatch,
+    query_schema: &SchemaRef,
+    members: &HashMap<String, String>,
+) -> Result<RecordBatch> {
+    if members.is_empty() {
+        return align_query_batch(batch, query_schema);
+    }
+    align_query_batch_by(batch, query_schema, |array, source, target| {
+        align_projected_array(array, source, target, members)
+    })
+}
+
 pub(crate) fn align_query_batch(
     batch: RecordBatch,
     query_schema: &SchemaRef,
+) -> Result<RecordBatch> {
+    align_query_batch_by(batch, query_schema, align_array)
+}
+
+/// Aligns existing JSON2 columns to the Arrow types of matching fields in
+/// `query_schema`, matching columns by name.
+/// Preserves column order and skips columns absent from the batch.
+fn align_query_batch_by(
+    batch: RecordBatch,
+    query_schema: &SchemaRef,
+    align_array: impl Fn(&ArrayRef, &Field, &FieldRef) -> Result<ArrayRef>,
 ) -> Result<RecordBatch> {
     let mut aligned = None;
     for target in query_schema
@@ -220,12 +271,32 @@ pub(crate) fn align_query_batch(
     RecordBatch::try_new(schema, columns).context(NewRecordBatchSnafu)
 }
 
+fn align_projected_array(
+    source_array: &ArrayRef,
+    source_field: &Field,
+    target_field: &FieldRef,
+    members: &HashMap<String, String>,
+) -> Result<ArrayRef> {
+    if target_field.data_type() == &DataType::Binary
+        && let Some(member) = members.get(target_field.name())
+        && is_json2_extension_type(target_field)
+        && is_json2_extension_type(source_field)
+        && source_array.data_type() != target_field.data_type()
+    {
+        return JsonArray::from(source_array)
+            .project_json2_member(source_field, member)
+            .context(DataTypeMismatchSnafu);
+    }
+    align_array(source_array, source_field, target_field)
+}
+
 fn align_projected_batch(
     rb: RecordBatch,
     output_schema: &SchemaRef,
     projected_root_presence: &[bool],
     expected_input_col_num: usize,
     mode: &ResolvedAlignMode,
+    members: &HashMap<String, String>,
 ) -> Result<RecordBatch> {
     ensure!(
         rb.columns().len() == expected_input_col_num,
@@ -250,7 +321,7 @@ fn align_projected_batch(
 
         let array = match mode {
             ResolvedAlignMode::AlignToSchema => {
-                align_array(rb.column(idx), input_schema.field(idx), field)?
+                align_projected_array(rb.column(idx), input_schema.field(idx), field, members)?
             }
             ResolvedAlignMode::Rewrite { columns } => match columns.get(field.name()) {
                 Some(settings) => rewrite_array(rb.column(idx), input_schema.field(idx), settings)?,

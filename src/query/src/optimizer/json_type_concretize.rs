@@ -189,11 +189,27 @@ pub(super) fn json_dictionary_hint(expr: &Expr) -> Result<Option<(&Column, DataT
 fn deduce_json_type(expr: &Expr) -> Result<Option<(&Column, JsonNativeType)>> {
     let f = match expr {
         Expr::ScalarFunction(f) if f.name().eq_ignore_ascii_case(JsonGetWithType::NAME) => f,
+        Expr::ScalarFunction(f) => {
+            use common_function::scalars::json::projected_json_path_member;
+
+            // Jump over children only for a direct column and a literal. In
+            // particular a variables column must still get its own full hint.
+            if let [doc, path] = f.args.as_slice()
+                && let Some(column) = projected_column(doc)
+                && let Some(path) = path.as_literal().and_then(|v| v.try_as_str()).flatten()
+                && let Some(key) = projected_json_path_member(f.name(), path)
+            {
+                return Ok(Some((column, JsonNativeType::ProjectedVariant(key))));
+            }
+            return Ok(None);
+        }
         Expr::Column(c) => return Ok(Some((c, JsonNativeType::Variant))),
         _ => return Ok(None),
     };
 
-    let Some(Expr::Column(column)) = f.args.first() else {
+    // DataFusion replaces a SELECT-list UNNEST inside json_get with an aliased
+    // column. Follow the alias just as for a pass-through projection.
+    let Some(column) = f.args.first().and_then(projected_column) else {
         // Pushing a projection into a UNION's NULL branch leaves no column to hint.
         if f.args
             .first()
@@ -738,6 +754,68 @@ mod tests {
                 assert_eq!(deduce_json_type(&make_expr(path)?)?, expected);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sql_json_member_hints() -> Result<()> {
+        let query = |name: &str, path: Expr| {
+            let func = common_function::function_registry::FUNCTION_REGISTRY
+                .get_function(name)
+                .unwrap()
+                .provide(Default::default());
+            Expr::ScalarFunction(ScalarFunction::new_udf(
+                Arc::new(func),
+                vec![col("j"), path],
+            ))
+        };
+        let hint = |exprs| -> Result<JsonNativeType> {
+            let (_, plan) = build_json2_plan(exprs)?;
+            Ok(scan_hints(plan)?[0]["j"].clone())
+        };
+        let first = query("json_path_query_first", path_expr("$.a[0].b"));
+        let rows = query("json_path_query", path_expr("$.a[*]"));
+        assert_eq!(
+            hint(vec![first.clone(), rows])?,
+            JsonNativeType::ProjectedVariant("a".into())
+        );
+        assert_eq!(
+            hint(vec![query(
+                "json_path_query_array",
+                path_expr(r#"strict $."a.b".x"#)
+            )])?,
+            JsonNativeType::ProjectedVariant("a.b".into())
+        );
+        for path in [
+            "$",
+            "$.*",
+            "$.**.x",
+            "$.a[$.b]",
+            "$.a ? (@ > $.b)",
+            "$.a == 1",
+            "$.a[",
+        ] {
+            assert_eq!(
+                hint(vec![query("json_path_query_array", path_expr(path))])?,
+                JsonNativeType::Variant,
+                "{path}"
+            );
+        }
+        for other in [
+            col("j"),
+            json_get_expr(col("j"), path_expr("b"), None)?,
+            query("json_path_query_array", path_expr("$.b")),
+        ] {
+            assert_eq!(hint(vec![first.clone(), other])?, JsonNativeType::Variant);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_deduce_json_type_aliased_column() -> Result<()> {
+        let expr = json_get_expr(col("item").alias("expanded"), path_expr("$.name"), None)?;
+        let plain = json_get_expr(col("item"), path_expr("$.name"), None)?;
+        assert_eq!(deduce_json_type(&expr)?, deduce_json_type(&plain)?);
         Ok(())
     }
 

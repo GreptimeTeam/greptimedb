@@ -36,6 +36,7 @@ use datafusion_common::ScalarValue;
 use datatypes::arrow::array::{ArrayRef, BinaryDictionaryBuilder, DictionaryArray, UInt64Array};
 use datatypes::arrow::datatypes::{DataType as ArrowDataType, SchemaRef, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
+use datatypes::extension::json::JSON2_REMAINDER_FIELD_NAME;
 use datatypes::prelude::DataType;
 use datatypes::types::json_type::JsonNativeType;
 use mito_codec::row_converter::{SortField, build_primary_key_codec_with_fields};
@@ -651,6 +652,16 @@ fn json_target_nested_paths(
 }
 
 fn json_nested_paths(column_name: &str, json_type: &JsonNativeType) -> Vec<NestedPath> {
+    if let JsonNativeType::ProjectedVariant(key) = json_type {
+        // Even an explicit scalar may have a JSON null in the remainder.
+        return vec![
+            vec![column_name.to_string(), key.clone()],
+            vec![
+                column_name.to_string(),
+                JSON2_REMAINDER_FIELD_NAME.to_string(),
+            ],
+        ];
+    }
     let mut paths = Vec::new();
     let mut current = vec![column_name.to_string()];
     collect_json_nested_paths(json_type, &mut current, &mut paths);

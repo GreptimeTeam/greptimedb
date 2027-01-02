@@ -1,0 +1,156 @@
+-- Partial binary projections must keep the root's validity and member presence.
+CREATE TABLE path_projection (
+    ts TIMESTAMP TIME INDEX,
+    j JSON2(max_auto_expanded_paths=0, hot BIGINT, meta.id BIGINT),
+    lookup_path STRING
+);
+
+Affected Rows: 0
+
+INSERT INTO path_projection VALUES
+    (1, '{"hot":1,"meta":{"id":2,"tag":"x"},"cold":[{}, {"n":1}]}', '$.meta'),
+    (2, '{"hot":null,"meta":{"tag":null},"cold":null}', '$.hot'),
+    (3, '{"meta":{}}', '$.cold'),
+    (4, NULL, '$.cold'),
+    (5, '{"hot":0,"meta":{"id":3},"cold":[{"n":null},{"n":2}]}', '$.cold[*].n');
+
+Affected Rows: 5
+
+SELECT ts, json_to_string(json_path_query_array(j, '$.hot')) AS hot FROM path_projection ORDER BY ts;
+
++-------------------------+--------+
+| ts                      | hot    |
++-------------------------+--------+
+| 1970-01-01T00:00:00.001 | [1]    |
+| 1970-01-01T00:00:00.002 | [null] |
+| 1970-01-01T00:00:00.003 | [null] |
+| 1970-01-01T00:00:00.004 |        |
+| 1970-01-01T00:00:00.005 | [0]    |
++-------------------------+--------+
+
+SELECT ts, json_to_string(json_path_query_array(j, '$.cold')) AS cold,
+       json_to_string(json_path_query_first(j, '$.cold[*].n')) AS n FROM path_projection ORDER BY ts;
+
++-------------------------+------------------------+------+
+| ts                      | cold                   | n    |
++-------------------------+------------------------+------+
+| 1970-01-01T00:00:00.001 | [[{},{"n":1}]]         | 1    |
+| 1970-01-01T00:00:00.002 | [null]                 |      |
+| 1970-01-01T00:00:00.003 | []                     |      |
+| 1970-01-01T00:00:00.004 |                        |      |
+| 1970-01-01T00:00:00.005 | [[{"n":null},{"n":2}]] | null |
++-------------------------+------------------------+------+
+
+SELECT ts, json_to_string(json_path_query_first(j, '$.meta')) AS meta FROM path_projection ORDER BY ts;
+
++-------------------------+------------------------+
+| ts                      | meta                   |
++-------------------------+------------------------+
+| 1970-01-01T00:00:00.001 | {"id":2,"tag":"x"}     |
+| 1970-01-01T00:00:00.002 | {"id":null,"tag":null} |
+| 1970-01-01T00:00:00.003 | {"id":null}            |
+| 1970-01-01T00:00:00.004 |                        |
+| 1970-01-01T00:00:00.005 | {"id":3}               |
++-------------------------+------------------------+
+
+ADMIN FLUSH_TABLE('path_projection');
+
++--------------------------------------+
+| ADMIN FLUSH_TABLE('path_projection') |
++--------------------------------------+
+| 0                                    |
++--------------------------------------+
+
+SELECT ts, json_to_string(json_path_query_array(j, '$.hot')) AS hot FROM path_projection ORDER BY ts;
+
++-------------------------+--------+
+| ts                      | hot    |
++-------------------------+--------+
+| 1970-01-01T00:00:00.001 | [1]    |
+| 1970-01-01T00:00:00.002 | [null] |
+| 1970-01-01T00:00:00.003 | [null] |
+| 1970-01-01T00:00:00.004 |        |
+| 1970-01-01T00:00:00.005 | [0]    |
++-------------------------+--------+
+
+SELECT ts, json_to_string(json_path_query_array(j, '$.cold')) AS cold,
+       json_to_string(json_path_query_first(j, '$.cold[*].n')) AS n FROM path_projection ORDER BY ts;
+
++-------------------------+------------------------+------+
+| ts                      | cold                   | n    |
++-------------------------+------------------------+------+
+| 1970-01-01T00:00:00.001 | [[{},{"n":1}]]         | 1    |
+| 1970-01-01T00:00:00.002 | [null]                 |      |
+| 1970-01-01T00:00:00.003 | []                     |      |
+| 1970-01-01T00:00:00.004 |                        |      |
+| 1970-01-01T00:00:00.005 | [[{"n":null},{"n":2}]] | null |
++-------------------------+------------------------+------+
+
+SELECT ts, json_to_string(json_path_query_first(j, '$.meta')) AS meta FROM path_projection ORDER BY ts;
+
++-------------------------+------------------------+
+| ts                      | meta                   |
++-------------------------+------------------------+
+| 1970-01-01T00:00:00.001 | {"id":2,"tag":"x"}     |
+| 1970-01-01T00:00:00.002 | {"id":null,"tag":null} |
+| 1970-01-01T00:00:00.003 | {"id":null}            |
+| 1970-01-01T00:00:00.004 |                        |
+| 1970-01-01T00:00:00.005 | {"id":3}               |
++-------------------------+------------------------+
+
+SELECT ts, json_to_string(json_path_query(j, '$.cold[*].n')) AS n FROM path_projection ORDER BY ts, n;
+
++-------------------------+------+
+| ts                      | n    |
++-------------------------+------+
+| 1970-01-01T00:00:00.001 | 1    |
+| 1970-01-01T00:00:00.005 | 2    |
+| 1970-01-01T00:00:00.005 | null |
++-------------------------+------+
+
+-- Whole-document fallback: conflicting projections, dynamic paths and references back to the root.
+SELECT ts, json_get(j, '$.hot') AS hot,
+       json_to_string(json_path_query_array(j, '$.cold')) AS cold FROM path_projection ORDER BY ts;
+
++-------------------------+-----+------------------------+
+| ts                      | hot | cold                   |
++-------------------------+-----+------------------------+
+| 1970-01-01T00:00:00.001 | 1   | [[{},{"n":1}]]         |
+| 1970-01-01T00:00:00.002 |     | [null]                 |
+| 1970-01-01T00:00:00.003 |     | []                     |
+| 1970-01-01T00:00:00.004 |     |                        |
+| 1970-01-01T00:00:00.005 | 0   | [[{"n":null},{"n":2}]] |
++-------------------------+-----+------------------------+
+
+SELECT ts, json_to_string(json_path_query_array(j, lookup_path)) AS items FROM path_projection ORDER BY ts;
+
++-------------------------+----------------------+
+| ts                      | items                |
++-------------------------+----------------------+
+| 1970-01-01T00:00:00.001 | [{"id":2,"tag":"x"}] |
+| 1970-01-01T00:00:00.002 | [null]               |
+| 1970-01-01T00:00:00.003 | []                   |
+| 1970-01-01T00:00:00.004 |                      |
+| 1970-01-01T00:00:00.005 | [null,2]             |
++-------------------------+----------------------+
+
+SELECT ts, json_to_string(json_path_query_array(j, '$.cold[*] ? (@.n > $.hot)')) AS items FROM path_projection ORDER BY ts;
+
++-------------------------+-----------+
+| ts                      | items     |
++-------------------------+-----------+
+| 1970-01-01T00:00:00.001 | []        |
+| 1970-01-01T00:00:00.002 | []        |
+| 1970-01-01T00:00:00.003 | []        |
+| 1970-01-01T00:00:00.004 |           |
+| 1970-01-01T00:00:00.005 | [{"n":2}] |
++-------------------------+-----------+
+
+SELECT json_path_query_first(j, 'strict $.cold[*].n') FROM path_projection WHERE ts = 1;
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "strict $.cold[*].n": object has no member "n"
+
+DROP TABLE path_projection;
+
+Affected Rows: 0
+

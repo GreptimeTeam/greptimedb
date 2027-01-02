@@ -52,6 +52,7 @@ impl Evaluation<'_> {
         }
         let Some(indices) = indices else {
             match item.array_values()? {
+                Some(values) if out.is_empty() => *out = values,
                 Some(values) => out.extend(values),
                 None => out.push(item.to_owned()),
             }

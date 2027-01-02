@@ -173,6 +173,18 @@ impl NestedSelectionPolicy {
         col: &ParquetReadColumn,
         selected: &mut HashSet<usize>,
     ) {
+        // A member projection requests the remainder explicitly. On legacy
+        // layouts read the full root to retain its validity bitmap even when
+        // the requested member is absent.
+        if col
+            .nested_paths()
+            .iter()
+            .any(|p| p.get(1).is_some_and(|k| k == JSON2_REMAINDER_FIELD_NAME))
+            && find_remainder_leaves(schema, col.root_index()).is_empty()
+        {
+            selected.extend(leaf_range);
+            return;
+        }
         select_json2_leaves(schema, leaf_range, col, selected);
     }
 }
@@ -652,6 +664,30 @@ mod tests {
 
         assert_eq!(vec![true], plan.projected_root_presence);
         assert_eq!(ProjectionMask::leaves(&parquet, [3]), plan.mask);
+        Ok(())
+    }
+
+    #[test]
+    fn test_presence_sensitive_projection() -> Result<(), ParquetError> {
+        let projection =
+            ParquetReadColumns::from_deduped(vec![ParquetReadColumn::new(0).with_nested_paths(
+                vec![
+                    vec!["j".to_string(), "hot".to_string()],
+                    vec!["j".to_string(), JSON2_REMAINDER_FIELD_NAME.to_string()],
+                ],
+            )]);
+        let parquet = build_test_v2_schema()?;
+        let plan =
+            build_projection_plan(&projection, &parquet, &[Some(NestedSelectionPolicy::Json2)]);
+        // Read hot and the remainder, not commit or opaque.
+        assert_eq!(ProjectionMask::leaves(&parquet, [0, 1, 3]), plan.mask);
+        let legacy = build_test_nested_parquet_schema();
+        let plan = build_projection_plan(
+            &projection,
+            &legacy,
+            &[Some(NestedSelectionPolicy::Json2), None],
+        );
+        assert_eq!(ProjectionMask::leaves(&legacy, [0, 1, 2]), plan.mask);
         Ok(())
     }
 
