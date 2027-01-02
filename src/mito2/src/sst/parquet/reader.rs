@@ -2320,10 +2320,10 @@ impl RowGroupReaderBuilder {
     /// flow through [`SimpleFilterEvaluator`] are enforced precisely in this pass. See
     /// [`build_reader_filter_plan`] for the bucketing rules and disabled mode.
     ///
-    /// When the prefilter result selects no rows, the second read still issues but
-    /// parquet-rs short-circuits before any column-chunk IO: the row-group state machine
-    /// jumps to `Finished` once it sees `num_rows_selected() == 0`, so no fast path is
-    /// added here.
+    /// When `=` filters of the pass pin every projected column, the second read is
+    /// replaced by the filter literals. Otherwise it issues even for an empty
+    /// selection: parquet-rs finishes the row group before any column-chunk IO once
+    /// it sees `num_rows_selected() == 0`.
     pub(crate) async fn build(
         &self,
         mut build_ctx: RowGroupBuildContext<'_>,
