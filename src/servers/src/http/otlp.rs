@@ -97,8 +97,7 @@ fn http_status_to_grpc_code(status: StatusCode) -> tonic::Code {
 impl IntoResponse for OtlpError {
     fn into_response(self) -> Response {
         error::log_error_if_necessary(&self.0);
-        let status = self.0.status_code();
-        let http_status = error::status_code_to_http_status(&status);
+        let http_status = error::error_to_http_status(&self.0);
         let body = GoogleRpcStatus {
             code: http_status_to_grpc_code(http_status) as i32,
             message: self.0.output_msg(),

@@ -208,7 +208,24 @@ async fn otlp_handler_error_statuses() {
     }
     .build();
     assert_eq!("retryable", table_changed.retry_hint().as_str());
+    let memory_error = |requested_bytes| error::Error::MemoryLimitExceeded {
+        source: common_memory_manager::Error::MemoryLimitExceeded {
+            requested_bytes,
+            limit_bytes: 1024,
+        },
+        location: snafu::Location::default(),
+    };
     for (err, status, code) in [
+        (
+            memory_error(2048),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Code::ResourceExhausted,
+        ),
+        (
+            memory_error(512),
+            StatusCode::TOO_MANY_REQUESTS,
+            Code::ResourceExhausted,
+        ),
         (
             table_changed,
             StatusCode::SERVICE_UNAVAILABLE,
