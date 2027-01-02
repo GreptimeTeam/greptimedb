@@ -122,17 +122,17 @@ impl BulkMetadata {
 ///
 /// Options only take effect where an insert creates the table or adds the column, so
 /// the stored mappings are read only when an insert brings a string column the table does
-/// not have yet. `tables` holds every table of `req`, `None` for one that does not exist
+/// not have yet. `tables` holds every table of `reqs`, `None` for one that does not exist
 /// yet. Columns that already carry options, or that no mapping covers, are left alone.
 pub(super) async fn apply_string_mappings(
     handler: &PipelineHandlerRef,
-    req: &mut ContextReq,
+    reqs: &mut [ContextReq],
     tables: &HashMap<String, Option<TableRef>>,
     metadata: &mut BulkMetadata,
     query_ctx: &QueryContextRef,
 ) -> ServersResult<()> {
     let mut mappings: HashMap<String, mapping::StringMapping> = HashMap::new();
-    for insert in req.all_req_mut() {
+    for insert in reqs.iter_mut().flat_map(ContextReq::all_req_mut) {
         let Some(rows) = insert.rows.as_mut() else {
             continue;
         };

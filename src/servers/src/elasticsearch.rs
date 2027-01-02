@@ -30,7 +30,7 @@ use headers::ContentType;
 use once_cell::sync::Lazy;
 use pipeline::util::to_pipeline_version;
 use pipeline::{
-    BatchKey, ContextReq, GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME, GreptimePipelineParams,
+    ContextReq, GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME, GreptimePipelineParams,
     IdentityTimeIndex, PipelineContext, PipelineDefinition, identity_pipeline,
 };
 use serde_json::{Deserializer, Value, json};
@@ -427,28 +427,28 @@ async fn ingest_bulk(
             .is_some_and(|c| c.default_constraint().is_some() || !c.is_nullable())
     };
     let mut seen_types = HashMap::new();
-    let mut merged = ContextReq::default();
-    let mut doc_batches = Vec::with_capacity(docs.len());
+    let mut doc_items = Vec::with_capacity(docs.len());
+    let mut doc_reqs = Vec::with_capacity(docs.len());
     for (item, mut req) in docs {
         if let Err(error) = coerce::coerce_document(&mut req, &tables, &mut seen_types) {
             items[item].result = ItemResult::Failed(StatusCode::BAD_REQUEST, error);
             continue;
         }
-        let keys = req.batch_keys(&keeps_omission);
-        doc_batches.push((item, keys));
-        merged.merge(req);
+        doc_items.push(item);
+        doc_reqs.push(req);
     }
-    if doc_batches.is_empty() {
+    if doc_reqs.is_empty() {
         return Ok(());
     }
 
     let mut metadata = templates::BulkMetadata::default();
-    templates::apply_string_mappings(handler, &mut merged, &tables, &mut metadata, &query_ctx)
+    templates::apply_string_mappings(handler, &mut doc_reqs, &tables, &mut metadata, &query_ctx)
         .await?;
-    let (keys, batches): (Vec<_>, Vec<_>) = merged
-        .into_table_batches(query_ctx.clone(), &keeps_omission)
+    let (batches, doc_batches) =
+        ContextReq::into_ordered_batches(doc_reqs, query_ctx.clone(), &keeps_omission);
+    let (tables_written, batches): (Vec<_>, Vec<_>) = batches
         .into_iter()
-        .map(|(key, ctx, inserts)| (key, (ctx, inserts)))
+        .map(|batch| (batch.table, (batch.ctx, batch.inserts)))
         .unzip();
     let expected_rows: Vec<usize> = batches
         .iter()
@@ -462,20 +462,20 @@ async fn ingest_bulk(
         .collect();
     let mut outputs = handler.insert_all(batches).await?.into_iter();
     // A batch is written only when its insert reports its rows.
-    let outputs: Vec<_> = keys
+    let outputs: Vec<_> = tables_written
         .iter()
         .zip(expected_rows)
-        .map(|(key, expected)| match outputs.next() {
+        .map(|(table, expected)| match outputs.next() {
             Some(Ok(Output {
                 data: OutputData::AffectedRows(0),
                 ..
             })) if expected > 0 => InternalSnafu {
-                err_msg: format!("the write of table [{}] reported no rows", key.table),
+                err_msg: format!("the write of table [{table}] reported no rows"),
             }
             .fail(),
             Some(output) => output,
             None => InternalSnafu {
-                err_msg: format!("the write of table [{}] reported no result", key.table),
+                err_msg: format!("the write of table [{table}] reported no result"),
             }
             .fail(),
         })
@@ -490,24 +490,22 @@ async fn ingest_bulk(
 
     // Documents of one batch share one write, and its result. A document whose rows went
     // to several batches fails if any of them failed, though the others are written.
-    let results: HashMap<BatchKey, Option<ItemResult>> = keys
+    let failures: Vec<Option<ItemResult>> = outputs
         .into_iter()
-        .zip(outputs)
-        .map(|(key, output)| (key, output.err().map(|e| ItemResult::failed(&e))))
+        .map(|output| output.err().map(|e| ItemResult::failed(&e)))
         .collect();
-    for (item, keys) in doc_batches {
-        let failure = keys
-            .iter()
-            .find_map(|key| results.get(key).cloned().flatten());
+    for (item, ids) in doc_items.into_iter().zip(doc_batches) {
+        let failure = ids.iter().find_map(|&id| failures[id].clone());
         items[item].result = failure.unwrap_or(ItemResult::Created);
     }
 
-    let mut created: Vec<String> = results
+    let mut created: Vec<String> = tables_written
         .iter()
-        .filter(|(key, failure)| {
-            failure.is_none() && tables.get(&key.table).is_some_and(Option::is_none)
+        .zip(&failures)
+        .filter(|(table, failure)| {
+            failure.is_none() && tables.get(*table).is_some_and(Option::is_none)
         })
-        .map(|(key, _)| key.table.clone())
+        .map(|(table, _)| table.clone())
         .collect();
     created.sort();
     created.dedup();

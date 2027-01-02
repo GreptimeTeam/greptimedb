@@ -22277,6 +22277,36 @@ pub async fn test_elasticsearch_bulk_failures(store_type: StorageType) {
     )
     .await;
 
+    // Documents that leave out different defaulted columns keep their order, so a
+    // last-row table keeps the last document of each row.
+    let res = sql(r#"create table es_bulk_order ("@timestamp" timestamp(3) time index, msg string, origin string default 'sdk')"#).await;
+    assert_eq!(res.status(), StatusCode::OK, "{}", res.text().await);
+    let res = bulk(
+        "",
+        None,
+        r#"
+        {"index":{"_index":"es_bulk_order"}}
+        {"@timestamp":1704067200000,"msg":"a1"}
+        {"index":{"_index":"es_bulk_order"}}
+        {"@timestamp":1704067200000,"msg":"b1","origin":"agent"}
+        {"index":{"_index":"es_bulk_order"}}
+        {"@timestamp":1704067201000,"msg":"b2","origin":"agent"}
+        {"index":{"_index":"es_bulk_order"}}
+        {"@timestamp":1704067201000,"msg":"a2"}
+    "#,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(false), "{response}");
+    validate_data(
+        "test_elasticsearch_bulk_failures_order",
+        &client,
+        r#"select msg, origin from es_bulk_order order by "@timestamp";"#,
+        r#"[["b1","agent"],["a2","sdk"]]"#,
+    )
+    .await;
+
     // A request none of whose documents was written answers with the failure's status.
     let res = bulk(
         "",
