@@ -142,6 +142,12 @@ impl SimpleFilterEvaluator {
         &self.column_name
     }
 
+    /// Returns the same predicate on the column named `column_name`.
+    pub fn with_column_name(mut self, column_name: String) -> Self {
+        self.column_name = column_name;
+        self
+    }
+
     pub fn is_eq(&self) -> bool {
         matches!(
             self.predicate,
