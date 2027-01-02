@@ -216,8 +216,7 @@ impl WorkerGroup {
     ) -> Result<WorkerGroup> {
         let (flush_sender, flush_receiver) = watch::channel(());
         let write_buffer_manager = Arc::new(
-            WriteBufferManagerImpl::new(config.global_write_buffer_size.as_bytes() as usize)
-                .with_notifier(flush_sender.clone()),
+            WriteBufferManagerImpl::from_config(&config).with_notifier(flush_sender.clone()),
         );
         let puffin_manager_factory = PuffinManagerFactory::new(
             &config.index.aux_path,
@@ -574,8 +573,7 @@ impl WorkerGroup {
         let (flush_sender, flush_receiver) = watch::channel(());
         let write_buffer_manager = write_buffer_manager.unwrap_or_else(|| {
             Arc::new(
-                WriteBufferManagerImpl::new(config.global_write_buffer_size.as_bytes() as usize)
-                    .with_notifier(flush_sender.clone()),
+                WriteBufferManagerImpl::from_config(&config).with_notifier(flush_sender.clone()),
             )
         });
         let index_build_job_pool =
@@ -1473,7 +1471,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             while self.inflight_writes.take_retry_stalled() {
                 self.maybe_flush_worker();
                 if !self.write_buffer_manager.should_stall() {
-                    self.pipeline_stalled_requests().await;
+                    self.pipeline_stalled_requests(false).await;
                 }
             }
 
@@ -1509,8 +1507,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         // never write to this worker. So only flushing other workers may not release enough
                         // memory.
                         self.maybe_flush_worker();
-                        // A flush job is finished, handles stalled requests.
-                        self.pipeline_stalled_requests().await;
+                        self.pipeline_stalled_requests(true).await;
                         continue;
                     }
                 }
@@ -1552,10 +1549,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
 
             if self.flush_receiver.has_changed().unwrap_or(false) {
-                // Always checks whether we could process stalled requests to avoid a request
-                // hangs too long.
-                // If the channel is closed, do nothing.
-                self.pipeline_stalled_requests().await;
+                // A request and a flush notification may have arrived together.
+                self.pipeline_stalled_requests(true).await;
             }
 
             // Try to recv more requests from the channel.

@@ -427,6 +427,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 }
             }
         }
+        // With retained data, a batch can reach the flush threshold before writes stall.
+        if self.write_buffer_manager.has_retained_bytes() {
+            self.maybe_flush_worker();
+        }
         WRITE_ROWS_TOTAL
             .with_label_values(&["put"])
             .inc_by(put_rows as u64);
@@ -438,13 +442,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Handles stalled write requests whose regions no longer need to stall. It answers the
     /// requests it does not stall or defer again before it returns.
     pub(crate) async fn handle_stalled_requests(&mut self) {
-        self.pipeline_stalled_requests().await;
+        self.pipeline_stalled_requests(false).await;
         self.drain_writes(DrainReason::Synchronous).await;
     }
 
-    /// Submits stalled write requests whose regions no longer need to stall, and applies the
-    /// writes that are ready. The others stay in flight.
-    pub(crate) async fn pipeline_stalled_requests(&mut self) {
+    /// Retries queued writes. Worker notifications allow another stall, while
+    /// synchronous flush and truncate handlers drain ready regions in order.
+    pub(crate) async fn pipeline_stalled_requests(&mut self, allow_stall: bool) {
         let region_ids = self
             .stalled_requests
             .requests
@@ -455,6 +459,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         for region_id in &pressure.rejected_region_ids {
             self.reject_region_stalled_requests(region_id);
         }
+
+        // Retirement can lower the staging cap without relieving global pressure.
+        // Process region rejections first and keep the other writes queued unless
+        // the hard limit requires the normal rejection check at submission.
+        if allow_stall && self.write_buffer_manager.should_stall() && !self.should_reject_write() {
+            return;
+        }
+
         let ready_region_ids = self
             .stalled_requests
             .requests
@@ -466,15 +478,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .copied()
             .collect::<Vec<_>>();
 
-        // These requests have already been stalled. Retry ready regions without stalling the
-        // same requests again. Regions that still exceed their limit remain in the queue until
-        // their own flush releases the pressure.
+        // An earlier region's writes can exhaust the allowance before we retry the next one.
         for region_id in ready_region_ids {
             let (mut requests, mut bulk) = self.take_region_stalled_requests(&region_id);
             self.submit_write_requests(
                 &mut requests,
                 &mut bulk,
-                WriteSubmission::Retry { allow_stall: false },
+                WriteSubmission::Retry { allow_stall },
             )
             .await;
             self.apply_ready_writes().await;

@@ -22,10 +22,11 @@ use api::v1::region::{StrictWindow, compact_request};
 use api::v1::value::ValueData;
 use api::v1::{ArrowIpc, ColumnDataType, Rows, SemanticType, WriteHint};
 use arrow_schema::extension::ExtensionType;
+use async_trait::async_trait;
 use common_base::readable_size::ReadableSize;
 use common_error::ext::{ErrorExt, WhateverResult};
 use common_error::status_code::StatusCode;
-use common_recordbatch::{DfRecordBatch, RecordBatches};
+use common_recordbatch::{DfRecordBatch, RecordBatches, SendableRecordBatchStream};
 use common_test_util::flight::encode_to_flight_data;
 use common_time::Timestamp;
 use datafusion::physical_plan::expressions::{
@@ -68,6 +69,7 @@ use table::table::scan::RegionScanExec;
 
 use crate::cache::CacheStrategy;
 use crate::config::MitoConfig;
+use crate::engine::listener::EventListener;
 use crate::error::Error;
 use crate::manifest::action::RegionEdit;
 use crate::read::read_columns::ReadColumns;
@@ -4327,8 +4329,170 @@ fn build_bulk_insert_request(
     }
 }
 
+async fn create_bulk_regions(engine: &crate::engine::MitoEngine, src: RegionId, dst: RegionId) {
+    for (id, dir) in [(src, "src/"), (dst, "dst/")] {
+        let request = CreateRequestBuilder::new()
+            .table_dir(dir)
+            .insert_option("memtable.type", "bulk")
+            .build();
+        engine
+            .handle_request(id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+    }
+}
+
+async fn open_partial_bulk_scan(
+    engine: &crate::engine::MitoEngine,
+    src: RegionId,
+    rows: usize,
+) -> SendableRecordBatchStream {
+    // Keep the first part small so the scan can return a batch with data still unread.
+    for range in [0..128, 128..rows] {
+        let bulk = build_bulk_insert_request(src, range.start, range.end);
+        engine
+            .handle_request(src, RegionRequest::BulkInserts(bulk))
+            .await
+            .unwrap();
+    }
+    let mut scan = engine
+        .scan_to_stream(src, ScanRequest::default())
+        .await
+        .unwrap();
+    let first_rows = scan.try_next().await.unwrap().unwrap().num_rows();
+    assert!(first_rows < rows);
+    scan
+}
+
+#[rstest::rstest]
+#[case::allows_rolling_writes(ReadableSize::mb(4), false)]
+#[case::rejects_write(ReadableSize::kb(128), true)]
 #[tokio::test]
-async fn test_drop_bulk_scan_resumes_stalled_write_after_flush() {
+async fn test_flushed_bulk_scan_write_pressure(
+    #[case] reject_size: ReadableSize,
+    #[case] reject: bool,
+) {
+    use tokio::time::timeout;
+
+    let mut env = TestEnv::new().await;
+    let config = MitoConfig {
+        num_workers: 1,
+        global_write_buffer_size: ReadableSize::kb(64),
+        global_write_buffer_reject_size: reject_size,
+        ..Default::default()
+    };
+    let stall_threshold = config.global_write_buffer_size.as_bytes() as usize;
+    let engine = env.create_engine_with(config, None, None, None).await;
+    let src = RegionId::new(1, 1);
+    let dst = RegionId::new(2, 1);
+    let source = CreateRequestBuilder::new()
+        .insert_option("memtable.type", "bulk")
+        .build();
+    let target = CreateRequestBuilder::new()
+        .table_dir("dst/")
+        .insert_option("memtable.type", "bulk")
+        .build();
+    for (id, request) in [(src, source), (dst, target)] {
+        engine
+            .handle_request(id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+    }
+
+    const ROWS: usize = 32_768;
+    let scan = open_partial_bulk_scan(&engine, src, ROWS).await;
+
+    // Flush first so the worker's retry on flush completion cannot mask a stalled write.
+    test_util::flush_region(&engine, src, None).await;
+    let workers = &engine.inner.workers;
+    let retained = workers.write_buffer_usage();
+    assert!(
+        retained >= stall_threshold,
+        "scan retained only {retained} bytes"
+    );
+
+    if reject {
+        let bulk = build_bulk_insert_request(dst, 0, 1);
+        let result = timeout(
+            Duration::from_secs(10),
+            engine.handle_request(dst, RegionRequest::BulkInserts(bulk)),
+        )
+        .await
+        .expect("write stalled instead of rejecting at the hard limit");
+        assert!(matches!(
+            result
+                .unwrap_err()
+                .into_inner()
+                .as_any()
+                .downcast_ref::<Error>(),
+            Some(Error::RejectWrite { .. })
+        ));
+    } else {
+        assert!(
+            retained < reject_size.as_bytes() as usize,
+            "retained bytes ({retained}) already reached reject threshold ({reject_size})"
+        );
+        // Exhaust the allowance repeatedly while the source scan stays open.
+        const BATCH_ROWS: usize = 4_096;
+        for batch_idx in 0..(ROWS / BATCH_ROWS) {
+            let start = batch_idx * BATCH_ROWS;
+            let bulk = build_bulk_insert_request(dst, start, start + BATCH_ROWS);
+            let resp = timeout(
+                Duration::from_secs(10),
+                engine.handle_request(dst, RegionRequest::BulkInserts(bulk)),
+            )
+            .await
+            .expect("destination write stalled on memory retained by the flushed scan")
+            .unwrap();
+            assert_eq!(BATCH_ROWS, resp.affected_rows);
+        }
+        assert!(
+            engine.region_statistic(dst).unwrap().sst_num >= 1,
+            "proactive flushes never ran on dst under retained scan pressure"
+        );
+    }
+    assert!(workers.write_buffer_usage() >= retained);
+
+    drop(scan);
+    // Drain any remaining destination data before checking the scan's memory charge.
+    if !reject {
+        test_util::flush_region(&engine, dst, None).await;
+    }
+    super::object_store_wal_test::wait_until(|| workers.write_buffer_usage() < stall_threshold)
+        .await;
+}
+
+#[tokio::test]
+async fn test_bulk_scan_charges_retire_with_last_memtable_owner() {
+    use crate::flush::{WriteBufferManager, WriteBufferManagerImpl};
+
+    let mut env = TestEnv::new().await;
+    let config = MitoConfig::default();
+    let manager = Arc::new(WriteBufferManagerImpl::from_config(&config));
+    let engine = env
+        .create_engine_with(config, Some(manager.clone()), None, None)
+        .await;
+    let src = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("memtable.type", "bulk")
+        .build();
+    engine
+        .handle_request(src, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let scan = open_partial_bulk_scan(&engine, src, 8_192).await;
+    let snapshot = engine.read_snapshot(src).unwrap();
+    test_util::flush_region(&engine, src, None).await;
+    // The snapshot holds the old memtable. Only the scan's parts outlive it.
+    assert!(!manager.has_retained_bytes());
+    drop(snapshot);
+    assert!(manager.has_retained_bytes());
+    drop(scan);
+}
+
+#[tokio::test]
+async fn test_retiring_scan_rechecks_pressure_before_retrying_writes() {
     use tokio::time::timeout;
 
     use crate::engine::listener::StallListener;
@@ -4336,7 +4500,250 @@ async fn test_drop_bulk_scan_resumes_stalled_write_after_flush() {
     let mut env = TestEnv::new().await;
     let listener = Arc::new(StallListener::default());
     let config = MitoConfig {
+        num_workers: 2,
+        global_write_buffer_size: ReadableSize::kb(640),
+        global_write_buffer_reject_size: ReadableSize::mb(4),
+        ..Default::default()
+    };
+    let engine = env
+        .create_engine_with(config, None, Some(listener.clone()), None)
+        .await;
+    let src = RegionId::new(1, 1);
+    let dst = RegionId::new(2, 1);
+    create_bulk_regions(&engine, src, dst).await;
+
+    // Pin two successive memtables across flushes. The second alone exceeds the soft limit.
+    let scan = open_partial_bulk_scan(&engine, src, 8_192).await;
+    let first = engine.read_snapshot(src).unwrap();
+    test_util::flush_region(&engine, src, None).await;
+    let bulk = build_bulk_insert_request(src, 8_192, 24_576);
+    engine
+        .handle_request(src, RegionRequest::BulkInserts(bulk))
+        .await
+        .unwrap();
+    let second = engine.read_snapshot(src).unwrap();
+    test_util::flush_region(&engine, src, None).await;
+
+    let bulk = build_bulk_insert_request(dst, 0, 1);
+    let write = engine.handle_request(dst, RegionRequest::BulkInserts(bulk));
+    tokio::pin!(write);
+    let limit = Duration::from_secs(10);
+    tokio::select! {
+        result = &mut write => panic!("write did not stall: {result:?}"),
+        result = timeout(limit, listener.wait()) => result.expect("write did not stall"),
+    }
+
+    // Retiring the first memtable wakes the destination worker. A control request
+    // drains any writes it submitted on that notification before replying.
+    drop(first);
+    let _pause = engine.pause_compaction(dst).await.unwrap();
+    assert_eq!(0, engine.get_committed_sequence(dst).await.unwrap());
+
+    drop(second);
+    let response = timeout(limit, write).await.unwrap().unwrap();
+    assert_eq!(1, response.affected_rows);
+    drop(scan);
+}
+
+#[tokio::test]
+async fn test_retained_scan_starts_target_flush_before_next_write() {
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    use super::object_store_wal_test::count_rows;
+
+    #[derive(Default)]
+    struct TargetFlushGate {
+        started: Notify,
+        stalled: Notify,
+        resume: Notify,
+    }
+
+    const SRC: RegionId = RegionId::new(1, 1);
+    const DST: RegionId = RegionId::new(2, 1);
+    const WAIT: Duration = Duration::from_secs(10);
+
+    #[async_trait]
+    impl EventListener for TargetFlushGate {
+        async fn on_flush_begin(&self, region_id: RegionId) {
+            if region_id == DST {
+                self.started.notify_one();
+                self.resume.notified().await;
+            }
+        }
+
+        fn on_write_stall(&self) {
+            self.stalled.notify_one();
+        }
+    }
+
+    let mut env = TestEnv::new().await;
+    let gate = Arc::new(TargetFlushGate::default());
+    let config = MitoConfig {
         num_workers: 1,
+        global_write_buffer_size: ReadableSize::kb(640),
+        global_write_buffer_reject_size: ReadableSize::mb(2),
+        ..Default::default()
+    };
+    let soft_limit = config.global_write_buffer_size.as_bytes() as usize;
+    let reject_limit = config.global_write_buffer_reject_size.as_bytes() as usize;
+    let engine = env
+        .create_engine_with(config, None, Some(gate.clone()), None)
+        .await;
+    create_bulk_regions(&engine, SRC, DST).await;
+
+    let scan = open_partial_bulk_scan(&engine, SRC, 8_192).await;
+    test_util::flush_region(&engine, SRC, None).await;
+
+    let workers = &engine.inner.workers;
+    let retained = workers.write_buffer_usage();
+    let allowance = soft_limit / 2;
+    assert!((allowance..soft_limit).contains(&retained));
+
+    // Cross the flush threshold halfway through the allowance, before writes stall.
+    let write_batch = |start, end| {
+        let bulk = build_bulk_insert_request(DST, start, end);
+        engine.handle_request(DST, RegionRequest::BulkInserts(bulk))
+    };
+    write_batch(0, 4_096).await.unwrap();
+    let written = workers.write_buffer_usage() - retained;
+    assert!((allowance / 2..allowance).contains(&written));
+    timeout(WAIT, gate.started.notified())
+        .await
+        .expect("the first batch did not start a flush");
+
+    // The second batch can still enter. It exhausts the allowance, stalling the third.
+    timeout(WAIT, write_batch(4_096, 6_144))
+        .await
+        .expect("write stalled before exhausting the allowance")
+        .unwrap();
+    assert!((retained + allowance..reject_limit).contains(&workers.write_buffer_usage()));
+    let write = write_batch(6_144, 6_145);
+    tokio::pin!(write);
+    tokio::select! {
+        result = &mut write => panic!("write completed before the flush: {result:?}"),
+        stalled = timeout(WAIT, gate.stalled.notified()) => stalled.expect("write did not stall"),
+    }
+    gate.resume.notify_one();
+    let result = timeout(WAIT, write).await.unwrap().unwrap();
+    assert_eq!(1, result.affected_rows);
+    assert_eq!(6_145, count_rows(&engine, DST).await);
+    drop(scan);
+}
+
+#[tokio::test]
+async fn test_retained_scan_rejects_staging_write_at_dynamic_limit() {
+    use tokio::time::timeout;
+
+    let mut env = TestEnv::new().await;
+    let config = MitoConfig {
+        num_workers: 1,
+        global_write_buffer_size: ReadableSize::kb(280),
+        global_write_buffer_reject_size: ReadableSize::kb(560),
+        ..Default::default()
+    };
+    let soft_limit = config.global_write_buffer_size.as_bytes() as usize;
+    let reject_limit = config.global_write_buffer_reject_size.as_bytes() as usize;
+    let engine = env.create_engine_with(config, None, None, None).await;
+    let src = RegionId::new(1, 1);
+    let dst = RegionId::new(2, 1);
+    create_bulk_regions(&engine, src, dst).await;
+    super::staging_test::enter_staging(&engine, dst).await;
+
+    let scan = open_partial_bulk_scan(&engine, src, 8_192).await;
+    test_util::flush_region(&engine, src, None).await;
+    let workers = &engine.inner.workers;
+    let retained = workers.write_buffer_usage();
+    assert!((soft_limit..reject_limit).contains(&retained));
+
+    // The first batch exhausts the window without reaching either fixed rejection limit.
+    let write_batch = |start, end| {
+        let bulk = build_bulk_insert_request(dst, start, end);
+        engine.handle_request(dst, RegionRequest::BulkInserts(bulk))
+    };
+    write_batch(0, 512).await.unwrap();
+    let used = workers.write_buffer_usage();
+    let window = (reject_limit - retained).div_ceil(2);
+    assert!(used < reject_limit);
+    assert!((window..soft_limit / 4).contains(&(used - retained)));
+
+    let err = timeout(Duration::from_secs(5), write_batch(512, 513))
+        .await
+        .expect("staging write waited after the retained window was exhausted")
+        .unwrap_err();
+    assert!(matches!(
+        err.into_inner().as_any().downcast_ref::<Error>(),
+        Some(Error::RejectWrite { .. })
+    ));
+
+    // Background scan tasks can hold the buffers briefly after the stream drops.
+    drop(scan);
+    super::object_store_wal_test::wait_until(|| workers.write_buffer_usage() < soft_limit).await;
+    write_batch(512, 513).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_retirement_rejects_a_queued_staging_write() {
+    use tokio::time::timeout;
+
+    use crate::engine::listener::StallListener;
+
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(StallListener::default());
+    let config = MitoConfig {
+        num_workers: 2,
+        global_write_buffer_size: ReadableSize::kb(530),
+        global_write_buffer_reject_size: ReadableSize::kb(560),
+        ..Default::default()
+    };
+    let engine = env
+        .create_engine_with(config, None, Some(listener.clone()), None)
+        .await;
+    let src = RegionId::new(1, 1);
+    let dst = RegionId::new(2, 1);
+    create_bulk_regions(&engine, src, dst).await;
+    super::staging_test::enter_staging(&engine, dst).await;
+    let write_batch = |start, end| {
+        let bulk = build_bulk_insert_request(dst, start, end);
+        engine.handle_request(dst, RegionRequest::BulkInserts(bulk))
+    };
+    write_batch(0, 512).await.unwrap();
+    let scan = open_partial_bulk_scan(&engine, src, 8_192).await;
+    let snapshot = engine.read_snapshot(src).unwrap();
+    test_util::flush_region(&engine, src, None).await;
+
+    let write = write_batch(512, 513);
+    tokio::pin!(write);
+    let limit = Duration::from_secs(10);
+    tokio::select! {
+        result = &mut write => panic!("write did not stall: {result:?}"),
+        result = timeout(limit, listener.wait()) => result.expect("write did not stall"),
+    }
+
+    // Retirement shrinks the staging cap below the first batch's size even
+    // though the global stall limit stays at 530 KiB.
+    drop(snapshot);
+    let err = timeout(limit, write).await.unwrap().unwrap_err();
+    assert!(matches!(
+        err.into_inner().as_any().downcast_ref::<Error>(),
+        Some(Error::RejectWrite { .. })
+    ));
+    drop(scan);
+}
+
+#[tokio::test]
+async fn test_truncate_with_open_bulk_scan_resumes_stalled_write() {
+    use store_api::region_request::RegionTruncateRequest;
+    use tokio::time::timeout;
+
+    use crate::engine::listener::StallListener;
+
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(StallListener::default());
+    let config = MitoConfig {
+        // Keep the destination worker from flushing the source and retrying
+        // the stalled write before truncation retires the source memtable.
+        num_workers: 2,
         global_write_buffer_size: ReadableSize::kb(64),
         global_write_buffer_reject_size: ReadableSize::mb(16),
         ..Default::default()
@@ -4362,48 +4769,36 @@ async fn test_drop_bulk_scan_resumes_stalled_write_after_flush() {
             .unwrap();
     }
 
-    // Keep the first part small so only the second write crosses the stall threshold.
     const ROWS: usize = 32_768;
-    for range in [0..128, 128..ROWS] {
-        let bulk = build_bulk_insert_request(src, range.start, range.end);
-        engine
-            .handle_request(src, RegionRequest::BulkInserts(bulk))
-            .await
-            .unwrap();
-    }
-    let mut scan = engine
-        .scan_to_stream(src, ScanRequest::default())
-        .await
-        .unwrap();
-    let first_rows = scan.try_next().await.unwrap().unwrap().num_rows();
-    assert!(first_rows < ROWS);
+    let scan = open_partial_bulk_scan(&engine, src, ROWS).await;
 
-    // Finish the flush before submitting the write so its notification cannot resume it.
-    test_util::flush_region(&engine, src, None).await;
-    let workers = &engine.inner.workers;
-    let retained = workers.write_buffer_usage();
-    assert!(
-        retained >= stall_threshold,
-        "scan retained only {retained} bytes"
-    );
-
+    // `src` is still unflushed, so a destination write must stall on pressure.
     let write = test_util::put_rows(&engine, dst, rows);
     tokio::pin!(write);
     let limit = Duration::from_secs(10);
     tokio::select! {
-        _ = &mut write => panic!("write completed while the scan held the flushed data"),
+        _ = &mut write => panic!("write completed while unflushed memtable exceeded stall limit"),
         result = timeout(limit, listener.wait()) => result.expect("write did not stall"),
     }
 
-    drop(scan);
+    // Truncating `src` drops its unflushed bulk memtable while `scan` keeps the buffers pinned.
+    // Retiring the dropped memtable's charges must wake and admit the stalled write.
+    engine
+        .handle_request(src, RegionRequest::Truncate(RegionTruncateRequest::All))
+        .await
+        .unwrap();
     timeout(limit, write)
         .await
-        .expect("dropping the scan did not resume the write");
-    let remaining = workers.write_buffer_usage();
+        .expect("truncating the scanned region did not resume the stalled write");
+
+    let workers = &engine.inner.workers;
     assert!(
-        remaining < stall_threshold,
-        "{remaining} bytes still charged after dropping the scan"
+        workers.write_buffer_usage() >= stall_threshold,
+        "open scan lost its memory charge after truncate"
     );
+    drop(scan);
+    super::object_store_wal_test::wait_until(|| workers.write_buffer_usage() < stall_threshold)
+        .await;
 }
 
 #[tokio::test]

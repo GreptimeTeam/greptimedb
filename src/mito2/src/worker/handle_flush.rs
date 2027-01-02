@@ -184,10 +184,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         }
         pending_regions.sort_unstable_by_key(|(_, size)| std::cmp::Reverse(*size));
-        // The flush target is the mutable memtable limit (half of the global buffer).
-        // When memory is full, we aggressively flush regions until usage drops below this target,
-        // not just below the full limit.
-        let target_memory_usage = self.write_buffer_manager.flush_limit();
+        // Flushing more regions cannot free buffers still held by scans.
+        let target_memory_usage = self.write_buffer_manager.flush_target();
         let mut memory_usage = self.write_buffer_manager.memory_usage();
 
         #[cfg(test)]
@@ -202,12 +200,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     .collect::<Vec<_>>()
             );
         }
-        // Iterate over pending regions in descending order of their memory size and schedule flush tasks
-        // for each region until the overall memory usage drops below the flush limit.
+        // Flush the largest regions first until projected usage falls below the target.
         for (region, region_mem_size) in pending_regions.into_iter() {
-            // Make sure the first region is always flushed.
             if memory_usage < target_memory_usage {
-                // Stop flushing regions if memory usage is already below the flush limit
                 break;
             }
             let task =
@@ -246,12 +241,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             );
 
             if region.is_staging() {
-                // Staging regions don't flush, so waiting would not release their memory. Writes
-                // are rejected at twice the region limit or at half of the engine's flush limit,
-                // which reserves memory headroom for other regions.
+                // Staging regions cannot flush. Once they fill the unflushed window,
+                // waiting for a background flush cannot free that space.
                 let staging_usage = self.staging_regions.record_and_staging_usage(&region);
                 if status.should_reject
-                    || staging_usage >= self.write_buffer_manager.flush_limit() / 2
+                    || staging_usage >= self.write_buffer_manager.staging_limit()
                 {
                     pressure.rejected_region_ids.insert(region_id);
                 }
@@ -532,8 +526,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         region_id: RegionId,
         mut request: FlushFinished,
     ) {
-        // Notifies other workers. Even the remaining steps of this method fail we still
-        // wake up other workers as we have released some memory by flush.
+        // Wake other workers even if applying the edit fails. The buffer manager
+        // can wake them again when the old memtables drop.
         self.notify_group();
 
         let region = match self.regions.get_region(region_id) {
