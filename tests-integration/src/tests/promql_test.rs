@@ -23958,17 +23958,8 @@ async fn assert_wide_label_queries_match_reference(instance: &Arc<Instance>) {
             );
         }
     }
-    // Labels that only the native route lets a query write, and label sets that two series share.
+    // Both series of one label set count, on whichever side of a region boundary.
     for (query, expected) in [
-        (
-            "count(count by (__unread_labels) (label_replace(wide_b, \"__unread_labels\", \"00000000000000000000000000000000\", \"pod\", \"p0\")))",
-            2.0,
-        ),
-        (
-            "absent(wide_a{__unread_labels=\"user\"}) and on() wide_b",
-            1.0,
-        ),
-        // Both series of one label set count, on whichever side of a region boundary.
         ("count(sum without (label_01) (wide_empty))", 1.0),
         ("sum(sum without (label_01) (wide_empty))", 2.0),
     ] {

@@ -361,6 +361,53 @@ async fn series_sources_skip_discovered_series(#[case] flush: bool) {
     }
 }
 
+/// The label readers of a scan share one index of the keys in raw memtables.
+#[tokio::test]
+async fn label_readers_look_up_raw_memtable_series() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for (timestamp, tsids) in [(1000, [3, 1, 2]), (2000, [2, 3, 1])] {
+        for tsid in tsids {
+            let tag = format!("a{tsid}");
+            write_with_tags(&engine, &region, tsid, timestamp, Some(1.0), &[&tag, "x"]).await;
+        }
+    }
+    let mut input = scan_input(&region, vec![]);
+    input.memtables = mem_ranges(&region);
+    input.predicate = PredicateGroup::new(
+        &region.metadata(),
+        &[col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(lit(10_u32))],
+    )
+    .unwrap();
+    let scan = SeriesScan::new(input);
+    let ctx = QueryScanContext {
+        explain_verbose: false,
+        memory_pool: Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024)),
+    };
+
+    let mut reserved = Vec::new();
+    for tsids in [&[3][..], &[1, 2]] {
+        let reader = scan
+            .series_label_reader(&ctx, 0, &labels(scan.metadata()))
+            .unwrap()
+            .unwrap();
+        let found = reader.read_labels(tsids).await.unwrap();
+        for (tsid, labels) in tsids.iter().zip(&found) {
+            assert_eq!(Some(format!("a{tsid}").as_str()), labels.get("tag_0"));
+            assert_eq!(Some("x"), labels.get("tag_1"));
+        }
+        drop(found);
+        reserved.push(ctx.memory_pool.reserved());
+        assert!(reader.read_labels(&[4]).await.is_err());
+    }
+    assert!(reserved[0] > 0);
+    assert_eq!(reserved[0], reserved[1]);
+    drop(scan);
+    assert_eq!(0, ctx.memory_pool.reserved());
+    engine.stop().await.unwrap();
+}
+
 async fn parquet_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
     let mut env = TestEnv::with_prefix("prepared-columnar").await;
     let mut metadata = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
@@ -2931,6 +2978,55 @@ async fn overlapping_indexes_deduplicate_by_id() {
     build(&engine, &region).await;
     let chunks = prepared_raw_chunks(&engine, region.region_id).await;
     assert_eq!(samples(&chunks), vec![(1000, 2.0)]);
+    engine.stop().await.unwrap();
+}
+
+/// A scan that reads only series IDs also skips the series that an earlier index has returned.
+#[tokio::test]
+async fn id_only_discovery_skips_series_of_earlier_indexes() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for timestamp in [1000, 2000] {
+        write(&engine, &region, 7, timestamp, Some(1.0)).await;
+        flush_region(&engine, region.region_id, None).await;
+    }
+    assert_eq!(2, region.version().ssts.series_indexes().len());
+
+    let metadata = region.metadata();
+    let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
+    input.predicate = PredicateGroup::new(&metadata, &[]).unwrap();
+    let scan = SeriesScan::new(input);
+    let binding = RawLabelSource::PrimaryKey {
+        metric_name: Arc::from("fixture"),
+        physical_metadata: scan.metadata(),
+        logical_tags: vec![BoundTag {
+            column_id: ReservedColumnId::tsid(),
+            name: Arc::from(DATA_SCHEMA_TSID_COLUMN_NAME),
+        }]
+        .into(),
+    };
+    let ctx = QueryScanContext {
+        explain_verbose: true,
+        ..Default::default()
+    };
+    // Without read-ahead the second index opens after the first one is consumed.
+    let permits = READ_AHEAD_PERMITS.available_permits() as u32;
+    let _permits = READ_AHEAD_PERMITS.acquire_many(permits).await.unwrap();
+    let source = scan
+        .prepare_series(&ctx, &ExecutionPlanMetricsSet::new(), &binding)
+        .await
+        .unwrap()
+        .unwrap();
+    let chunks = source
+        .read_series(0..source.num_series())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(vec![(1000, 1.0), (2000, 1.0)], samples(&chunks));
+    assert_eq!(
+        1,
+        narthex_count(&verbose_metrics(&scan), "series_discovered_skipped")
+    );
     engine.stop().await.unwrap();
 }
 

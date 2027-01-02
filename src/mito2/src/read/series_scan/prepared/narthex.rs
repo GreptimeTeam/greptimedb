@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use api::v1::SemanticType;
+use bytes::Bytes;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_expr::Expr;
 use datatypes::arrow::array::{
@@ -35,8 +36,9 @@ use mito_codec::row_converter::{CompositeValues, PrimaryKeyCodec, SparsePrimaryK
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::PartitionRange;
-use store_api::storage::MetadataTagScan;
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME, is_internal_column};
+use store_api::storage::{MetadataTagScan, TableId};
+use tokio::sync::OnceCell;
 
 use crate::cache::columnar::NarthexCache;
 use crate::error::{
@@ -768,11 +770,11 @@ pub(crate) async fn open_sources(
 }
 
 /// Opens the series sources of a scan to look up series by ID. A series has the same tags in every
-/// source, so the sources that hold the latest series come first and the memtables, which have no
-/// index, come last.
+/// source, so the sources that hold the latest series come first and the memtables come last.
 pub(super) async fn open_series(
     context: &StreamContext,
     ranges: &[PartitionRange],
+    table_id: TableId,
     columns: &HashSet<String>,
     metrics: Option<&PartitionMetrics>,
     pool: &Arc<dyn MemoryPool>,
@@ -784,8 +786,24 @@ pub(super) async fn open_series(
     for (reader, _) in indexes {
         series.push(Box::new(reader));
     }
+    let mut raw = Vec::new();
     for (reader, _) in open_memtables(context, ranges, columns, &[], pool) {
-        series.push(Box::new(reader));
+        // Encoded memtables find a series by the ID ranges of their blocks.
+        match reader.samples.encoded.is_some() {
+            true => series.push(Box::new(reader)),
+            false => raw.push(reader),
+        }
+    }
+    if let Some(reader) = raw.first() {
+        series.push(Box::new(RawSeriesLookup {
+            schema: reader.schema.clone(),
+            keys: Arc::new(RawSeriesKeys {
+                table_id,
+                memtables: raw.into_iter().map(|reader| reader.samples).collect(),
+                pool: pool.clone(),
+                keys: OnceCell::new(),
+            }),
+        }));
     }
     Ok(series)
 }
@@ -1270,6 +1288,97 @@ impl FormatReader for MemtableSeriesReader {
                 metrics.prepare_fallback_duplicate_keys += duplicates;
             }
         }))
+    }
+}
+
+/// Finds series of raw memtables by ID.
+struct RawSeriesLookup {
+    schema: SchemaRef,
+    keys: Arc<RawSeriesKeys>,
+}
+
+impl FormatReader for RawSeriesLookup {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn read(&self, request: SeriesReadRequest) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        let (schema, tags) = sparse_projection(&self.schema, &request)?;
+        let keys = self.keys.clone();
+        let table_id = keys.table_id;
+        Ok(Box::pin(async_stream::try_stream! {
+            let ids = request
+                .ids
+                .as_ref()
+                .ok_or_else(|| invalid("a series lookup without IDs"))?;
+            let keys = keys.get(request.metrics.clone()).await?;
+            let found = ids
+                .iter()
+                .filter(|id| id.table_id == table_id)
+                .filter_map(|id| {
+                    let key = keys.by_tsid.get(&id.tsid)?;
+                    Some(ExactSeriesKey::from_encoded(*id, key.clone()))
+                })
+                .collect::<Vec<_>>();
+            for found in found.chunks(1024) {
+                yield series_batch(&schema, &tags, found, &request)?;
+            }
+        }))
+    }
+}
+
+/// The keys of one table in raw memtables, which have no order to find a series by. The first lookup
+/// reads them all, so that lookups in many small batches do not.
+struct RawSeriesKeys {
+    table_id: TableId,
+    memtables: Vec<Arc<NarthexMemtableReader>>,
+    pool: Arc<dyn MemoryPool>,
+    keys: OnceCell<KeysByTsid>,
+}
+
+struct KeysByTsid {
+    /// The keys borrow the buffers of the memtables.
+    by_tsid: HashMap<u64, Bytes>,
+    _reservation: MemoryReservation,
+}
+
+impl RawSeriesKeys {
+    /// Upper bound of the heap per slot of the map: an entry and its control byte, at a load of 7/8.
+    const SLOT_BYTES: usize = (size_of::<(u64, Bytes)>() + 1) * 8 / 7 + 1;
+
+    async fn get(&self, metrics: Option<PartitionMetrics>) -> Result<&KeysByTsid> {
+        self.keys.get_or_try_init(|| self.read(metrics)).await
+    }
+
+    async fn read(&self, metrics: Option<PartitionMetrics>) -> Result<KeysByTsid> {
+        let reservation = MemoryConsumer::new("RawSeriesKeys").register(&self.pool);
+        let mut by_tsid = HashMap::<u64, Bytes>::new();
+        for memtable in &self.memtables {
+            let mut keys = memtable.read_series_keys(
+                TableIdSelection::Singleton(self.table_id),
+                Some(self.pool.clone()),
+                metrics.clone(),
+            )?;
+            while let Some(key) = keys.try_next().await? {
+                if by_tsid.len() == by_tsid.capacity() {
+                    let additional = by_tsid.len().max(1024);
+                    reservation
+                        .try_grow(additional * Self::SLOT_BYTES)
+                        .context(ScanMemoryExhaustedSnafu)?;
+                    by_tsid.reserve(additional);
+                    reservation
+                        .try_resize(by_tsid.capacity() * Self::SLOT_BYTES)
+                        .context(ScanMemoryExhaustedSnafu)?;
+                }
+                by_tsid
+                    .entry(key.id().tsid)
+                    .or_insert_with(|| key.into_bytes());
+            }
+        }
+        Ok(KeysByTsid {
+            by_tsid,
+            _reservation: reservation,
+        })
     }
 }
 

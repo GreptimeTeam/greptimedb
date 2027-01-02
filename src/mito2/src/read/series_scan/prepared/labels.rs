@@ -38,7 +38,7 @@ use crate::error::{Result, ScanMemoryExhaustedSnafu};
 use crate::read::scan_region::StreamContext;
 use crate::read::scan_util::PartitionMetricsList;
 use crate::read::series_scan::prepared::{
-    invalid, label_columns, narthex, predicate_conjuncts, series_read_request,
+    Preparation, invalid, label_columns, narthex, predicate_conjuncts, series_read_request,
 };
 use crate::series_index::MetricSeriesId;
 use crate::series_index::format::{FormatReader, SeriesReadRequest, TableIdSelection};
@@ -54,13 +54,17 @@ pub(crate) struct PreparedLabelReader {
     /// The metrics of the scan, which starts before the first read.
     metrics: (Arc<PartitionMetricsList>, usize),
     pool: Arc<dyn MemoryPool>,
-    sources: OnceCell<Vec<Box<dyn FormatReader>>>,
+    sources: Arc<LabelSources>,
 }
+
+/// The series sources that the label readers of one scan share, opened by the first read.
+pub(super) type LabelSources = OnceCell<Vec<Box<dyn FormatReader>>>;
 
 impl PreparedLabelReader {
     /// Returns `None` when a TSID does not identify a series of this scan, or `labels` are not
     /// stored tags.
     pub(crate) fn try_new(
+        preparation: &Preparation,
         context: Arc<StreamContext>,
         ranges: Vec<PartitionRange>,
         labels: &RawLabelSource,
@@ -119,7 +123,7 @@ impl PreparedLabelReader {
             ranges,
             metrics,
             pool,
-            sources: OnceCell::new(),
+            sources: preparation.label_sources.clone(),
         }))
     }
 
@@ -132,6 +136,7 @@ impl PreparedLabelReader {
                 narthex::open_series(
                     &self.context,
                     &self.ranges,
+                    self.table_id,
                     &columns,
                     metrics.as_ref(),
                     &self.pool,

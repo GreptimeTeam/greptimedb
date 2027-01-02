@@ -102,6 +102,7 @@ fn invalid(reason: impl Into<String>) -> Error {
 #[derive(Default)]
 pub(crate) struct Preparation {
     source: OnceCell<std::result::Result<Arc<PreparedData>, Arc<Error>>>,
+    label_sources: Arc<labels::LabelSources>,
 }
 
 impl Preparation {

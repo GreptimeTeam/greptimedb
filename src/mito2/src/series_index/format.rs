@@ -111,7 +111,7 @@ impl TableIdSelection {
 pub(crate) struct DiscoveredSeries(RwLock<hashbrown::HashSet<MetricSeriesId>>);
 
 impl DiscoveredSeries {
-    /// Upper bound of the heap that the set holds per series.
+    /// Upper bound of the heap that the set holds per series. A resize briefly holds more.
     pub(crate) const SERIES_BYTES: usize = 40;
 
     pub(crate) fn extend(&self, ids: impl IntoIterator<Item = MetricSeriesId>) {
