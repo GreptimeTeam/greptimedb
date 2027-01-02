@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::any::Any;
 use std::assert_matches;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use api::region::RegionResponse;
 use api::v1::meta::Peer;
@@ -21,8 +23,8 @@ use api::v1::region::sync_request::ManifestInfo;
 use api::v1::region::{MetricManifestInfo, RegionRequest, SyncRequest, region_request};
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
-use common_procedure::{Context as ProcedureContext, Procedure, ProcedureId, Status};
-use common_procedure_test::MockContextProvider;
+use common_procedure::{Procedure, Status};
+use common_procedure_test::new_test_procedure_context;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema};
 use store_api::metadata::ColumnMetadata;
@@ -33,20 +35,37 @@ use store_api::metric_engine_consts::{
 use store_api::region_engine::RegionManifestInfo;
 use store_api::storage::RegionId;
 use store_api::storage::consts::ReservedColumnId;
-use table::metadata::TableInfo;
-use tokio::sync::mpsc;
+use table::metadata::{TableId, TableInfo};
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::ddl::TableMetadata;
-use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
-use crate::ddl::test_util::datanode_handler::{DatanodeWatcher, NaiveDatanodeHandler};
-use crate::ddl::test_util::{
-    assert_column_name, create_default_schema, create_physical_table_metadata, get_raw_table_info,
-    test_column_metadatas, test_create_logical_table_task, test_create_physical_table_task,
+use crate::ddl::create_logical_tables::{
+    CreateLogicalTablesProcedure, MAX_CONCURRENT_LOGICAL_TABLE_METADATA_TXN_CHUNKS,
 };
+use crate::ddl::test_util::datanode_handler::{
+    DatanodeWatcher, ListMetadataDatanodeHandler, RetryErrorDatanodeHandler,
+};
+use crate::ddl::test_util::region_metadata::build_region_metadata;
+use crate::ddl::test_util::{
+    FailOnceInvalidator, assert_column_name, create_default_schema, create_physical_table,
+    create_physical_table_metadata, get_raw_table_info, test_column_metadatas,
+    test_create_logical_table_task, test_create_physical_table_task,
+};
+use crate::ddl::utils::raw_table_info::build_new_physical_table_info;
 use crate::error::{Error, Result};
 use crate::key::table_route::{PhysicalTableRouteValue, TableRouteValue};
+use crate::kv_backend::memory::MemoryKvBackend;
+use crate::kv_backend::txn::{Txn, TxnOp, TxnResponse};
+use crate::kv_backend::{
+    KvBackend, KvBackendCapabilities, KvBackendRef, TxnCapability, TxnService,
+};
 use crate::rpc::router::{Region, RegionRoute};
-use crate::test_util::{MockDatanodeManager, new_ddl_context};
+use crate::rpc::store::{
+    BatchDeleteRequest, BatchDeleteResponse, BatchGetRequest, BatchGetResponse, BatchPutRequest,
+    BatchPutResponse, DeleteRangeRequest, DeleteRangeResponse, PutRequest, PutResponse,
+    RangeRequest, RangeResponse,
+};
+use crate::test_util::{MockDatanodeManager, new_ddl_context, new_ddl_context_with_kv_backend};
 
 fn make_creates_request_handler(
     column_metadatas: Vec<ColumnMetadata>,
@@ -246,7 +265,7 @@ async fn test_on_prepare_with_create_if_table_exists() {
 
 #[tokio::test]
 async fn test_on_prepare_part_logical_tables_exist() {
-    let node_manager = Arc::new(MockDatanodeManager::new(()));
+    let node_manager = Arc::new(MockDatanodeManager::new(RetryErrorDatanodeHandler));
     let ddl_context = new_ddl_context(node_manager);
     // Prepares physical table metadata.
     let mut create_physical_table_task = test_create_physical_table_task("phy_table");
@@ -260,12 +279,28 @@ async fn test_on_prepare_part_logical_tables_exist() {
         .await
         .unwrap();
     create_physical_table_task.set_table_id(table_id);
-    create_physical_table_metadata(
-        &ddl_context,
-        create_physical_table_task.table_info.clone(),
-        TableRouteValue::Physical(table_route),
-    )
-    .await;
+    // Start with an uncalibrated catalog, as on the first logical CREATE.
+    create_default_schema(&ddl_context).await;
+    let regions = table_route
+        .region_routes
+        .iter()
+        .map(|route| {
+            let id = route.region.id;
+            (
+                id,
+                Some(build_region_metadata(id, &test_column_metadatas(&[]))),
+            )
+        })
+        .collect();
+    ddl_context
+        .table_metadata_manager
+        .create_table_metadata(
+            create_physical_table_task.table_info,
+            TableRouteValue::Physical(table_route),
+            Default::default(),
+        )
+        .await
+        .unwrap();
     // Creates the logical table metadata.
     let mut task = test_create_logical_table_task("exists");
     task.set_table_id(8192);
@@ -287,7 +322,20 @@ async fn test_on_prepare_part_logical_tables_exist() {
         physical_table_id,
         ddl_context,
     );
+    let err = procedure.on_prepare().await.unwrap_err();
+    assert!(err.retry_hint().is_retryable());
+    procedure.context.node_manager = Arc::new(MockDatanodeManager::new(
+        ListMetadataDatanodeHandler::new(regions),
+    ));
     let status = procedure.on_prepare().await.unwrap();
+    // Only the new table consumes an ID across both attempts.
+    let next = procedure
+        .context
+        .table_metadata_allocator
+        .allocate_table_id(&None)
+        .await
+        .unwrap();
+    assert_eq!(next, table_id + 2);
     assert_matches!(
         status,
         Status::Executing {
@@ -298,10 +346,100 @@ async fn test_on_prepare_part_logical_tables_exist() {
 }
 
 #[tokio::test]
+async fn test_physical_cache_invalidation_after_logical_create_attempt() {
+    for conflict in [false, true] {
+        let (tx, _rx) = mpsc::channel(8);
+        let handler = DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(
+            test_column_metadatas(&["cpu", "host"]),
+        ));
+        let mut ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(handler)));
+        let id = create_physical_table(&ddl, "phy").await;
+        let invalidator = Arc::new(FailOnceInvalidator::default());
+        ddl.cache_invalidator = invalidator.clone();
+        let mut procedure = CreateLogicalTablesProcedure::new(
+            vec![test_create_logical_table_task("foo")],
+            id,
+            ddl.clone(),
+        );
+        let ctx = new_test_procedure_context();
+        procedure.on_prepare().await.unwrap();
+        procedure.execute(&ctx).await.unwrap();
+        if conflict {
+            // Fail the logical metadata transaction after the physical update.
+            let mut other = test_create_logical_table_task("other");
+            other.set_table_id(1025);
+            ddl.table_metadata_manager
+                .create_logical_tables_metadata(vec![(
+                    other.table_info,
+                    TableRouteValue::logical(id),
+                )])
+                .await
+                .unwrap();
+        }
+        let err = procedure.execute(&ctx).await.unwrap_err();
+        assert_eq!(invalidator.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(err.need_clean_poisons(), !conflict);
+        assert!(!err.is_retry_later());
+        assert_eq!(
+            get_raw_table_info(&ddl, 1025).await.name,
+            if conflict { "other" } else { "foo" }
+        );
+        let tables = ddl.table_metadata_manager.table_info_manager();
+        let physical = tables.get(id).await.unwrap().unwrap();
+        assert_eq!(physical.table_info.meta.next_column_id, 4);
+        assert!(physical.column_ids_verified);
+        if conflict {
+            assert!(procedure.rollback_supported());
+            procedure.rollback(&ctx).await.unwrap();
+            assert!(!tables.get(id).await.unwrap().unwrap().column_ids_verified);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_create_metadata_skips_unchanged_physical_catalog() {
+    let columns = test_column_metadatas(&["cpu", "host"]);
+    let (tx, _rx) = mpsc::channel(8);
+    let handler =
+        DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(columns.clone()));
+    let mut ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(handler)));
+    let id = create_physical_table(&ddl, "phy").await;
+
+    // A previous logical CREATE installed every requested tag on the physical catalog.
+    let manager = ddl.table_metadata_manager.clone();
+    let current = manager.table_info_manager().get(id).await.unwrap().unwrap();
+    let new_table_info = build_new_physical_table_info(current.table_info.clone(), &columns);
+    let mut value = current.update(new_table_info);
+    value.column_ids_verified = true;
+    manager
+        .update_table_info_value(&current, None, value)
+        .await
+        .unwrap();
+    let before = manager.table_info_manager().get(id).await.unwrap().unwrap();
+    let invalidator = Arc::new(FailOnceInvalidator::default());
+    ddl.cache_invalidator = invalidator.clone();
+    let mut procedure = CreateLogicalTablesProcedure::new(
+        vec![test_create_logical_table_task("foo")],
+        id,
+        ddl.clone(),
+    );
+    let ctx = new_test_procedure_context();
+    procedure.on_prepare().await.unwrap();
+    procedure.execute(&ctx).await.unwrap();
+    // Even on a CAS skip, a replay must invalidate the physical cache.
+    let err = procedure.execute(&ctx).await.unwrap_err();
+    assert!(!err.is_retry_later());
+    assert_eq!(invalidator.calls.load(Ordering::Relaxed), 1);
+    let after = manager.table_info_manager().get(id).await.unwrap().unwrap();
+    assert_eq!(after.into_inner(), before.into_inner());
+    assert_eq!(get_raw_table_info(&ddl, id + 1).await.name, "foo");
+}
+
+#[tokio::test]
 async fn test_on_create_metadata() {
     common_telemetry::init_default_ut_logging();
     let (tx, mut rx) = mpsc::channel(8);
-    let column_metadatas = test_column_metadatas(&["host", "cpu"]);
+    let column_metadatas = test_column_metadatas(&["cpu", "host"]);
     let datanode_handler =
         DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(column_metadatas));
     let node_manager = Arc::new(MockDatanodeManager::new(datanode_handler));
@@ -342,11 +480,7 @@ async fn test_on_create_metadata() {
             clean_poisons: false
         }
     );
-    let ctx = ProcedureContext {
-        procedure_id: ProcedureId::random(),
-        provider: Arc::new(MockContextProvider::default()),
-        event_context: None,
-    };
+    let ctx = new_test_procedure_context();
     procedure.execute(&ctx).await.unwrap();
     // Triggers procedure to create table metadata
     let status = procedure.execute(&ctx).await.unwrap();
@@ -365,7 +499,7 @@ async fn test_on_create_metadata() {
     let table_info = get_raw_table_info(&ddl_context, table_id).await;
     assert_column_name(
         &table_info,
-        &["ts", "value", "__table_id", "__tsid", "host", "cpu"],
+        &["ts", "value", "__table_id", "__tsid", "cpu", "host"],
     );
     assert_eq!(
         table_info.meta.column_ids,
@@ -384,7 +518,7 @@ async fn test_on_create_metadata() {
 async fn test_on_create_metadata_part_logical_tables_exist() {
     common_telemetry::init_default_ut_logging();
     let (tx, mut rx) = mpsc::channel(8);
-    let column_metadatas = test_column_metadatas(&["host", "cpu"]);
+    let column_metadatas = test_column_metadatas(&["cpu", "host"]);
     let datanode_handler =
         DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(column_metadatas));
     let node_manager = Arc::new(MockDatanodeManager::new(datanode_handler));
@@ -436,11 +570,7 @@ async fn test_on_create_metadata_part_logical_tables_exist() {
             clean_poisons: false
         }
     );
-    let ctx = ProcedureContext {
-        procedure_id: ProcedureId::random(),
-        provider: Arc::new(MockContextProvider::default()),
-        event_context: None,
-    };
+    let ctx = new_test_procedure_context();
     procedure.execute(&ctx).await.unwrap();
     // Triggers procedure to create table metadata
     let status = procedure.execute(&ctx).await.unwrap();
@@ -454,7 +584,7 @@ async fn test_on_create_metadata_part_logical_tables_exist() {
     let table_info = get_raw_table_info(&ddl_context, table_id).await;
     assert_column_name(
         &table_info,
-        &["ts", "value", "__table_id", "__tsid", "host", "cpu"],
+        &["ts", "value", "__table_id", "__tsid", "cpu", "host"],
     );
     assert_eq!(
         table_info.meta.column_ids,
@@ -471,7 +601,11 @@ async fn test_on_create_metadata_part_logical_tables_exist() {
 
 #[tokio::test]
 async fn test_on_create_metadata_err() {
-    let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
+    let (tx, _rx) = mpsc::channel(8);
+    let handler = DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(
+        test_column_metadatas(&["cpu", "host"]),
+    ));
+    let node_manager = Arc::new(MockDatanodeManager::new(handler));
     let ddl_context = new_ddl_context(node_manager);
     // Prepares physical table metadata.
     let mut create_physical_table_task = test_create_physical_table_task("phy_table");
@@ -509,11 +643,7 @@ async fn test_on_create_metadata_err() {
             clean_poisons: false
         }
     );
-    let ctx = ProcedureContext {
-        procedure_id: ProcedureId::random(),
-        provider: Arc::new(MockContextProvider::default()),
-        event_context: None,
-    };
+    let ctx = new_test_procedure_context();
     procedure.execute(&ctx).await.unwrap();
     // Creates logical table metadata(different with the task)
     let mut task = task.clone();
@@ -532,7 +662,7 @@ async fn test_on_create_metadata_err() {
 async fn test_on_submit_create_request() {
     common_telemetry::init_default_ut_logging();
     let (tx, mut rx) = mpsc::channel(8);
-    let column_metadatas = test_column_metadatas(&["host", "cpu"]);
+    let column_metadatas = test_column_metadatas(&["cpu", "host"]);
     let handler =
         DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(column_metadatas));
     let node_manager = Arc::new(MockDatanodeManager::new(handler));
@@ -546,6 +676,7 @@ async fn test_on_submit_create_request() {
         leader_state: None,
         leader_down_since: None,
         write_route_policy: None,
+        ..Default::default()
     }];
     create_physical_table_task.set_table_id(table_id);
     create_physical_table_metadata(
@@ -563,7 +694,10 @@ async fn test_on_submit_create_request() {
         ddl_context,
     );
     procedure.on_prepare().await.unwrap();
-    procedure.on_datanode_create_regions().await.unwrap();
+    procedure
+        .on_datanode_create_regions(&new_test_procedure_context())
+        .await
+        .unwrap();
     let mut results = Vec::new();
     for _ in 0..2 {
         let result = rx.try_recv().unwrap();
@@ -604,7 +738,9 @@ fn push_column(
 #[tokio::test]
 async fn test_on_prepare_skips_internal_partition_columns() {
     let (tx, mut rx) = mpsc::channel(8);
-    let node_manager = Arc::new(MockDatanodeManager::new(DatanodeWatcher::new(tx)));
+    let columns = test_column_metadatas(&["extra_tag", "cpu", "host"]);
+    let handler = DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(columns));
+    let node_manager = Arc::new(MockDatanodeManager::new(handler));
     let ddl_context = new_ddl_context(node_manager);
 
     // The physical table owns the engine identity column and has been repartitioned by
@@ -658,11 +794,7 @@ async fn test_on_prepare_skips_internal_partition_columns() {
         }
     );
 
-    let ctx = ProcedureContext {
-        procedure_id: ProcedureId::random(),
-        provider: Arc::new(MockContextProvider::default()),
-        event_context: None,
-    };
+    let ctx = new_test_procedure_context();
     procedure.execute(&ctx).await.unwrap();
     let status = procedure.execute(&ctx).await.unwrap();
     let table_ids = status.downcast_output_ref::<Vec<u32>>().unwrap().clone();
@@ -719,4 +851,286 @@ async fn test_on_prepare_skips_internal_partition_columns() {
     let extra_tag = &logical_table_info.meta.schema.column_schemas()[extra_tag_index];
     assert_eq!(extra_tag.data_type, ConcreteDataType::string_datatype());
     assert!(extra_tag.is_nullable());
+}
+
+struct ChunkedTxnBackend {
+    inner: Arc<MemoryKvBackend<Error>>,
+    max_ops: usize,
+    active: AtomicBool,
+    logical_gate: Option<Arc<Semaphore>>,
+    fail_gate: Option<Arc<Semaphore>>,
+    fail_table_name: Mutex<Option<String>>,
+    calls: AtomicUsize,
+    completed: AtomicUsize,
+    peak_in_flight: AtomicUsize,
+}
+
+impl ChunkedTxnBackend {
+    fn new(max_ops: usize) -> Self {
+        Self {
+            inner: Arc::new(MemoryKvBackend::default()),
+            max_ops,
+            active: AtomicBool::new(false),
+            logical_gate: None,
+            fail_gate: None,
+            fail_table_name: Mutex::new(None),
+            calls: AtomicUsize::new(0),
+            completed: AtomicUsize::new(0),
+            peak_in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    fn activate(&self) {
+        self.active.store(true, Ordering::SeqCst);
+    }
+
+    fn set_fail_table_name(&self, name: Option<&str>) {
+        *self.fail_table_name.lock().unwrap() = name.map(str::to_owned);
+    }
+}
+
+fn is_logical_metadata_txn(txn: &Txn) -> bool {
+    txn.req().success.iter().any(|op| match op {
+        TxnOp::Put(key, _) => key.as_slice().starts_with(b"__table_name/"),
+        TxnOp::Get(_) | TxnOp::Delete(_) => false,
+    })
+}
+
+#[async_trait::async_trait]
+impl TxnService for ChunkedTxnBackend {
+    type Error = Error;
+
+    async fn txn(&self, txn: Txn) -> Result<TxnResponse> {
+        if !self.active.load(Ordering::Acquire) {
+            return self.inner.txn(txn).await;
+        }
+
+        let is_logical = is_logical_metadata_txn(&txn);
+        if is_logical {
+            assert!(
+                txn.max_operations() <= self.max_ops,
+                "logical metadata txn exceeds {} ops",
+                self.max_ops
+            );
+        }
+        let calls = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_in_flight.fetch_max(
+            calls - self.completed.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+
+        let result = if is_logical {
+            let should_fail = self
+                .fail_table_name
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|name| {
+                    txn.req().success.iter().any(|op| {
+                        matches!(op, TxnOp::Put(key, _) if key.as_slice().ends_with(name.as_bytes()))
+                    })
+                });
+            if should_fail {
+                if let Some(gate) = &self.fail_gate {
+                    gate.acquire().await.unwrap().forget();
+                }
+                Err(Error::retry_later(
+                    crate::error::UnexpectedSnafu {
+                        err_msg: "injected logical table metadata txn failure",
+                    }
+                    .build(),
+                ))
+            } else {
+                if let Some(gate) = &self.logical_gate {
+                    gate.acquire().await.unwrap().forget();
+                }
+                self.inner.txn(txn).await
+            }
+        } else {
+            self.inner.txn(txn).await
+        };
+
+        self.completed.fetch_add(1, Ordering::SeqCst);
+        result
+    }
+
+    fn txn_capability(&self) -> Option<TxnCapability> {
+        Some(TxnCapability {
+            max_ops: self.max_ops,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl KvBackend for ChunkedTxnBackend {
+    fn capabilities(&self) -> KvBackendCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn name(&self) -> &str {
+        "chunked_txn_test"
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    async fn range(&self, req: RangeRequest) -> Result<RangeResponse> {
+        self.inner.range(req).await
+    }
+
+    async fn put(&self, req: PutRequest) -> Result<PutResponse> {
+        self.inner.put(req).await
+    }
+
+    async fn batch_put(&self, req: BatchPutRequest) -> Result<BatchPutResponse> {
+        self.inner.batch_put(req).await
+    }
+
+    async fn batch_get(&self, req: BatchGetRequest) -> Result<BatchGetResponse> {
+        self.inner.batch_get(req).await
+    }
+
+    async fn delete_range(&self, req: DeleteRangeRequest) -> Result<DeleteRangeResponse> {
+        self.inner.delete_range(req).await
+    }
+
+    async fn batch_delete(&self, req: BatchDeleteRequest) -> Result<BatchDeleteResponse> {
+        self.inner.batch_delete(req).await
+    }
+}
+
+#[tokio::test]
+async fn test_on_create_metadata_bounds_drains_and_replays_chunks() {
+    check_chunk_failure(false).await;
+}
+
+#[tokio::test]
+async fn test_on_create_metadata_skips_refilled_chunk_on_success_and_failure() {
+    check_chunk_failure(true).await;
+}
+
+async fn check_chunk_failure(simultaneous: bool) {
+    common_telemetry::init_default_ut_logging();
+    let max_txn_ops = 6;
+    let chunk_size = max_txn_ops / 3;
+    let chunk_count = MAX_CONCURRENT_LOGICAL_TABLE_METADATA_TXN_CHUNKS + 1;
+    let task_count = chunk_count * chunk_size;
+
+    let gate = Arc::new(Semaphore::new(0));
+    let fail_gate = Arc::new(Semaphore::new(0));
+    let mut backend = ChunkedTxnBackend::new(max_txn_ops);
+    backend.logical_gate = Some(gate.clone());
+    backend.fail_gate = Some(fail_gate.clone());
+    let backend = Arc::new(backend);
+    let kv_backend: KvBackendRef = backend.clone();
+    let (tx, _rx) = mpsc::channel(8);
+    let handler = DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(
+        test_column_metadatas(&["cpu", "host"]),
+    ));
+    let mut ddl =
+        new_ddl_context_with_kv_backend(Arc::new(MockDatanodeManager::new(handler)), kv_backend);
+    let physical_table_id = create_physical_table(&ddl, "phy_table").await;
+    let invalidator = Arc::new(FailOnceInvalidator::default());
+    ddl.cache_invalidator = invalidator.clone();
+    let tasks = (0..task_count)
+        .map(|i| test_create_logical_table_task(&format!("logical_{i}")))
+        .collect::<Vec<_>>();
+    let mut procedure = CreateLogicalTablesProcedure::new(tasks, physical_table_id, ddl.clone());
+    procedure.on_prepare().await.unwrap();
+    let ctx = new_test_procedure_context();
+    procedure.execute(&ctx).await.unwrap();
+
+    let logical_start = physical_table_id + 1;
+    let failed_chunk_start = logical_start + chunk_size as TableId;
+    let fail_name = format!("logical_{chunk_size}");
+    backend.set_fail_table_name(Some(&fail_name));
+    backend.activate();
+
+    let mut future = Box::pin(procedure.on_create_metadata());
+    assert!(futures::poll!(&mut future).is_pending());
+    assert_eq!(
+        backend.peak_in_flight.load(Ordering::SeqCst),
+        MAX_CONCURRENT_LOGICAL_TABLE_METADATA_TXN_CHUNKS
+    );
+    let physical_info = get_raw_table_info(&ddl, physical_table_id).await;
+    assert_column_name(
+        &physical_info,
+        &["ts", "value", "__table_id", "__tsid", "cpu", "host"],
+    );
+    let calls_after_window = backend.calls.load(Ordering::SeqCst);
+    let completed_after_window = backend.completed.load(Ordering::SeqCst);
+
+    if simultaneous {
+        // Wake a success first, then the failure, before polling the stream again.
+        gate.add_permits(1);
+    }
+    fail_gate.add_permits(1);
+    assert!(futures::poll!(&mut future).is_pending());
+    assert_eq!(backend.calls.load(Ordering::SeqCst), calls_after_window);
+    assert_eq!(
+        backend.completed.load(Ordering::SeqCst),
+        completed_after_window + 1 + usize::from(simultaneous)
+    );
+
+    // Leave enough permits for a wrongly submitted chunk to fail the assertion
+    // below instead of hanging the test.
+    gate.add_permits(chunk_count);
+    let result = future.as_mut().await;
+    let err = result.unwrap_err();
+    assert!(err.is_retry_later());
+    assert_eq!(backend.calls.load(Ordering::SeqCst), calls_after_window);
+    assert_eq!(backend.completed.load(Ordering::SeqCst), calls_after_window);
+    drop(future);
+    assert_eq!(invalidator.calls.load(Ordering::Relaxed), 1);
+
+    let window_end =
+        logical_start + (MAX_CONCURRENT_LOGICAL_TABLE_METADATA_TXN_CHUNKS * chunk_size) as TableId;
+    let failed_chunk_end = failed_chunk_start + chunk_size as TableId;
+    for table_id in logical_start..logical_start + task_count as TableId {
+        let exists = ddl
+            .table_metadata_manager
+            .table_info_manager()
+            .get(table_id)
+            .await
+            .unwrap()
+            .is_some();
+        let should_exist = (logical_start..window_end).contains(&table_id)
+            && !(failed_chunk_start..failed_chunk_end).contains(&table_id);
+        assert_eq!(exists, should_exist, "table id {table_id}");
+    }
+    backend.set_fail_table_name(None);
+    gate.add_permits(chunk_count);
+    let calls_before_replay = backend.calls.load(Ordering::SeqCst);
+    let status = procedure.on_create_metadata().await.unwrap();
+    let table_ids = status.downcast_output_ref::<Vec<u32>>().unwrap();
+    assert_eq!(
+        *table_ids,
+        (logical_start..logical_start + task_count as TableId).collect::<Vec<_>>()
+    );
+    assert_eq!(invalidator.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        backend.calls.load(Ordering::SeqCst),
+        calls_before_replay + chunk_count
+    );
+    assert_eq!(
+        backend.completed.load(Ordering::SeqCst),
+        backend.calls.load(Ordering::SeqCst)
+    );
+    for table_id in logical_start..logical_start + task_count as TableId {
+        assert!(
+            ddl.table_metadata_manager
+                .table_info_manager()
+                .get(table_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "table id {table_id} must exist after replay"
+        );
+    }
+    let physical_info = get_raw_table_info(&ddl, physical_table_id).await;
+    assert_column_name(
+        &physical_info,
+        &["ts", "value", "__table_id", "__tsid", "cpu", "host"],
+    );
 }

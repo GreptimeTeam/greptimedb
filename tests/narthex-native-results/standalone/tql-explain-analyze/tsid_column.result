@@ -1,7 +1,7 @@
 CREATE TABLE tsid_physical (
   ts TIMESTAMP(3) TIME INDEX,
   val DOUBLE,
-) ENGINE = metric WITH ("physical_metric_table" = "");
+) ENGINE = metric WITH ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 Affected Rows: 0
 
@@ -117,21 +117,31 @@ TQL ANALYZE (0, 10, '5s')  sum(irate(tsid_metric[1h])) / scalar(count(count(tsid
 | 0_| 0_|_FusedSeriesExec REDACTED
 |_|_|_native_tree=[_|
 |_|_|_Binary: / ignoring [] one-to-one, REDACTED
-|_|_|_Aggregate: sum by [] complete, REDACTED
 |_|_|_Input: evaluated samples source=0, contiguous, REDACTED
 |_|_|_ScalarOf: scalar(), REDACTED
 |_|_|_Aggregate: count by [] complete, REDACTED
-|_|_|_Aggregate: count by [job] complete, REDACTED
 |_|_|_Input: evaluated samples source=1, contiguous, REDACTED
+|_|_|_]_|
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Aggregate: sum by [] final, REDACTED
+|_|_|_Input: aggregate state, REDACTED
 |_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_MergeScanExec: REDACTED
-|_|_|_CooperativeExec REDACTED
+|_|_|_SeriesRepartitionExec REDACTED
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Aggregate: count by [job] final, REDACTED
+|_|_|_Input: aggregate state, REDACTED
+|_|_|_]_|
+|_|_|_SeriesRepartitionExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED
 |_|_|_native_tree=[_|
+|_|_|_Aggregate: sum by [] partial, REDACTED
 |_|_|_Window: irate [3600000ms] offset 0 anchor - on grid 0/5000x3, REDACTED
 |_|_|_Input: raw samples source=0, contiguous, REDACTED
 |_|_|_]_|
@@ -141,6 +151,7 @@ TQL ANALYZE (0, 10, '5s')  sum(irate(tsid_metric[1h])) / scalar(count(count(tsid
 | 1_| 0_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED
 |_|_|_native_tree=[_|
+|_|_|_Aggregate: count by [job] partial, REDACTED
 |_|_|_Instant: lookback 300000ms offset 0 on grid 0/5000x3, REDACTED
 |_|_|_Input: raw samples source=0, contiguous, REDACTED
 |_|_|_]_|
@@ -167,21 +178,31 @@ TQL ANALYZE (0, 10, '5s')  sum(irate(tsid_metric[1h])) / scalar(count(sum(tsid_m
 | 0_| 0_|_FusedSeriesExec REDACTED
 |_|_|_native_tree=[_|
 |_|_|_Binary: / ignoring [] one-to-one, REDACTED
-|_|_|_Aggregate: sum by [] complete, REDACTED
 |_|_|_Input: evaluated samples source=0, contiguous, REDACTED
 |_|_|_ScalarOf: scalar(), REDACTED
 |_|_|_Aggregate: count by [] complete, REDACTED
-|_|_|_Aggregate: sum by [job] complete, REDACTED
 |_|_|_Input: evaluated samples source=1, contiguous, REDACTED
+|_|_|_]_|
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Aggregate: sum by [] final, REDACTED
+|_|_|_Input: aggregate state, REDACTED
 |_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_MergeScanExec: REDACTED
-|_|_|_CooperativeExec REDACTED
+|_|_|_SeriesRepartitionExec REDACTED
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Aggregate: sum by [job] final, REDACTED
+|_|_|_Input: aggregate state, REDACTED
+|_|_|_]_|
+|_|_|_SeriesRepartitionExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED
 |_|_|_native_tree=[_|
+|_|_|_Aggregate: sum by [] partial, REDACTED
 |_|_|_Window: irate [3600000ms] offset 0 anchor - on grid 0/5000x3, REDACTED
 |_|_|_Input: raw samples source=0, contiguous, REDACTED
 |_|_|_]_|
@@ -191,6 +212,7 @@ TQL ANALYZE (0, 10, '5s')  sum(irate(tsid_metric[1h])) / scalar(count(sum(tsid_m
 | 1_| 0_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED
 |_|_|_native_tree=[_|
+|_|_|_Aggregate: sum by [job] partial, REDACTED
 |_|_|_Instant: lookback 300000ms offset 0 on grid 0/5000x3, REDACTED
 |_|_|_Input: raw samples source=0, contiguous, REDACTED
 |_|_|_]_|

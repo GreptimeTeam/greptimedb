@@ -261,3 +261,64 @@ async fn test_manifest_referring_region_and_origin_path() {
     let missing = sql.replace("%/11_0000000099/%", "%/11_0000000001/%");
     assert_eq!(inspect_query(&engine, true, &missing).await.num_rows(), 0);
 }
+
+#[tokio::test]
+async fn test_cache_inspect_pushdown() {
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::{col, lit};
+    use futures::StreamExt;
+
+    use crate::region_server::catalog::inspect::SstCacheSource;
+
+    let (_env, engine) = manifest_engine(3, 64).await;
+    let target = RegionId::new(11, 1);
+    let time = |ms| lit(ScalarValue::TimestampNanosecond(Some(ms * 1_000_000), None));
+    let filters = [
+        col("table_id").eq(lit(11u32)),
+        col("region_id").eq(lit(target.as_u64())),
+        col("max_ts").gt_eq(time(10i64)),
+        col("min_ts").lt(time(12i64)),
+    ];
+    for pushed in [false, true] {
+        let mut stream = engine.scan_ssts_cache(if pushed { &filters } else { &[] }, 2, true, true);
+        let mut examined = 0;
+        let mut sizes = Vec::new();
+        while let Some(batch) = stream.next().await {
+            assert!(batch.len() <= 2);
+            examined += batch.len();
+            for row in batch {
+                if row.region_id == target
+                    && row.time_range.1 >= Timestamp::new_millisecond(10)
+                    && row.time_range.0 < Timestamp::new_millisecond(12)
+                {
+                    sizes.push((row.file_size, row.cached_size));
+                }
+            }
+        }
+        sizes.sort();
+        assert_eq!(sizes, vec![(1033, 0), (1034, 0), (1035, 0)]);
+        assert_eq!(examined, if pushed { 3 } else { 192 });
+    }
+    let context = SessionContext::new();
+    context
+        .register_table(
+            "residency",
+            Arc::new(InspectTable::new(Arc::new(SstCacheSource::new(engine)))),
+        )
+        .unwrap();
+    // Unsupported expressions remain residual predicates before LIMIT.
+    let sql = format!(
+        "SELECT file_size, cached_size FROM residency WHERE region_id={} AND file_size % 2 = 1 LIMIT 3",
+        target.as_u64()
+    );
+    let batches = context.sql(&sql).await.unwrap().collect().await.unwrap();
+    for batch in &batches {
+        let sizes = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::UInt64Array>()
+            .unwrap();
+        assert!(sizes.values().iter().all(|size| size % 2 == 1));
+    }
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+}

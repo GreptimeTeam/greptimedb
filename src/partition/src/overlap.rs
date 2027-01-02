@@ -184,10 +184,7 @@ impl ValueRange {
             }
         }
 
-        if no_overlap(&self.upper, &other.lower) || no_overlap(&other.upper, &self.lower) {
-            return false;
-        }
-        true
+        !(no_overlap(&self.upper, &other.lower) || no_overlap(&other.upper, &self.lower))
     }
 }
 

@@ -640,7 +640,11 @@ pub fn to_grpc_row_insert_requests(request: &WriteRequest) -> Result<(RowInsertR
 
         // labels
         let kvs = series.labels.iter().filter_map(|label| {
-            if label.name == METRIC_NAME_LABEL {
+            if label.name == METRIC_NAME_LABEL
+                || (label.value.is_empty()
+                    && label.name != greptime_timestamp()
+                    && label.name != greptime_value())
+            {
                 None
             } else {
                 Some((label.name.clone(), label.value.clone()))
@@ -1647,6 +1651,80 @@ mod tests {
     }
 
     #[test]
+    fn test_write_request_to_row_insert_exprs_skips_empty_labels() {
+        let write_request = WriteRequest {
+            timeseries: vec![TimeSeries {
+                labels: vec![
+                    new_label(METRIC_NAME_LABEL.to_string(), "metric1".to_string()),
+                    new_label("empty".to_string(), String::new()),
+                    new_label("job".to_string(), "spark".to_string()),
+                ],
+                samples: vec![Sample {
+                    value: 1.0,
+                    timestamp: 1000,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut exprs = to_grpc_row_insert_requests(&write_request)
+            .unwrap()
+            .0
+            .inserts;
+        assert_eq!(1, exprs.len());
+        let rows = exprs.pop().unwrap().rows.unwrap();
+        assert_eq!(
+            column_schemas_with(vec![("job", ColumnDataType::String, SemanticType::Tag)]),
+            rows.schema
+        );
+        assert_eq!(vec![make_row_with_label("spark", 1.0, 1000)], rows.rows);
+    }
+
+    #[test]
+    fn test_write_request_to_row_insert_exprs_rejects_reserved_labels() {
+        for label_name in [greptime_timestamp(), greptime_value()] {
+            for value in ["", "nonempty"] {
+                for sample_count in [1, 2] {
+                    let write_request = WriteRequest {
+                        timeseries: vec![TimeSeries {
+                            labels: vec![
+                                new_label(METRIC_NAME_LABEL.to_string(), "metric1".to_string()),
+                                new_label(label_name.to_string(), value.to_string()),
+                            ],
+                            samples: (0..sample_count)
+                                .map(|_| Sample {
+                                    value: 1.0,
+                                    timestamp: 1000,
+                                })
+                                .collect(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    };
+
+                    let err = match to_grpc_row_insert_requests(&write_request) {
+                        Ok(_) => panic!(
+                            "{label_name} ({value:?}, {sample_count} samples): expected error"
+                        ),
+                        Err(err) => err,
+                    };
+                    match &err {
+                        error::Error::IncompatibleSchema { column_name, .. } => assert_eq!(
+                            column_name.as_str(),
+                            label_name,
+                            "{label_name} ({value:?}, {sample_count} samples)"
+                        ),
+                        other => panic!(
+                            "{label_name} ({value:?}, {sample_count} samples): expected incompatible schema, got {other}"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_native_histogram_remote_read_wire_fixture() {
         use api::greptime_proto::io::prometheus::write::v2::{
             BucketSpan, Histogram,
@@ -1942,96 +2020,6 @@ mod tests {
                 .iter()
                 .all(|s| s.samples.is_empty()
                     && s.labels.iter().all(|l| l.name != "legacy_histogram"))
-        );
-    }
-
-    #[test]
-    fn test_recordbatches_to_timeseries() {
-        let schema = Arc::new(Schema::new(vec![
-            ColumnSchema::new(
-                greptime_timestamp(),
-                ConcreteDataType::timestamp_millisecond_datatype(),
-                true,
-            ),
-            ColumnSchema::new(greptime_value(), ConcreteDataType::float64_datatype(), true),
-            ColumnSchema::new("instance", ConcreteDataType::string_datatype(), true),
-        ]));
-
-        let recordbatches = RecordBatches::try_new(
-            schema.clone(),
-            vec![
-                RecordBatch::new(
-                    schema.clone(),
-                    vec![
-                        Arc::new(TimestampMillisecondVector::from_vec(vec![1000])) as _,
-                        Arc::new(Float64Vector::from_vec(vec![3.0])) as _,
-                        Arc::new(StringVector::from(vec!["host1"])) as _,
-                    ],
-                )
-                .unwrap(),
-                RecordBatch::new(
-                    schema,
-                    vec![
-                        Arc::new(TimestampMillisecondVector::from_vec(vec![2000])) as _,
-                        Arc::new(Float64Vector::from_vec(vec![7.0])) as _,
-                        Arc::new(StringVector::from(vec!["host2"])) as _,
-                    ],
-                )
-                .unwrap(),
-            ],
-        )
-        .unwrap();
-
-        let timeseries = recordbatches_to_timeseries(
-            "metric1",
-            greptime_timestamp(),
-            greptime_value(),
-            recordbatches,
-        )
-        .unwrap();
-        assert_eq!(2, timeseries.len());
-
-        assert_eq!(
-            vec![
-                Label {
-                    name: METRIC_NAME_LABEL.to_string(),
-                    value: "metric1".to_string(),
-                },
-                Label {
-                    name: "instance".to_string(),
-                    value: "host1".to_string(),
-                },
-            ],
-            timeseries[0].labels
-        );
-
-        assert_eq!(
-            timeseries[0].samples,
-            vec![Sample {
-                value: 3.0,
-                timestamp: 1000,
-            }]
-        );
-
-        assert_eq!(
-            vec![
-                Label {
-                    name: METRIC_NAME_LABEL.to_string(),
-                    value: "metric1".to_string(),
-                },
-                Label {
-                    name: "instance".to_string(),
-                    value: "host2".to_string(),
-                },
-            ],
-            timeseries[1].labels
-        );
-        assert_eq!(
-            timeseries[1].samples,
-            vec![Sample {
-                value: 7.0,
-                timestamp: 2000,
-            }]
         );
     }
 

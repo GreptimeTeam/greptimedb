@@ -14,12 +14,14 @@
 
 use std::sync::Arc;
 
+use arrow_schema::ArrowError;
 use auth::UserProviderRef;
-use common_error::ext::ErrorExt;
-use common_error::status_code::status_to_tonic_code;
+use common_error::ext::{ErrorExt, RetryHint};
+use common_error::status_code::with_error_metadata;
 use common_telemetry::error;
 use futures::SinkExt;
 use otel_arrow_rust::Consumer;
+use otel_arrow_rust::error::Error as OtelArrowError;
 use otel_arrow_rust::proto::opentelemetry::arrow::v1::arrow_metrics_service_server::ArrowMetricsService;
 use otel_arrow_rust::proto::opentelemetry::arrow::v1::{
     BatchArrowRecords, BatchStatus, StatusCode as ArrowStatusCode,
@@ -27,6 +29,7 @@ use otel_arrow_rust::proto::opentelemetry::arrow::v1::{
 use otel_arrow_rust::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
 use otel_arrow_rust::proto::opentelemetry::metrics::v1::metric;
 use session::protocol_ctx::{OtlpMetricCtx, ProtocolCtx};
+use snafu::IntoError;
 use tonic::metadata::{Entry, MetadataValue};
 use tonic::service::Interceptor;
 use tonic::{Request, Response, Status, Streaming};
@@ -97,6 +100,23 @@ fn batch_status(
     }
 }
 
+fn decode_error(err: OtelArrowError) -> error::Error {
+    let reason = match &err {
+        OtelArrowError::EmptyBatch { .. } => "empty OTel Arrow batch",
+        OtelArrowError::UnsupportedPayloadType { .. } => "unsupported OTel Arrow payload type",
+        OtelArrowError::BuildStreamReader { source, .. }
+        | OtelArrowError::ReadRecordBatch { source, .. } => match source {
+            ArrowError::IpcError(_) | ArrowError::ParseError(_) => "invalid Arrow IPC stream",
+            ArrowError::IoError(_, e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                "truncated Arrow IPC stream"
+            }
+            _ => return error::HandleOtelArrowRequestSnafu.into_error(err),
+        },
+        _ => return error::HandleOtelArrowRequestSnafu.into_error(err),
+    };
+    error::InvalidOtlpMetricInputSnafu { reason }.build()
+}
+
 #[async_trait::async_trait]
 impl ArrowMetricsService for OtelArrowServiceHandler<OpenTelemetryProtocolHandlerRef> {
     type ArrowMetricsStream = futures::channel::mpsc::Receiver<Result<BatchStatus, Status>>;
@@ -141,23 +161,10 @@ impl ArrowMetricsService for OtelArrowServiceHandler<OpenTelemetryProtocolHandle
                     }
                 };
                 let batch_id = batch.batch_id;
-                let mut request = match consumer.consume_metrics_batches(&mut batch).map_err(|e| {
-                    error::HandleOtelArrowRequestSnafu {
-                        err_msg: e.to_string(),
-                    }
-                    .build()
-                }) {
+                let mut request = match consumer.consume_metrics_batches(&mut batch) {
                     Ok(request) => request,
                     Err(e) => {
-                        let _ = sender
-                            .send(Err(Status::new(
-                                status_to_tonic_code(e.status_code()),
-                                e.to_string(),
-                            )))
-                            .await;
-                        error!(e;
-                            "Failed to consume batch from otel-arrow client"
-                        );
+                        let _ = sender.send(Err(decode_error(e).into())).await;
                         return;
                     }
                 };
@@ -185,13 +192,11 @@ impl ArrowMetricsService for OtelArrowServiceHandler<OpenTelemetryProtocolHandle
                         continue;
                     }
                     Err(e) => {
-                        let _ = sender
-                            .send(Err(Status::new(
-                                status_to_tonic_code(e.status_code()),
-                                e.to_string(),
-                            )))
-                            .await;
-                        error!(e; "Failed to ingest metrics from otel-arrow");
+                        // A terminal status has no batch ID. Earlier batches or part of
+                        // this batch may already be committed.
+                        let code = e.status_code();
+                        let status = with_error_metadata(e.into(), code, RetryHint::NonRetryable);
+                        let _ = sender.send(Err(status)).await;
                         return;
                     }
                 };
@@ -222,7 +227,60 @@ impl Interceptor for HeaderInterceptor {
 
 #[cfg(test)]
 mod tests {
+    use common_error::status_code::StatusCode;
+    use otel_arrow_rust::proto::opentelemetry::arrow::v1::{ArrowPayload, ArrowPayloadType};
+
     use super::*;
+
+    #[test]
+    fn test_decode_error() {
+        let metrics = Some(ArrowPayloadType::UnivariateMetrics as i32);
+        let unsupported = "unsupported OTel Arrow payload type";
+        for (payload_type, record, reason) in [
+            (None, vec![], "empty OTel Arrow batch"),
+            (Some(ArrowPayloadType::Logs as i32), vec![], unsupported),
+            (Some(i32::MAX), vec![], unsupported),
+            (metrics, vec![1, 2, 3], "invalid Arrow IPC stream"),
+            (
+                metrics,
+                (-2_i32).to_le_bytes().to_vec(),
+                "invalid Arrow IPC stream",
+            ),
+            (metrics, vec![0xff; 4], "truncated Arrow IPC stream"),
+        ] {
+            let mut batch = BatchArrowRecords::default();
+            if let Some(payload_type) = payload_type {
+                batch.arrow_payloads.push(ArrowPayload {
+                    r#type: payload_type,
+                    record,
+                    ..Default::default()
+                });
+            }
+            let err = Consumer::default()
+                .consume_metrics_batches(&mut batch)
+                .unwrap_err();
+            let err = decode_error(err);
+            assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+            assert_eq!(
+                err.output_msg(),
+                format!("Invalid OTLP metric input: {reason}")
+            );
+        }
+
+        let err = otel_arrow_rust::error::BuildStreamReaderSnafu
+            .into_error(ArrowError::MemoryError("private details".into()));
+        let err = decode_error(err);
+        assert_eq!(err.status_code(), StatusCode::Internal);
+        assert!(
+            err.root_cause()
+                .unwrap()
+                .to_string()
+                .contains("private details")
+        );
+        let status = Status::from(err);
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), "Internal error: 1003");
+    }
 
     #[test]
     fn removes_arrow_exponential_histograms_and_preserves_other_metrics() {

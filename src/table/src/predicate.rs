@@ -15,7 +15,6 @@
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 use chrono::{Datelike, Months, NaiveDate};
@@ -38,15 +37,17 @@ use datafusion_expr::{Between, BinaryExpr, Operator};
 use datafusion_functions::datetime::date_trunc::DateTruncFunc;
 use datafusion_physical_expr::execution_props::ExecutionProps;
 use datafusion_physical_expr::expressions::{
-    BinaryExpr as PhysicalBinaryExpr, DynamicFilterPhysicalExpr,
+    BinaryExpr as PhysicalBinaryExpr, DynamicFilterPhysicalExpr, InListExpr,
+    Literal as PhysicalLiteral,
 };
 use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
-use datafusion_physical_optimizer::pruning::PruningPredicateBuilder;
+use datafusion_physical_optimizer::pruning::{MAX_IN_LIST_SIZE, PruningPredicateBuilder};
 use datatypes::arrow;
 use datatypes::arrow::array::{Array, BooleanArray};
 use datatypes::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use datatypes::value::scalar_value_to_timestamp;
 use snafu::ResultExt;
+use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 
 use crate::error;
 
@@ -261,8 +262,6 @@ pub struct Predicate {
     ///
     /// They are usually from `TopK` or `Join` operators, and can dynamically filter data during query execution by using current runtime information to further reduce data scanning
     dyn_filters: Arc<ArcSwap<Vec<Arc<DynamicFilterPhysicalExpr>>>>,
-    /// Shared epoch invalidating cached plans across clears.
-    dyn_filter_reset_epoch: Arc<AtomicU64>,
 }
 
 impl Predicate {
@@ -273,7 +272,6 @@ impl Predicate {
         Self {
             exprs: Arc::new(exprs),
             dyn_filters: Arc::new(ArcSwap::new(Arc::new(vec![]))),
-            dyn_filter_reset_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -284,7 +282,6 @@ impl Predicate {
         Self {
             exprs: Arc::new(exprs),
             dyn_filters: Arc::new(ArcSwap::new(Arc::new(dyn_filters))),
-            dyn_filter_reset_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -303,19 +300,17 @@ impl Predicate {
 
     /// Removes dynamic filters while preserving the static logical expressions.
     pub fn clear_dyn_filters(&self) {
-        self.dyn_filter_reset_epoch.fetch_add(1, Ordering::SeqCst);
         self.dyn_filters.store(Arc::new(vec![]));
-    }
-
-    /// A clear/reset invalidates all cached dynamic-filter plans, even if filters are
-    /// added again before the next observation. Shared by all clones of this predicate.
-    pub fn dyn_filter_reset_epoch(&self) -> u64 {
-        self.dyn_filter_reset_epoch.load(Ordering::SeqCst)
     }
 
     /// Returns the logical exprs.
     pub fn exprs(&self) -> &[Expr] {
         &self.exprs
+    }
+
+    /// Returns the shared logical exprs.
+    pub fn shared_exprs(&self) -> Arc<Vec<Expr>> {
+        Arc::clone(&self.exprs)
     }
 
     /// Returns the dynamic filter physical exprs. Notice this return a live dynamic filters which
@@ -556,6 +551,29 @@ impl Predicate {
             .collect()
     }
 
+    /// Returns the `IN` list length when `expr` is a positive `__table_id IN (...)`
+    /// directly over `UInt32` literals and the list exceeds DataFusion's default cap.
+    fn table_id_in_list_cap(expr: &Arc<dyn PhysicalExpr>) -> Option<usize> {
+        let in_list = expr.downcast_ref::<InListExpr>()?;
+        if in_list.negated() || in_list.list().len() <= MAX_IN_LIST_SIZE {
+            return None;
+        }
+        let column = in_list
+            .expr()
+            .downcast_ref::<datafusion_physical_expr::expressions::Column>()?;
+        if column.name() != DATA_SCHEMA_TABLE_ID_COLUMN_NAME {
+            return None;
+        }
+        in_list
+            .list()
+            .iter()
+            .all(|item| {
+                item.downcast_ref::<PhysicalLiteral>()
+                    .is_some_and(|literal| matches!(literal.value(), ScalarValue::UInt32(Some(_))))
+            })
+            .then_some(in_list.list().len())
+    }
+
     /// Evaluates the predicate against the `stats`.
     /// Returns a vector of boolean values, among which `false` means the row group can be skipped.
     pub fn prune_with_stats<S: PruningStatistics>(
@@ -573,10 +591,12 @@ impl Predicate {
         };
 
         for expr in &physical_exprs {
-            match PruningPredicateBuilder::new()
-                .with_file_schema(schema.clone())
-                .try_build(expr.clone())
-            {
+            let builder = PruningPredicateBuilder::new().with_file_schema(schema.clone());
+            let builder = match Self::table_id_in_list_cap(expr) {
+                Some(cap) => builder.with_max_in_list_size(cap),
+                None => builder,
+            };
+            match builder.try_build(expr.clone()) {
                 Ok(p) => match p.prune(stats) {
                     Ok(r) => {
                         for (curr_val, res) in r.into_iter().zip(res.iter_mut()) {
@@ -2454,6 +2474,17 @@ mod tests {
     }
 
     #[test]
+    fn test_shared_exprs_reuse_static_expressions() {
+        let exprs = vec![col("a").eq(lit(1_i32))];
+        let predicate = Predicate::new(exprs.clone());
+        let shared = predicate.shared_exprs();
+        let shared_again = predicate.shared_exprs();
+        assert!(Arc::ptr_eq(&shared, &shared_again));
+        assert_eq!(predicate.exprs(), shared.as_slice());
+        assert_eq!(shared.as_slice(), exprs.as_slice());
+    }
+
+    #[test]
     fn test_clear_dyn_filters_preserves_static_predicates() {
         use datafusion_physical_expr::expressions::lit as physical_lit;
 
@@ -2462,11 +2493,7 @@ mod tests {
         let predicate =
             Predicate::with_dyn_filters(static_exprs.clone(), vec![dynamic_filter.clone()]);
 
-        let clone = predicate.clone();
-        let before = predicate.dyn_filter_reset_epoch();
-        clone.clear_dyn_filters();
-        assert_eq!(predicate.dyn_filter_reset_epoch(), before + 1);
-        assert_eq!(clone.dyn_filter_reset_epoch(), before + 1);
+        predicate.clear_dyn_filters();
         // An update from the old producer must not put its wrapper back into this execution.
         dynamic_filter.update(physical_lit(false)).unwrap();
 
@@ -3539,5 +3566,71 @@ mod tests {
 
         // The concurrent evaluations neither compiled nor changed the expression.
         assert_eq!(expected, evaluate_rows(&physical, &batch));
+    }
+
+    #[test]
+    fn test_prune_with_stats_raises_cap_for_large_table_id_in_list() {
+        struct TableIdStats {
+            min: ArrayRef,
+            max: ArrayRef,
+        }
+
+        impl PruningStatistics for TableIdStats {
+            fn min_values(&self, column: &Column) -> Option<ArrayRef> {
+                if column.name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME {
+                    Some(Arc::clone(&self.min))
+                } else {
+                    None
+                }
+            }
+
+            fn max_values(&self, column: &Column) -> Option<ArrayRef> {
+                if column.name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME {
+                    Some(Arc::clone(&self.max))
+                } else {
+                    None
+                }
+            }
+
+            fn num_containers(&self) -> usize {
+                self.min.len()
+            }
+
+            fn null_counts(&self, _column: &Column) -> Option<ArrayRef> {
+                None
+            }
+
+            fn row_counts(&self) -> Option<ArrayRef> {
+                None
+            }
+
+            fn contained(
+                &self,
+                _column: &Column,
+                _values: &std::collections::HashSet<ScalarValue>,
+            ) -> Option<BooleanArray> {
+                None
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+            DataType::UInt32,
+            false,
+        )]));
+        let ids: Vec<Expr> = (1..=25_u32).map(|i| lit(i * 10)).collect();
+        let predicate = Predicate::new(vec![
+            col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).in_list(ids, false),
+        ]);
+        let stats = TableIdStats {
+            // [5, 15] contains selected id 10, [100, 100] is selected, and
+            // [21, 29] lies between selected ids 20 and 30.
+            min: Arc::new(UInt32Array::from(vec![5_u32, 100, 21])),
+            max: Arc::new(UInt32Array::from(vec![15_u32, 100, 29])),
+        };
+        assert_eq!(
+            vec![true, true, false],
+            predicate.prune_with_stats(&stats, &schema)
+        );
     }
 }

@@ -15,10 +15,14 @@
 //! Streaming sample writing with bounded blocks and owned outputs.
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use common_time::timestamp::TimeUnit;
 use datatypes::arrow::array::{
     Array, ArrayRef, AsArray, Float64Array, StructArray, UInt8Array, UInt64Array,
 };
@@ -36,20 +40,28 @@ use store_api::storage::{FileId, consts};
 
 use crate::cache::file_cache::FileType;
 use crate::error::{ComputeArrowSnafu, Result, SerdeJsonSnafu};
+use crate::metrics::{
+    NARTHEX_REUSED_TIMESTAMP_BYTES, NARTHEX_REUSED_TIMESTAMPS, NARTHEX_SAMPLE_CHUNK_BYTES,
+    NARTHEX_SAMPLE_CHUNKS,
+};
 use crate::read::FlatSource;
 use crate::series_index::artifact_writer::{Outputs, PairWriteMetrics, StageTimer};
+use crate::series_index::cache::{BATCH_PROBE_THRESHOLD, SeriesSelection, SeriesWriteDecision};
 use crate::series_index::columnar::writer::{ColumnarWriter, timestamp_values};
 use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::histogram::ChunkBound;
 use crate::series_index::samples::ipc_pages;
-use crate::series_index::samples::metadata::{self, Block, Column, KeyRef, Page, PageReference};
+use crate::series_index::samples::metadata::{
+    self, Block, Column, KeyRef, Page, PageReference, PayloadReference,
+};
 use crate::series_index::samples::{
-    ColumnarSamplesFormat, FLOAT64_ENCODING, MANIFEST_LIMIT, MAX_ROWS, Manifest, MemoryArtifact,
-    MemorySamplePart, MetricSeriesId, Part, PartDescriptor, SHUFFLED_FLOAT64_ENCODING,
-    SamplesLayout, SamplesSchema, TimestampColumn, TimestampUnit, ValueColumn, codec, histogram,
-    invalid, require, valid_rows, validate_narthex_metadata,
+    ColumnarSamplesFormat, DECIMAL_FLOAT64_ENCODING, DECIMAL_PLANES_ENCODING, FLOAT64_ENCODING,
+    GRID_TIME_ENCODING, MANIFEST_LIMIT, MAX_ROWS, Manifest, MemoryArtifact, MemorySamplePart,
+    MetricSeriesId, Part, PartDescriptor, SHUFFLED_FLOAT64_ENCODING, SamplesLayout, SamplesSchema,
+    TimestampColumn, TimestampUnit, ValueColumn, codec, histogram, invalid, require, valid_rows,
+    validate_narthex_metadata,
 };
 use crate::sst::file::{NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::location::narthex_part_path;
@@ -152,7 +164,7 @@ impl Destination {
     async fn close(&mut self, part_id: u32, file_size: u64, tail_size: u64) -> Result<()> {
         match self {
             Self::Store { outputs, parts } => {
-                outputs.close(FileType::Samples(part_id)).await?;
+                outputs.close(FileType::Samples(part_id), file_size).await?;
                 parts.push(NarthexSamplePartMeta {
                     file_size,
                     tail_size,
@@ -219,11 +231,78 @@ impl SampleBuffer {
 
 #[derive(Default)]
 struct BlockScratch {
-    timestamps: Vec<i64>,
-    sequences: Vec<u64>,
-    operations: Vec<u8>,
+    nullable: Vec<Option<u64>>,
+    decimals: codec::DecimalPacker,
     encoded: Vec<u8>,
+    /// Timestamps written with their block because the shared area is full.
+    time: Vec<u8>,
     compressed: Vec<u8>,
+}
+
+/// Distinct timestamps of the pending group up to a size limit, written behind its blocks. Series of
+/// one scrape target have the same ones.
+#[derive(Default)]
+struct SharedTimes {
+    encoded: Vec<u8>,
+    /// Row count and payload by a hash of a few timestamps.
+    payloads: HashMap<u64, (usize, PayloadReference)>,
+    /// Blocks and stored bytes that referred to an earlier block, over all groups.
+    reused: (u64, u64),
+}
+
+impl SharedTimes {
+    /// Irregular timestamps repeat too rarely to buffer more of them. The last chunk may exceed it.
+    const LIMIT: usize = 1024 * 1024;
+    /// Added to offsets in `encoded` until the group is written.
+    const PENDING: u64 = 1 << 63;
+
+    /// Refers to equal timestamps of an earlier block or encodes them. Appends them to `own` when
+    /// the shared area is full.
+    fn place(
+        &mut self,
+        times: &[i64],
+        compressor: &mut zstd::bulk::Compressor<'_>,
+        own: &mut Vec<u8>,
+        compressed: &mut Vec<u8>,
+    ) -> Result<PayloadReference> {
+        let mut hasher = DefaultHasher::new();
+        times.len().hash(&mut hasher);
+        times.last().hash(&mut hasher);
+        for time in times.iter().step_by((times.len() / 16).max(1)) {
+            time.hash(&mut hasher);
+        }
+        let hash = hasher.finish();
+        if let Some(&(rows, payload)) = self.payloads.get(&hash)
+            && rows == times.len()
+        {
+            let at = payload.offset as usize;
+            let bytes = payload.unpack(&self.encoded[at..at + payload.stored as usize])?;
+            let stored = codec::decode_numbers(&bytes, payload.encoding, rows)?;
+            if stored.iter().zip(times).all(|(&a, &b)| a as i64 == b) {
+                self.reused.0 += 1;
+                self.reused.1 += u64::from(payload.stored);
+                return Ok(PayloadReference {
+                    offset: payload.offset + Self::PENDING,
+                    ..payload
+                });
+            }
+        }
+        let shared = self.encoded.len() < Self::LIMIT;
+        let out = if shared { &mut self.encoded } else { own };
+        let start = out.len();
+        let encoding = codec::append_time(times, out);
+        let mut payload = metadata::pack_chunk_tail(compressor, out, compressed, start, encoding)?;
+        if shared {
+            self.payloads.insert(hash, (times.len(), payload));
+            payload.offset += Self::PENDING;
+        }
+        Ok(payload)
+    }
+
+    fn clear(&mut self) {
+        self.encoded.clear();
+        self.payloads.clear();
+    }
 }
 
 #[derive(Default)]
@@ -232,15 +311,49 @@ struct DescriptorScratch {
     compressed: Vec<u8>,
 }
 
-struct Row {
-    id: MetricSeriesId,
-    time: i64,
-    sequence: u64,
-    operation: u8,
+/// Time bounds of a nonempty run: its first and last timestamps when `sorted`, otherwise its
+/// minimum and maximum.
+#[inline]
+fn run_time_bounds(times: &[i64], sorted: bool) -> (i64, i64) {
+    if sorted {
+        let first = times[0];
+        let last = times[times.len() - 1];
+        debug_assert!(times.windows(2).all(|w| w[0] <= w[1]));
+        return (first, last);
+    }
+    times[1..]
+        .iter()
+        .fold((times[0], times[0]), |(lower, upper), &time| {
+            (lower.min(time), upper.max(time))
+        })
+}
+
+/// Key columns of the pending block, which holds rows of the series in `SamplesWriter::last`.
+#[derive(Default)]
+struct PendingRows {
+    timestamps: Vec<i64>,
+    sequences: Vec<u64>,
+    operations: Vec<u8>,
+}
+impl PendingRows {
+    fn len(&self) -> usize {
+        self.timestamps.len()
+    }
+
+    fn clear(&mut self) {
+        self.timestamps.clear();
+        self.sequences.clear();
+        self.operations.clear();
+    }
 }
 /// One field's values for the rows of the pending block, in row order.
 enum PendingField {
-    Float(Vec<Option<u64>>),
+    Float {
+        /// Null rows hold an arbitrary value.
+        values: Vec<f64>,
+        /// Ascending positions of the null rows.
+        nulls: Vec<usize>,
+    },
     /// Runs of rows borrowed from input batches, concatenated once when the block is encoded.
     Histogram {
         runs: Vec<(ArrayRef, usize, usize)>,
@@ -250,7 +363,10 @@ enum PendingField {
 impl PendingField {
     fn clear(&mut self) {
         match self {
-            Self::Float(values) => values.clear(),
+            Self::Float { values, nulls } => {
+                values.clear();
+                nulls.clear();
+            }
             Self::Histogram { runs, bound } => {
                 runs.clear();
                 *bound = ChunkBound::default();
@@ -265,8 +381,32 @@ impl PendingField {
                 bound: ChunkBound::default(),
             }
         } else {
-            Self::Float(Vec::new())
+            Self::Float {
+                values: Vec::new(),
+                nulls: Vec::new(),
+            }
         }
+    }
+
+    fn append(&mut self, input: &FieldInput<'_>, rows: Range<usize>) -> Result<()> {
+        match (self, input) {
+            (Self::Float { values, nulls }, FieldInput::Float(array)) => {
+                if array.null_count() > 0 {
+                    let base = values.len();
+                    nulls.extend(
+                        rows.clone()
+                            .filter(|&i| array.is_null(i))
+                            .map(|i| base + i - rows.start),
+                    );
+                }
+                values.extend_from_slice(&array.values()[rows]);
+            }
+            (Self::Histogram { runs, .. }, FieldInput::Histogram(array, _)) => {
+                runs.push(((*array).clone(), rows.start, rows.len()));
+            }
+            _ => return Err(invalid("sample field kind changed between rows")),
+        }
+        Ok(())
     }
 }
 /// One input batch's column for a field.
@@ -286,7 +426,9 @@ pub(crate) struct SamplesWriter {
     descriptor: DescriptorScratch,
     /// Canonical sparse key of the series that owns `rows` and `last`.
     series_key: Option<ExactSeriesKey>,
-    rows: Vec<Row>,
+    rows: PendingRows,
+    /// Rows a block holds before its fields' own chunk limits apply.
+    block_rows: usize,
     /// Field values of `rows`, one entry per manifest field.
     fields: Vec<PendingField>,
     last: Option<(MetricSeriesId, i64, u64)>,
@@ -302,6 +444,13 @@ pub(crate) struct SamplesWriter {
     /// Exact keys for the active group. Pending blocks reference offsets
     /// within this buffer until the final payload position is known.
     keys: Vec<u8>,
+    times: SharedTimes,
+    /// Written chunks and their stored bytes by encoding.
+    chunks: BTreeMap<u16, (u64, u64)>,
+    /// Cache decisions of the series index this writer feeds.
+    selection: SeriesSelection,
+    /// Rows appended to the series index, ignoring skipped ones.
+    index_rows: u64,
     failed: bool,
 }
 impl SamplesWriter {
@@ -330,6 +479,22 @@ impl SamplesWriter {
         }
     }
 
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn set_remote_write(&mut self, remote: crate::cache::remote_write::RemoteParts) {
+        if let Destination::Store { outputs, .. } = &mut self.outputs {
+            outputs.remote = Some(Box::new(remote));
+        }
+    }
+
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn set_time_end(&mut self, end: common_time::Timestamp) {
+        if let Destination::Store { outputs, .. } = &mut self.outputs
+            && let Some(remote) = &mut outputs.remote
+        {
+            remote.set_time_end(end);
+        }
+    }
+
     pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
         if let Destination::Store { outputs, .. } = &mut self.outputs {
             outputs.upload = Some(upload);
@@ -347,14 +512,7 @@ impl SamplesWriter {
             options,
             metadata,
             Destination::Store {
-                outputs: Outputs {
-                    store,
-                    active: None,
-                    paths: Vec::new(),
-                    committed: false,
-                    upload: None,
-                    metrics: None,
-                },
+                outputs: Outputs::new(store),
                 parts: Default::default(),
             },
             prefix,
@@ -392,6 +550,10 @@ impl SamplesWriter {
             .then(ipc_pages::Encoder::new)
             .transpose()?;
         let pending_fields = fields.iter().map(PendingField::new).collect();
+        let block_rows = (1..=options.block_rows)
+            .rev()
+            .find(|&rows| valid_rows(rows, fields.len()))
+            .ok_or_else(|| invalid("too many sample fields"))?;
         let manifest = Manifest {
             file_id,
             schema: SamplesSchema {
@@ -426,7 +588,8 @@ impl SamplesWriter {
             scratch: BlockScratch::default(),
             descriptor: DescriptorScratch::default(),
             series_key: None,
-            rows: Vec::new(),
+            rows: PendingRows::default(),
+            block_rows,
             fields: pending_fields,
             last: None,
             num_series: 0,
@@ -439,6 +602,10 @@ impl SamplesWriter {
             group_rows: 0,
             group_blocks: 0,
             keys: Vec::new(),
+            times: SharedTimes::default(),
+            chunks: BTreeMap::new(),
+            selection: SeriesSelection::disabled(),
+            index_rows: 0,
             failed: false,
         })
     }
@@ -478,15 +645,17 @@ impl SamplesWriter {
         let Destination::Memory {
             parts,
             series,
-            blocks,
+            mut blocks,
             ..
         } = self.outputs
         else {
             unreachable!()
         };
+        blocks.shrink_to_fit();
         Ok(NarthexBulkPart::new(MemoryArtifact {
             file_id: self.manifest.file_id,
             flush_outputs: Default::default(),
+            write_guard: Default::default(),
             parts,
             series: series.finish()?,
             blocks,
@@ -591,6 +760,17 @@ impl SamplesWriter {
             return Ok(());
         }
         let (samples, key) = ipc_pages::input_columns(batch, &self.manifest)?;
+        let index_cols = if index.is_some() {
+            Some((
+                super::SampleIds::new(batch.column(key).as_ref())?,
+                timestamp_values(samples.column(0))?,
+            ))
+        } else {
+            None
+        };
+        let sorted_runs = self.manifest.schema.layout.by_id();
+        let mut run_items = Vec::new();
+        let mut run_decisions = Vec::new();
         let page_rows = ipc_pages::Encoder::page_rows(&samples);
         let mut offset = 0;
         while offset < samples.num_rows() {
@@ -617,22 +797,59 @@ impl SamplesWriter {
                 require(rows > 1, "single IPC sample exceeds page byte limit")?;
                 rows /= 2;
             };
-            if let Some(index) = index.as_deref_mut() {
+            if let (Some(index), Some((ids, (times, unit)))) = (index.as_deref_mut(), &index_cols) {
                 let _timer = self.outputs.series_timer();
-                let ids = super::SampleIds::new(batch.column(key).as_ref())?;
-                let (times, unit) = timestamp_values(samples.column(0))?;
-                let mut first = offset;
-                for run in &page.runs {
-                    let end = offset + usize::from(run.end);
+                let time_values = times.values();
+                let time_range = |first: usize, end: usize| {
+                    let (lower, upper) = run_time_bounds(&time_values[first..end], sorted_runs);
+                    (
+                        common_time::Timestamp::new(lower, *unit),
+                        common_time::Timestamp::new(upper, *unit),
+                    )
+                };
+                let bounds = self.selection.bounds();
+                // Small pages decide as they write, without allocating either batch buffer.
+                let batched = bounds.is_some() && page.runs.len() >= BATCH_PROBE_THRESHOLD;
+                if batched {
+                    run_items.clear();
+                    run_items.reserve(page.runs.len());
+                    let mut first = offset;
+                    for run in &page.runs {
+                        let end = offset + usize::from(run.end);
+                        run_items.push((run.id, time_range(first, end)));
+                        first = end;
+                    }
+                    self.selection.decide_batch(&run_items, &mut run_decisions);
+                }
+                let mut end = offset;
+                for (i, run) in page.runs.iter().enumerate() {
+                    let start = end;
+                    end = offset + usize::from(run.end);
+                    let range = if let Some(bounds) = bounds {
+                        let (range, decision) = if batched {
+                            (run_items[i].1, run_decisions[i])
+                        } else {
+                            let range = time_range(start, end);
+                            (range, self.selection.decide(run.id, range))
+                        };
+                        match decision {
+                            SeriesWriteDecision::Skip => continue,
+                            SeriesWriteDecision::WriteTight => range,
+                            SeriesWriteDecision::WriteCover => (bounds.start, bounds.end_inclusive),
+                        }
+                    } else {
+                        time_range(start, end)
+                    };
                     index
-                        .append_samples(
+                        .append_samples_with_bounds(
                             run.id,
-                            ids.bytes(first)?,
-                            &times.values()[first..end],
-                            unit,
+                            ids.bytes(start)?,
+                            (end - start) as u64,
+                            range.0,
+                            range.1,
                         )
                         .await?;
-                    first = end;
+                    self.index_rows += 1;
                 }
             }
             let end = page.group.root.payload.end()?;
@@ -669,6 +886,64 @@ impl SamplesWriter {
             }
         }
         Ok(())
+    }
+
+    /// Appends one series run to the index, or omits it when a published row covers it.
+    ///
+    /// The selection and the row counter are passed separately so the caller keeps its own
+    /// borrow of the encoder for the rest of the page.
+    async fn append_index_run(
+        selection: &mut SeriesSelection,
+        index_rows: &mut u64,
+        index: &mut ColumnarWriter,
+        id: MetricSeriesId,
+        key: &[u8],
+        times: &[i64],
+        unit: TimeUnit,
+    ) -> Result<()> {
+        if selection.bounds().is_none() {
+            index.append_samples(id, key, times, unit).await?;
+            *index_rows += 1;
+            return Ok(());
+        }
+        let (lower, upper) = run_time_bounds(times, false);
+        let min_ts = common_time::Timestamp::new(lower, unit);
+        let max_ts = common_time::Timestamp::new(upper, unit);
+        let range = (min_ts, max_ts);
+        match selection.decide(id, range) {
+            SeriesWriteDecision::Skip => {}
+            SeriesWriteDecision::WriteTight => {
+                index
+                    .append_samples_with_bounds(id, key, times.len() as u64, min_ts, max_ts)
+                    .await?;
+                *index_rows += 1;
+            }
+            SeriesWriteDecision::WriteCover => {
+                let bounds = selection
+                    .bounds()
+                    .ok_or_else(|| invalid("covering row without bucket bounds"))?;
+                index
+                    .append_covering_samples(id, key, times.len() as u64, bounds)
+                    .await?;
+                *index_rows += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Installs the cache decisions this writer applies to its index rows.
+    pub(crate) fn set_series_selection(&mut self, selection: SeriesSelection) {
+        self.selection = selection;
+    }
+
+    /// Index rows appended so far.
+    pub(crate) fn index_rows(&self) -> u64 {
+        self.index_rows
+    }
+
+    /// Takes the rows the finished file would publish.
+    pub(crate) fn take_selection(&mut self) -> SeriesSelection {
+        std::mem::replace(&mut self.selection, SeriesSelection::disabled())
     }
 
     async fn write_batch(
@@ -722,102 +997,134 @@ impl SamplesWriter {
             .collect::<Result<Vec<_>>>()?;
         let keys = column(consts::PRIMARY_KEY_COLUMN_NAME)?;
         let ids = super::SampleIds::new(keys.as_ref())?;
+        let by_id = self.manifest.schema.layout.by_id();
         let mut row = 0;
         while row < batch.num_rows() {
             let (id, end) = ids.run(row, batch.num_rows())?;
             if let Some(index) = index.as_deref_mut() {
                 let _timer = self.outputs.series_timer();
-                index
-                    .append_samples(id, ids.bytes(row)?, &times.values()[row..end], unit.into())
-                    .await?;
+                let values = &times.values()[row..end];
+                Self::append_index_run(
+                    &mut self.selection,
+                    &mut self.index_rows,
+                    index,
+                    id,
+                    ids.bytes(row)?,
+                    values,
+                    TimeUnit::from(unit),
+                )
+                .await?;
             }
-            for i in row..end {
-                let time = times.value(i);
-                let seq = sequence.value(i);
-                let op = operations.value(i);
-                require(op <= 1, "unknown sample operation")?;
-                let by_id = self.manifest.schema.layout.by_id();
-                let key = if by_id { &[][..] } else { ids.bytes(i)? };
-                let new_series = if by_id {
-                    self.last.is_none_or(|(previous, _, _)| id != previous)
+            while row < end {
+                let key = ids.bytes(row)?;
+                let (new_series, series_end) = if by_id {
+                    (self.last.is_none_or(|(last, _, _)| id != last), end)
                 } else {
-                    self.series_key
-                        .as_ref()
-                        .is_none_or(|current| current.bytes() != key)
+                    // Historical layouts keep colliding keys of one ID as separate series.
+                    let mut next = row + 1;
+                    while next < end && ids.bytes(next)? == key {
+                        next += 1;
+                    }
+                    let current = self.series_key.as_ref();
+                    (current.is_none_or(|current| current.bytes() != key), next)
                 };
-                self.num_series += u64::from(new_series);
-                if let Some((previous, last_time, last_seq)) = self.last {
-                    if new_series {
-                        let ordered = if by_id {
-                            previous < id
+                let ordered = |last: (i64, u64), i: usize| {
+                    let time = times.values()[i];
+                    time > last.0 || (time == last.0 && sequence.values()[i] <= last.1)
+                };
+                match self.last {
+                    Some((last, _, _)) if new_series => {
+                        let sorted = if by_id {
+                            last < id
                         } else {
                             self.series_key
                                 .as_ref()
                                 .is_some_and(|prior| prior.bytes() < key)
                         };
-                        require(ordered, "sample input is not sorted by primary key")?;
+                        require(sorted, "sample input is not sorted by primary key")?;
                         self.flush_block().await?;
                         self.ordinal = 0;
-                    } else {
-                        require(
-                            time > last_time || (time == last_time && seq <= last_seq),
-                            "sample input is not sorted",
-                        )?;
                     }
+                    Some((_, time, seq)) => {
+                        require(ordered((time, seq), row), "sample input is not sorted")?
+                    }
+                    None => {}
                 }
-                if let Destination::Memory { series, .. } = &mut self.outputs {
-                    series.push(id, if new_series { ids.bytes(i)? } else { &[] }, time)?;
-                }
+                require(
+                    (row + 1..series_end)
+                        .all(|i| ordered((times.values()[i - 1], sequence.values()[i - 1]), i)),
+                    "sample input is not sorted",
+                )?;
+                require(
+                    operations.values()[row..series_end]
+                        .iter()
+                        .all(|&op| op <= 1),
+                    "unknown sample operation",
+                )?;
+                self.num_series += u64::from(new_series);
                 if !by_id && new_series {
                     self.series_key = ExactSeriesKey::from_prevalidated_sparse_key(key);
                 }
-                let mut bounds = self.histogram_bounds(&fields, i);
-                if self.rows.len() == self.options.block_rows
-                    || !valid_rows(self.rows.len() + 1, fields.len())
-                    || bounds.is_none()
-                {
-                    self.flush_block().await?;
-                    bounds = self.histogram_bounds(&fields, i);
-                }
-                let mut bounds = bounds
-                    .ok_or_else(|| invalid("native histogram sample exceeds the chunk limit"))?
-                    .into_iter();
-                self.rows.push(Row {
-                    id,
-                    time,
-                    sequence: seq,
-                    operation: op,
-                });
-                for (pending, input) in self.fields.iter_mut().zip(&fields) {
-                    match (pending, input) {
-                        (PendingField::Float(values), FieldInput::Float(array)) => {
-                            values.push(array.is_valid(i).then(|| array.value(i).to_bits()));
-                        }
-                        (
-                            PendingField::Histogram { runs, bound },
-                            FieldInput::Histogram(array, _),
-                        ) => {
-                            *bound = bounds
-                                .next()
-                                .ok_or_else(|| invalid("missing native histogram bound"))?;
-                            match runs.last_mut() {
-                                Some((run, start, len))
-                                    if Arc::ptr_eq(run, array) && *start + *len == i =>
-                                {
-                                    *len += 1
-                                }
-                                _ => runs.push(((*array).clone(), i, 1)),
-                            }
-                        }
-                        _ => return Err(invalid("sample field kind changed between rows")),
+                if let Destination::Memory { series, .. } = &mut self.outputs {
+                    for i in row..series_end {
+                        let key = if new_series && i == row { key } else { &[] };
+                        series.push(id, key, times.values()[i])?;
                     }
                 }
-                self.last = Some((id, time, seq));
+                while row < series_end {
+                    let mut count = self.admit_rows(&fields, row..series_end);
+                    if count == 0 {
+                        self.flush_block().await?;
+                        count = self.admit_rows(&fields, row..series_end);
+                        require(count > 0, "native histogram sample exceeds the chunk limit")?;
+                    }
+                    let rows = row..row + count;
+                    row = rows.end;
+                    self.last = Some((id, times.values()[row - 1], sequence.values()[row - 1]));
+                    let pending = &mut self.rows;
+                    pending
+                        .timestamps
+                        .extend_from_slice(&times.values()[rows.clone()]);
+                    pending
+                        .sequences
+                        .extend_from_slice(&sequence.values()[rows.clone()]);
+                    pending
+                        .operations
+                        .extend_from_slice(&operations.values()[rows.clone()]);
+                    for (pending, input) in self.fields.iter_mut().zip(&fields) {
+                        pending.append(input, rows.clone())?;
+                    }
+                }
             }
-            row = end;
         }
         Ok(())
     }
+
+    /// Returns how many leading `rows` fit the pending block, charging them to the bounds of
+    /// its histogram chunks.
+    fn admit_rows(&mut self, fields: &[FieldInput<'_>], rows: Range<usize>) -> usize {
+        let count = (self.block_rows - self.rows.len()).min(rows.len());
+        if fields
+            .iter()
+            .all(|input| matches!(input, FieldInput::Float(_)))
+        {
+            return count;
+        }
+        for (admitted, row) in rows.take(count).enumerate() {
+            let Some(bounds) = self.histogram_bounds(fields, row) else {
+                return admitted;
+            };
+            let pending = self.fields.iter_mut().filter_map(|field| match field {
+                PendingField::Histogram { bound, .. } => Some(bound),
+                PendingField::Float { .. } => None,
+            });
+            for (pending, bound) in pending.zip(bounds) {
+                *pending = bound;
+            }
+        }
+        count
+    }
+
     /// Each histogram field's chunk bound with row `i` appended to the pending block, in field
     /// order, or `None` when one of those chunks would no longer fit.
     fn histogram_bounds(&self, fields: &[FieldInput<'_>], i: usize) -> Option<Vec<ChunkBound>> {
@@ -832,12 +1139,14 @@ impl SamplesWriter {
             })
             .collect()
     }
+
     async fn flush_block(&mut self) -> Result<()> {
-        if self.rows.is_empty() {
+        let Some((id, _, _)) = self.last.filter(|_| self.rows.len() > 0) else {
             return Ok(());
-        }
+        };
         let key_len = self.series_key.as_ref().map_or(0, |key| key.bytes().len());
         let mut block = encode_block(
+            id,
             &self.rows,
             &self.fields,
             key_len,
@@ -846,7 +1155,6 @@ impl SamplesWriter {
             &mut self.compressor,
             &mut self.scratch,
         )?;
-        self.rows.clear();
         self.fields.iter_mut().for_each(PendingField::clear);
         let key_len = key_len as u64;
         self.ordinal = self
@@ -889,13 +1197,30 @@ impl SamplesWriter {
                 .await?;
             self.position = metadata::HEADER_SIZE;
         }
-        for column in &mut block.columns {
+        self.scratch.time.clear();
+        let reused = self.times.reused.0;
+        let time = self.times.place(
+            &self.rows.timestamps,
+            &mut self.compressor,
+            &mut self.scratch.time,
+            &mut self.scratch.compressed,
+        )?;
+        self.rows.clear();
+        let shared = usize::from(time.offset >= SharedTimes::PENDING);
+        block.columns[0].payload = time;
+        for column in &mut block.columns[shared..] {
             column.payload.offset = self.position;
             self.position = column.payload.end()?;
         }
-        self.output_buffer
-            .write(&mut self.outputs, &self.scratch.encoded)
-            .await?;
+        let reused = usize::from(self.times.reused.0 > reused);
+        for column in &block.columns[reused..] {
+            let (chunks, bytes) = self.chunks.entry(column.payload.encoding).or_default();
+            *chunks += 1;
+            *bytes += u64::from(column.payload.stored);
+        }
+        for bytes in [&self.scratch.time, &self.scratch.encoded] {
+            self.output_buffer.write(&mut self.outputs, bytes).await?;
+        }
         if !self.manifest.schema.layout.by_id() {
             if !new_series && let Some(previous) = self.leaves.last().and_then(|leaf| leaf.last()) {
                 block.key = previous.key;
@@ -924,7 +1249,8 @@ impl SamplesWriter {
             .last_mut()
             .ok_or_else(|| invalid("missing sample leaf"))?
             .push(block);
-        if self.position.saturating_add(self.keys.len() as u64) >= self.options.part_bytes {
+        let pending = (self.keys.len() + self.times.encoded.len()) as u64;
+        if self.position.saturating_add(pending) >= self.options.part_bytes {
             self.finish_part().await?;
         }
         Ok(())
@@ -948,6 +1274,20 @@ impl SamplesWriter {
     async fn finish_group(&mut self) -> Result<()> {
         if self.leaves.is_empty() {
             return Ok(());
+        }
+        let shared_bytes = self.times.encoded.len() as u32;
+        if shared_bytes > 0 {
+            for block in self.leaves.iter_mut().flatten() {
+                let offset = &mut block.columns[0].payload.offset;
+                if *offset >= SharedTimes::PENDING {
+                    *offset = *offset - SharedTimes::PENDING + self.position;
+                }
+            }
+            self.output_buffer
+                .write(&mut self.outputs, &self.times.encoded)
+                .await?;
+            self.position += self.times.encoded.len() as u64;
+            self.times.clear();
         }
         let payload_end = self.position;
         let logical_key_end = payload_end
@@ -1000,6 +1340,7 @@ impl SamplesWriter {
             payload_end,
             key_end,
             logical_key_end,
+            shared_bytes,
         });
         self.group_rows = 0;
         self.group_blocks = 0;
@@ -1041,7 +1382,19 @@ impl SamplesWriter {
     async fn finish_parts(&mut self) -> Result<()> {
         require(!self.failed, "sample writer failed previously")?;
         self.flush_block().await?;
-        self.finish_part().await
+        self.finish_part().await?;
+        for (&encoding, &(chunks, bytes)) in &self.chunks {
+            let labels = encoding_labels(encoding);
+            NARTHEX_SAMPLE_CHUNKS
+                .with_label_values(&labels)
+                .inc_by(chunks);
+            NARTHEX_SAMPLE_CHUNK_BYTES
+                .with_label_values(&labels)
+                .inc_by(bytes);
+        }
+        NARTHEX_REUSED_TIMESTAMPS.inc_by(self.times.reused.0);
+        NARTHEX_REUSED_TIMESTAMP_BYTES.inc_by(self.times.reused.1);
+        Ok(())
     }
 
     async fn complete(&mut self) -> Result<(u64, NarthexSamplesMeta)> {
@@ -1056,6 +1409,10 @@ impl SamplesWriter {
                 .ok_or_else(|| invalid("sample artifact size overflow"))?;
         }
         outputs.commit().await;
+        #[cfg(feature = "enterprise")]
+        if let Some(remote) = outputs.remote.take() {
+            remote.commit(parts.iter().map(|part| part.file_size));
+        }
         Ok((
             file_size,
             NarthexSamplesMeta {
@@ -1102,10 +1459,65 @@ impl FormatWriter for SamplesWriter {
         self.outputs.cleanup().await
     }
 }
-const MIN_SHUFFLED_FLOAT_ROWS: usize = 32;
+const MIN_DENSE_FLOAT_ROWS: usize = 32;
 
+/// Appends a null-free Float64 column. Values that are no short decimals keep their raw byte
+/// planes.
+fn pack_dense_float(
+    values: &[f64],
+    compressor: &mut zstd::bulk::Compressor<'_>,
+    scratch: &mut BlockScratch,
+) -> Result<PayloadReference> {
+    let start = scratch.encoded.len();
+    let mut pack = |encoded: &mut Vec<u8>, encoding| {
+        metadata::pack_chunk_tail(
+            compressor,
+            encoded,
+            &mut scratch.compressed,
+            start,
+            encoding,
+        )
+    };
+    let Some(packed) = scratch.decimals.prepare(values) else {
+        codec::append_shuffled_float(values, &mut scratch.encoded);
+        return pack(&mut scratch.encoded, SHUFFLED_FLOAT64_ENCODING);
+    };
+    if packed != codec::LINEAR_DECIMAL_SIZE {
+        scratch.decimals.append_planes(&mut scratch.encoded);
+        let payload = pack(&mut scratch.encoded, DECIMAL_PLANES_ENCODING)?;
+        // Packed deltas decode faster, so the planes have to save a fifth.
+        if payload.stored as usize * 5 <= packed * 4 {
+            return Ok(payload);
+        }
+        scratch.encoded.truncate(start);
+    }
+    scratch.decimals.append(&mut scratch.encoded);
+    pack(&mut scratch.encoded, DECIMAL_FLOAT64_ENCODING)
+}
+
+/// Metric labels for the column and the encoding of a chunk.
+fn encoding_labels(encoding: u16) -> [&'static str; 2] {
+    match encoding {
+        1 => ["timestamp", "constant_step"],
+        2 => ["timestamp", "delta_of_delta"],
+        GRID_TIME_ENCODING => ["timestamp", "grid"],
+        3 => ["sequence", "constant"],
+        4 => ["sequence", "delta"],
+        6 => ["operation", "constant"],
+        7 => ["operation", "raw"],
+        FLOAT64_ENCODING => ["float64", "nullable_xor"],
+        SHUFFLED_FLOAT64_ENCODING => ["float64", "byte_planes"],
+        DECIMAL_FLOAT64_ENCODING => ["float64", "packed_decimal"],
+        DECIMAL_PLANES_ENCODING => ["float64", "decimal_planes"],
+        histogram::ENCODING => ["histogram", "arrow"],
+        _ => ["unknown", "unknown"],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn encode_block(
-    rows: &[Row],
+    id: MetricSeriesId,
+    rows: &PendingRows,
     fields: &[PendingField],
     key_len: usize,
     manifest: &Manifest,
@@ -1113,95 +1525,79 @@ fn encode_block(
     compressor: &mut zstd::bulk::Compressor<'_>,
     scratch: &mut BlockScratch,
 ) -> Result<Block> {
-    let first = rows.first().ok_or_else(|| invalid("empty sample block"))?;
-    let last = rows.last().ok_or_else(|| invalid("empty sample block"))?;
-    require(
-        rows.iter().all(|row| row.id == first.id),
-        "sample block mixes series",
-    )?;
+    let (Some(&min), Some(&max)) = (rows.timestamps.first(), rows.timestamps.last()) else {
+        return Err(invalid("empty sample block"));
+    };
     let mut block = Block {
-        id: first.id,
+        id,
         key: KeyRef {
             offset: 0,
             length: u32::try_from(key_len)
                 .map_err(|_| invalid("sample series key exceeds 4 GiB"))?,
         },
-        min: first.time,
-        max: last.time,
+        min,
+        max,
         ordinal,
         rows: rows.len() as u32,
         columns: Vec::new(),
     };
-    let mut push = |role,
-                    id,
-                    encoding,
-                    bytes: &mut Vec<u8>,
-                    nulls,
-                    start,
-                    compressed: &mut Vec<u8>|
-     -> Result<()> {
-        let payload = metadata::pack_chunk_tail(compressor, bytes, compressed, start, encoding)?;
+    let mut push = |role, id, payload, nulls| {
         block.columns.push(Column {
             role,
             id,
             payload,
             nulls,
         });
-        Ok(())
     };
-    scratch.timestamps.clear();
-    scratch.sequences.clear();
-    scratch.operations.clear();
-    for row in rows {
-        scratch.timestamps.push(row.time);
-        scratch.sequences.push(row.sequence);
-        scratch.operations.push(row.operation);
-    }
     let out = &mut scratch.encoded;
     out.clear();
     let start = out.len();
-    let encoding = codec::append_time(&scratch.timestamps, out);
-    push(
-        1,
-        manifest.schema.timestamp.column_id,
-        encoding,
-        out,
-        0,
-        start,
-        &mut scratch.compressed,
-    )?;
+    let compressed = &mut scratch.compressed;
+    // The timestamps are encoded once the group of the block is known.
+    let unplaced = PayloadReference {
+        offset: 0,
+        stored: 0,
+        decoded: 0,
+        encoding: 0,
+        compression: 0,
+    };
+    push(1, manifest.schema.timestamp.column_id, unplaced, 0);
+    let encoding = codec::append_sequence(&rows.sequences, out);
+    let payload = metadata::pack_chunk_tail(compressor, out, compressed, start, encoding)?;
+    push(2, 0, payload, 0);
     let start = out.len();
-    let encoding = codec::append_sequence(&scratch.sequences, out);
-    push(2, 0, encoding, out, 0, start, &mut scratch.compressed)?;
-    let start = out.len();
-    let encoding = codec::append_operations(&scratch.operations, out);
-    push(3, 0, encoding, out, 0, start, &mut scratch.compressed)?;
+    let encoding = codec::append_operations(&rows.operations, out);
+    let payload = metadata::pack_chunk_tail(compressor, out, compressed, start, encoding)?;
+    push(3, 0, payload, 0);
     for (field, pending) in manifest.schema.fields.iter().zip(fields) {
         match pending {
-            PendingField::Float(values) => {
+            PendingField::Float { values, nulls } => {
                 require(
                     values.len() == rows.len(),
                     "sample field row count mismatch",
                 )?;
-                let nulls = values.iter().filter(|v| v.is_none()).count();
-                if nulls != rows.len() {
+                if nulls.len() != rows.len() {
                     let start = scratch.encoded.len();
-                    let encoding = if nulls == 0 && rows.len() >= MIN_SHUFFLED_FLOAT_ROWS {
-                        codec::append_shuffled_float(values, &mut scratch.encoded);
-                        SHUFFLED_FLOAT64_ENCODING
+                    let payload = if nulls.is_empty() && rows.len() >= MIN_DENSE_FLOAT_ROWS {
+                        pack_dense_float(values, compressor, scratch)?
                     } else {
-                        codec::append_float(values, &mut scratch.encoded);
-                        FLOAT64_ENCODING
+                        scratch.nullable.clear();
+                        scratch
+                            .nullable
+                            .extend(values.iter().map(|value| Some(value.to_bits())));
+                        for &row in nulls {
+                            scratch.nullable[row] = None;
+                        }
+                        codec::append_float(&scratch.nullable, &mut scratch.encoded);
+                        metadata::pack_chunk_tail(
+                            compressor,
+                            &mut scratch.encoded,
+                            &mut scratch.compressed,
+                            start,
+                            FLOAT64_ENCODING,
+                        )?
                     };
-                    push(
-                        4,
-                        field.column_id,
-                        encoding,
-                        &mut scratch.encoded,
-                        nulls as u32,
-                        start,
-                        &mut scratch.compressed,
-                    )?;
+                    push(4, field.column_id, payload, nulls.len() as u32);
                 }
             }
             PendingField::Histogram { runs, .. } => {
@@ -1217,19 +1613,16 @@ fn encode_block(
                 require(array.len() == rows.len(), "sample field row count mismatch")?;
                 // An all-null field has no chunk, as for Float64 fields.
                 if array.null_count() != rows.len() {
-                    let encoded = histogram::encode(array)?;
-
                     let start = scratch.encoded.len();
-                    scratch.encoded.extend_from_slice(&encoded);
-                    push(
-                        4,
-                        field.column_id,
-                        histogram::ENCODING,
+                    histogram::encode(array, &mut scratch.encoded)?;
+                    let payload = metadata::pack_chunk_tail(
+                        compressor,
                         &mut scratch.encoded,
-                        array.null_count() as u32,
-                        start,
                         &mut scratch.compressed,
+                        start,
+                        histogram::ENCODING,
                     )?;
+                    push(4, field.column_id, payload, array.null_count() as u32);
                 }
             }
         }
@@ -1241,18 +1634,91 @@ fn encode_block(
 mod tests {
     use super::*;
 
+    #[test]
+    fn dense_floats_take_the_expected_form() {
+        let noisy = |i: u64| {
+            let mixed = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            ((mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 44) as f64
+        };
+        let cases: [(&str, Vec<f64>, u16); 8] = [
+            (
+                "no short decimal",
+                (0..2048).map(|i| noisy(i) / 3.0).collect(),
+                SHUFFLED_FLOAT64_ENCODING,
+            ),
+            (
+                "counter",
+                (0..2048).map(|i| (i * 50 + i * i % 97) as f64).collect(),
+                DECIMAL_PLANES_ENCODING,
+            ),
+            (
+                "rare jumps",
+                (0..2048)
+                    .map(|i| (i / 100 % 2 * (64 << 20)) as f64)
+                    .collect(),
+                DECIMAL_PLANES_ENCODING,
+            ),
+            (
+                "single spike",
+                (0..2048).map(|i| f64::from(i == 1000)).collect(),
+                DECIMAL_PLANES_ENCODING,
+            ),
+            (
+                "random steps",
+                (0..2048)
+                    .scan(1e9, |value, i| {
+                        *value += (noisy(i) / 256.0).floor();
+                        Some(*value)
+                    })
+                    .collect(),
+                DECIMAL_FLOAT64_ENCODING,
+            ),
+            (
+                "random cycle",
+                (0..2048).map(|i| noisy(i % 8)).collect(),
+                DECIMAL_PLANES_ENCODING,
+            ),
+            (
+                "alternating",
+                (0..2048).map(|i| (i % 2 * 512) as f64).collect(),
+                DECIMAL_PLANES_ENCODING,
+            ),
+            ("constant", vec![0.25; 2048], DECIMAL_FLOAT64_ENCODING),
+        ];
+        let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
+        // Blocks share the scratch, as they do in a file.
+        let mut scratch = BlockScratch::default();
+        for (name, values, encoding) in cases {
+            scratch.encoded.clear();
+            // The column follows others in the block buffer.
+            scratch.encoded.extend([42; 13]);
+            let payload = pack_dense_float(&values, &mut compressor, &mut scratch).unwrap();
+            assert_eq!(encoding, payload.encoding, "{name}");
+            assert_eq!(13, payload.offset);
+            assert_eq!([42; 13], scratch.encoded[..13]);
+            assert_eq!(13 + payload.stored as usize, scratch.encoded.len());
+
+            let bytes = payload.unpack(&scratch.encoded[13..]).unwrap();
+            let rows = values.len();
+            let decoded = match payload.encoding {
+                SHUFFLED_FLOAT64_ENCODING => codec::decode_shuffled_float(&bytes, rows, 0..rows),
+                DECIMAL_FLOAT64_ENCODING => {
+                    codec::decode_decimal_float(&bytes, rows, 0..rows).map(|(values, _)| values)
+                }
+                DECIMAL_PLANES_ENCODING => codec::decode_decimal_planes(&bytes, rows, 0..rows),
+                other => panic!("{name}: unexpected encoding {other}"),
+            }
+            .unwrap();
+            let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&values), bits(&decoded), "{name}");
+        }
+    }
+
     fn outputs() -> (Destination, ObjectStore) {
         let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
         (
             Destination::Store {
-                outputs: Outputs {
-                    store: store.clone(),
-                    active: None,
-                    paths: Vec::new(),
-                    committed: false,
-                    upload: None,
-                    metrics: None,
-                },
+                outputs: Outputs::new(store.clone()),
                 parts: Default::default(),
             },
             store,

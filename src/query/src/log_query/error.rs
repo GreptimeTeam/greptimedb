@@ -98,9 +98,10 @@ impl ErrorExt for Error {
         match self {
             Catalog { source, .. } => source.status_code(),
             DataFusionPlanning { .. } => StatusCode::External,
-            UnknownTable { .. } | TimeIndexNotFound { .. } => StatusCode::Internal,
+            UnknownTable { .. } => StatusCode::Internal,
             Unimplemented { .. } => StatusCode::Unsupported,
-            UnknownAggregateFunction { .. }
+            TimeIndexNotFound { .. }
+            | UnknownAggregateFunction { .. }
             | UnknownScalarFunction { .. }
             | UnexpectedLogExpr { .. }
             | PositionalIdentOutOfRange { .. } => StatusCode::InvalidArguments,

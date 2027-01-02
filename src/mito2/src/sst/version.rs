@@ -18,9 +18,7 @@ use std::sync::Arc;
 
 use common_time::{TimeToLive, Timestamp};
 use store_api::metadata::RegionMetadataRef;
-#[cfg(test)]
-use store_api::storage::FileId;
-use store_api::storage::RegionId;
+use store_api::storage::{FileId, RegionId};
 
 use crate::sst::file::{self, FileHandle, FileMeta, FileMetaRef, FileTimeRange, Level};
 use crate::sst::file_map::FileMap;
@@ -81,6 +79,14 @@ impl SstVersion {
             series_indexes: Arc::new(FileMap::default()),
             primary_key_mapper: Arc::new(PrimaryKeyRangeMapper::new(metadata)),
         }
+    }
+
+    /// Iterates visible SSTs and the independent series indexes sharing the local cache.
+    pub(crate) fn files_with_series_indexes(&self) -> impl Iterator<Item = &FileHandle> {
+        self.levels()
+            .iter()
+            .flat_map(LevelMeta::files)
+            .chain(self.series_indexes().values())
     }
 
     pub(crate) fn series_indexes(&self) -> &FileMap<FileHandle> {
@@ -174,13 +180,18 @@ impl SstVersion {
                     .get(&file.file_id)
                     .is_some_and(|visible| visible.file_id() != file.file_id())
                 {
-                    level_meta.files.remove(&file.file_id);
+                    level_meta.remove_file(&file.file_id);
                 }
             }
             // A trusted L0 adoption changes classification, not the physical object.
             // Detach the old handle without marking it deleted (old readers may hold it).
             let slot = level as usize;
-            levels[slot]
+            let level_meta = &mut levels[slot];
+            let previous_bytes = level_meta
+                .files
+                .get(&file.file_id)
+                .map_or(0, FileHandle::size);
+            level_meta
                 .files
                 .entry(file.file_id)
                 .and_modify(|f| {
@@ -197,7 +208,8 @@ impl SstVersion {
                         }
                         let current = f.meta_ref();
                         if current.file_id() == file.file_id()
-                            && current.dedup_marker_trusted != file.dedup_marker_trusted
+                            && (current.dedup_marker_trusted != file.dedup_marker_trusted
+                                || current.inherits_source_sequence != file.inherits_source_sequence)
                         {
                             // Adopt the committed provenance with its file bounds and partition
                             // scope while keeping the current index generation.
@@ -218,6 +230,11 @@ impl SstVersion {
                 .or_insert_with(|| {
                     FileHandle::new(file.clone(), file_purger.clone())
                 });
+            let current_bytes = level_meta
+                .files
+                .get(&file.file_id)
+                .map_or(0, FileHandle::size);
+            level_meta.note_size_change(previous_bytes, current_bytes);
         }
     }
 
@@ -229,7 +246,7 @@ impl SstVersion {
         let levels = Arc::make_mut(&mut self.levels);
         for file in files_to_remove {
             let slot = file.level as usize;
-            if let Some(handle) = levels[slot].files.remove(&file.file_id) {
+            if let Some(handle) = levels[slot].remove_file(&file.file_id) {
                 handle.advance_cleanup_metadata(&file);
                 handle.mark_deleted();
             }
@@ -275,6 +292,9 @@ pub struct LevelMeta {
     pub level: Level,
     /// Handles of SSTs in this level.
     pub files: FileMap<FileHandle>,
+    /// Total size of the visible files, kept in step with `files` so a layout
+    /// sample does not walk the level.
+    total_bytes: u64,
 }
 
 impl LevelMeta {
@@ -283,7 +303,33 @@ impl LevelMeta {
         LevelMeta {
             level,
             files: FileMap::default(),
+            total_bytes: 0,
         }
+    }
+
+    /// Returns the number of visible files in this level.
+    pub fn file_count(&self) -> u64 {
+        self.files.len() as u64
+    }
+
+    /// Returns the total size of the visible files in this level.
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Removes a file and keeps [Self::total_bytes] in step.
+    fn remove_file(&mut self, id: &FileId) -> Option<FileHandle> {
+        let handle = self.files.remove(id)?;
+        self.total_bytes = self.total_bytes.saturating_sub(handle.size());
+        Some(handle)
+    }
+
+    /// Applies the size of a handle an edit replaced.
+    fn note_size_change(&mut self, previous_bytes: u64, current_bytes: u64) {
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(previous_bytes)
+            .saturating_add(current_bytes);
     }
 
     /// Returns expired SSTs from current level.
@@ -308,6 +354,7 @@ impl fmt::Debug for LevelMeta {
                 "files",
                 &fmt::from_fn(|f| f.debug_list().entries(self.files.keys()).finish()),
             )
+            .field("total_bytes", &self.total_bytes)
             .finish()
     }
 }
@@ -491,36 +538,38 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn test_file_meta_dedup_trust_update_retains_a_newer_index(
-        #[values(false, true)] trusted: bool,
+    fn test_file_meta_provenance_update_retains_a_newer_index(
+        #[values(false, true)] initial: bool,
+        #[values(
+            |file: &mut FileMeta| file.dedup_marker_trusted ^= true,
+            |file: &mut FileMeta| file.inherits_source_sequence ^= true
+        )]
+        flip: fn(&mut FileMeta),
     ) {
         let purger = new_noop_file_purger();
         let indexed = FileMeta {
             file_id: FileId::random(),
             index_version: 2,
             available_indexes: smallvec::smallvec![crate::sst::file::IndexType::InvertedIndex],
-            dedup_marker_trusted: trusted,
+            dedup_marker_trusted: initial,
+            inherits_source_sequence: initial,
             ..Default::default()
         };
         let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
         version.add_files(purger.clone(), [indexed.clone()].into_iter());
         let old_reader = version.levels()[0].files[&indexed.file_id].clone();
-        version.add_files(
-            purger,
-            [FileMeta {
-                index_version: 1,
-                dedup_marker_trusted: !trusted,
-                num_rows: 3,
-                ..indexed.clone()
-            }]
-            .into_iter(),
-        );
+        let mut update = FileMeta {
+            index_version: 1,
+            num_rows: 3,
+            ..indexed.clone()
+        };
+        flip(&mut update);
+        version.add_files(purger, [update.clone()].into_iter());
 
+        assert_eq!(&indexed, old_reader.meta_ref());
+        update.index_version = indexed.index_version;
         let current = &version.levels()[0].files[&indexed.file_id];
-        assert_eq!(trusted, old_reader.dedup_marker_trusted());
-        assert_eq!(!trusted, current.dedup_marker_trusted());
-        assert_eq!(3, current.num_rows());
-        assert_eq!(current.index_id(), old_reader.index_id());
+        assert_eq!(&update, current.meta_ref());
     }
 
     /// A slot is keyed by bare `FileId`, but a handle names one physical object. Another

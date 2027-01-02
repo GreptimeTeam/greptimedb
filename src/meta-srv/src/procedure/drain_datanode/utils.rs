@@ -38,21 +38,15 @@ use crate::procedure::region_migration::DEFAULT_REGION_MIGRATION_TIMEOUT;
 use crate::procedure::region_migration::manager::{
     RegionMigrationManager, RegionMigrationTriggerReason,
 };
-use crate::procedure::region_migration::utils::{
-    self as migration_utils, RegionMigrationTaskBatch,
-};
+use crate::procedure::region_migration::utils::RegionMigrationTaskBatch;
 use crate::selector::{SelectionAffinity, common};
 
 /// Returns the datanode's current role in the region.
 pub(super) fn region_role(route: &RegionRoute, node_id: DatanodeId) -> Option<RegionRole> {
-    if route
-        .leader_peer
-        .as_ref()
-        .is_some_and(|peer| peer.id == node_id)
-    {
+    if route.is_leader(node_id) {
         route.leader_region_role()
     } else {
-        migration_utils::is_follower_peer(route, node_id).then_some(RegionRole::Follower)
+        route.is_follower(node_id).then_some(RegionRole::Follower)
     }
 }
 
@@ -130,10 +124,7 @@ pub(crate) async fn assign_pinned_peer(
     let mut targets = Vec::with_capacity(routes.len());
     for route in routes {
         let region_id = route.region.id;
-        if let Some(peer) = peer
-            .as_ref()
-            .filter(|peer| !migration_utils::datanode_hosts_region(&route, peer.id))
-        {
+        if let Some(peer) = peer.as_ref().filter(|peer| !route.contains_peer(peer.id)) {
             targets.push((region_id, peer.clone()));
         } else {
             let regions = [region_id];

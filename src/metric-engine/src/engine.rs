@@ -20,6 +20,7 @@ mod create;
 #[cfg(test)]
 mod ddl_durability_test;
 mod drop;
+mod encoded_columns;
 mod flush;
 mod open;
 mod options;
@@ -619,6 +620,16 @@ pub struct PutGroupResult {
 }
 
 impl MetricEngine {
+    /// Returns the role of the metadata region paired with a physical region.
+    pub fn metadata_region_role(&self, physical_region: RegionId) -> Option<RegionRole> {
+        if !self.inner.is_physical_region(physical_region) {
+            return None;
+        }
+        self.inner
+            .mito
+            .role(utils::to_metadata_region_id(physical_region))
+    }
+
     /// Pauses compaction on the metadata half of a physical metric region.
     pub async fn pause_metadata_compaction(
         &self,
@@ -743,7 +754,8 @@ pub(crate) fn validate_shared_column(
     proposed: &store_api::metadata::ColumnMetadata,
 ) -> crate::error::Result<()> {
     snafu::ensure!(
-        existing.column_schema.data_type == proposed.column_schema.data_type
+        (proposed.column_id == 0 || existing.column_id == proposed.column_id)
+            && existing.column_schema.data_type == proposed.column_schema.data_type
             && existing.semantic_type == proposed.semantic_type,
         crate::error::InvalidRequestSnafu {
             region_id,
@@ -797,9 +809,8 @@ impl MetricEngineInner {
 
     /// Adds columns to the physical region while holding its column-add lock.
     ///
-    /// Column ids are derived from the metadata of the physical region, so requests
-    /// on logical regions that share one physical region must not allocate ids at
-    /// the same time, otherwise two different columns could get one id.
+    /// The lock serializes validation against the installed schema with the Mito ALTER.
+    /// Legacy requests also allocate their IDs under this lock.
     async fn add_physical_columns(
         &self,
         physical_region_id: RegionId,
@@ -842,14 +853,19 @@ mod test {
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::sequence::SequenceBuilder;
     use common_meta::wal_provider::{WalProvider, serialize_wal_options};
+    use common_query::prelude::{greptime_timestamp, greptime_value};
     use common_recordbatch::RecordBatches;
     use common_telemetry::info;
     use common_wal::options::{KafkaWalOptions, WalOptions};
+    use datatypes::arrow::array::{Float64Array, TimestampMillisecondArray};
+    use datatypes::value::Value as DatatypesValue;
+    use datatypes::vectors::Helper;
     use mito2::sst::location::region_dir_from_table_dir;
     use mito2::test_util::{kafka_log_store_factory, prepare_test_for_kafka_log_store};
     use rstest::rstest;
     use store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
     use store_api::mito_engine_options::{SKIP_WAL_KEY, WAL_OPTIONS_KEY};
+    use store_api::region_engine::RegionRole;
     use store_api::region_request::{
         AlterKind, PathType, RegionAlterRequest, RegionCancelCompactionRequest,
         RegionCleanUpRequest, RegionCloseRequest, RegionDiscardPendingTailsRequest,
@@ -1150,6 +1166,128 @@ mod test {
         tsids.sort_unstable();
         tsids.dedup();
         assert_eq!(vec![15516872822302840535], tsids);
+    }
+
+    async fn send(engine: &MetricEngine, region_id: RegionId, request: RegionRequest) -> usize {
+        engine
+            .handle_request(region_id, request)
+            .await
+            .unwrap()
+            .affected_rows
+    }
+
+    async fn assert_built_rows(engine: &MetricEngine, region_id: RegionId, tags: &[&str]) {
+        let stream = engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        let mut rows = Vec::new();
+        for batch in batches.iter() {
+            let batch = batch.df_record_batch();
+            let timestamps = batch
+                .column_by_name(greptime_timestamp())
+                .unwrap()
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .unwrap();
+            let values = batch
+                .column_by_name(greptime_value())
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap();
+            let tag_vectors = tags
+                .iter()
+                .map(|name| {
+                    let column = batch.column_by_name(name).unwrap();
+                    Helper::try_into_vector(column.clone()).unwrap()
+                })
+                .collect::<Vec<_>>();
+            for row in 0..batch.num_rows() {
+                let row_tags = tag_vectors
+                    .iter()
+                    .map(|vector| match vector.get(row) {
+                        DatatypesValue::String(value) => value.as_utf8().to_owned(),
+                        value => panic!("unexpected tag value: {value:?}"),
+                    })
+                    .collect::<Vec<_>>();
+                rows.push((timestamps.value(row), values.value(row), row_tags));
+            }
+        }
+        rows.sort_by_key(|(timestamp, _, _)| *timestamp);
+        let expected_tags = (0..tags.len())
+            .map(|index| format!("tag_{index}"))
+            .collect::<Vec<_>>();
+        let expected = vec![(0, 0.0, expected_tags.clone()), (1, 1.0, expected_tags)];
+        assert_eq!(rows, expected, "unexpected rows in region {region_id}");
+    }
+
+    /// Narthex live logical adds keep writes in memory across reopen and manual flush.
+    #[tokio::test]
+    async fn test_logical_creation_with_new_tags_on_narthex_does_not_flush_data() {
+        let mut env = TestEnv::new().await;
+        env.metric().inner.flush_task.stop().await.unwrap();
+        let physical = env.default_physical_region_id();
+        let data = utils::to_data_region_id(physical);
+        env.create_narthex_physical_region(
+            physical,
+            &TestEnv::default_table_dir(),
+            vec![("sst_format".to_string(), "narthex".to_string())],
+        )
+        .await;
+        let engine = env.metric();
+        let tag_names = ["host", "zone", "rack"];
+        let logical: Vec<_> = (0..3).map(|i| RegionId::new(3 + i as u32, 2)).collect();
+
+        for index in 0..3 {
+            let tags = &tag_names[..=index];
+            let region_id = logical[index];
+            let create = create_logical_region_request(
+                tags,
+                physical,
+                &format!("logical/{}", region_id.table_id()),
+            );
+            let _ = send(&engine, region_id, RegionRequest::Create(create)).await;
+            let put = RegionRequest::Put(RegionPutRequest {
+                skip_wal: false,
+                rows: Rows {
+                    schema: row_schema_with_tags(tags),
+                    rows: build_rows(tags.len(), 2),
+                },
+                hint: None,
+                partition_expr_version: None,
+            });
+            assert_eq!(send(&engine, region_id, put).await, 2);
+            let stat = env.mito().region_statistic(data).unwrap();
+            assert_eq!(stat.sst_num, 0, "creating {tags:?} flushed data");
+            assert_eq!(stat.manifest.data_flushed_entry_id(), 0);
+            assert!(stat.memtable_size > 0);
+        }
+
+        for (index, &region_id) in logical.iter().enumerate() {
+            assert_built_rows(&engine, region_id, &tag_names[..=index]).await;
+        }
+
+        // Reopen from the WAL before any manual flush.
+        env.reopen_engine(Default::default()).await;
+        let engine = env.metric();
+        engine.inner.flush_task.stop().await.unwrap();
+        let open = RegionRequest::Open(open_default_physical_region_request());
+        let _ = send(&engine, physical, open).await;
+        engine
+            .set_region_role(physical, RegionRole::Leader)
+            .unwrap();
+        assert_eq!(env.mito().region_statistic(data).unwrap().sst_num, 0);
+        for (index, &region_id) in logical.iter().enumerate() {
+            assert_built_rows(&engine, region_id, &tag_names[..=index]).await;
+        }
+
+        let _ = send(&engine, physical, RegionRequest::Flush(Default::default())).await;
+        assert!(env.mito().region_statistic(data).unwrap().sst_num > 0);
+        for (index, &region_id) in logical.iter().enumerate() {
+            assert_built_rows(&engine, region_id, &tag_names[..=index]).await;
+        }
     }
 
     #[tokio::test]
@@ -1747,6 +1885,53 @@ mod test {
 
         assert!(grant(Instant::now()));
         assert_eq!(engine.role(physical_region_id), Some(RegionRole::Leader));
+    }
+
+    #[rstest]
+    #[case::data_first(false)]
+    #[case::metadata_first(true)]
+    #[tokio::test]
+    async fn test_retry_catchup_after_partial_promotion(#[case] metadata_first: bool) {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let (engine, mito) = (env.metric(), env.mito());
+        mito.require_write_lease();
+        mito.renew_node_lease(Instant::now() + LEASE);
+        let id = env.default_physical_region_id();
+        engine
+            .set_region_role_state_gracefully(id, SettableRegionRoleState::Follower)
+            .await
+            .unwrap();
+        let request = RegionCatchupRequest {
+            set_writable: true,
+            candidate_lease_id: Some(7),
+            ..Default::default()
+        };
+        // Only one half of the first upgrade reached promotion before the reply was lost.
+        let first = if metadata_first {
+            utils::to_metadata_region_id(id)
+        } else {
+            utils::to_data_region_id(id)
+        };
+        mito.handle_request(first, RegionRequest::Catchup(request))
+            .await
+            .unwrap();
+        assert_eq!(Some(RegionRole::Leader), mito.role(first));
+        assert_eq!(Some(false), engine.is_confirmed_leader(id));
+
+        let mut results = engine
+            .handle_batch_catchup_requests(1, vec![(id, request)])
+            .await
+            .unwrap();
+        assert_eq!(1, results.len());
+        results.pop().unwrap().1.unwrap();
+        for region_id in [
+            utils::to_metadata_region_id(id),
+            utils::to_data_region_id(id),
+        ] {
+            assert_eq!(Some(RegionRole::Leader), mito.role(region_id));
+        }
+        assert_eq!(Some(false), engine.is_confirmed_leader(id));
     }
 
     #[tokio::test]

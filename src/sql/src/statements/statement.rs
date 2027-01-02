@@ -323,13 +323,26 @@ impl TryFrom<&Statement> for DfStatement {
             Statement::Query(query) => SpStatement::Query(Box::new(query.inner.clone())),
             Statement::Insert(insert) => insert.inner.clone(),
             Statement::Delete(delete) => delete.inner.clone(),
-            _ => {
-                return ConvertToDfStatementSnafu {
-                    statement: format!("{s:?}"),
-                }
-                .fail();
-            }
+            _ => return ConvertToDfStatementSnafu.fail(),
         };
         Ok(DfStatement::Statement(Box::new(s)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
+
+    use super::*;
+
+    #[test]
+    fn test_unsupported_datafusion_statement() {
+        let err = DfStatement::try_from(&Statement::Use("private_database".into())).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::Unsupported);
+        assert_eq!(
+            err.output_msg(),
+            "Expected a query, INSERT or DELETE statement"
+        );
     }
 }

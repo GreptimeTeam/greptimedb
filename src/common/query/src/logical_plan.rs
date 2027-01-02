@@ -27,6 +27,7 @@ use datafusion_expr::{DmlStatement, TableSource, WriteOp, col};
 use datafusion_expr::{LogicalPlan, LogicalPlanBuilder};
 pub use expr::{
     build_filter_from_timestamp, build_same_type_ts_filter, is_lossless_substrait_type,
+    is_substrait_encodable_expr,
 };
 pub use materialized_input::MaterializedInput;
 pub use merge_scan::{MergeScanLogicalPlan, RemoteDynFilterProducerId};

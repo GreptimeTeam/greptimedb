@@ -82,7 +82,7 @@ impl DistributedInformationExtension {
         request: DatanodeInspectRequest,
         nodes: Vec<NodeInfo>,
     ) -> crate::error::Result<SendableRecordBatchStream> {
-        let nodes = prune_compaction_nodes(&request, nodes);
+        let nodes = prune_inspection_nodes(&request, nodes);
         let limit = request.scan.limit;
         let plan = request
             .build_plan()
@@ -163,10 +163,17 @@ enum InspectPlan {
     Query(LogicalPlan),
 }
 
-/// Prunes reporting nodes only for live compaction inspection. Region routes cannot
-/// locate tasks left on a former owner, so only known node IDs can exclude nodes.
-fn prune_compaction_nodes(request: &DatanodeInspectRequest, nodes: Vec<NodeInfo>) -> Vec<NodeInfo> {
-    if request.kind != DatanodeInspectKind::CompactionTasks {
+/// Prunes reporting nodes for inspection kinds whose rows carry a reporting node ID.
+/// Region routes cannot locate work left on a former owner, so only known node IDs
+/// can exclude nodes.
+fn prune_inspection_nodes(request: &DatanodeInspectRequest, nodes: Vec<NodeInfo>) -> Vec<NodeInfo> {
+    if !matches!(
+        request.kind,
+        DatanodeInspectKind::CompactionTasks
+            | DatanodeInspectKind::CompactionProgress
+            | DatanodeInspectKind::Caches
+            | DatanodeInspectKind::SstCache
+    ) {
         return nodes;
     }
     let filter = MetadataFilter::new(&request.scan.filters);
@@ -554,7 +561,7 @@ mod tests {
                     ..Default::default()
                 },
             };
-            let actual: Vec<_> = prune_compaction_nodes(&request, inspection_nodes())
+            let actual: Vec<_> = prune_inspection_nodes(&request, inspection_nodes())
                 .into_iter()
                 .map(|node| node.peer.id)
                 .collect();
@@ -565,6 +572,16 @@ mod tests {
             );
         }
         let filters = compaction_sql_filters(Some("node_id = 99")).await;
+        for kind in [DatanodeInspectKind::Caches, DatanodeInspectKind::SstCache] {
+            let request = DatanodeInspectRequest {
+                kind,
+                scan: ScanRequest {
+                    filters: filters.clone(),
+                    ..Default::default()
+                },
+            };
+            assert!(prune_inspection_nodes(&request, inspection_nodes()).is_empty());
+        }
         for kind in [
             DatanodeInspectKind::SstManifest,
             DatanodeInspectKind::SstStorage,
@@ -578,7 +595,7 @@ mod tests {
                     ..Default::default()
                 },
             };
-            let actual: Vec<_> = prune_compaction_nodes(&request, inspection_nodes())
+            let actual: Vec<_> = prune_inspection_nodes(&request, inspection_nodes())
                 .into_iter()
                 .map(|node| node.peer.id)
                 .collect();

@@ -64,3 +64,10 @@ pub const PROCESSLIST: &str = "processlist";
 
 /// Live compaction tasks.
 pub const COMPACTION_TASKS: &str = "compaction_tasks";
+
+/// Layout progress of the compaction time windows.
+pub const COMPACTION_PROGRESS: &str = "compaction_progress";
+/// Local cache budgets and occupancy.
+pub const NODE_CACHES: &str = "node_caches";
+/// Residency of visible SSTs.
+pub const SSTS_CACHE: &str = "ssts_cache";

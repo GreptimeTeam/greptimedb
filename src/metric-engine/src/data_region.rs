@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use api::region::RegionResponse;
 use api::v1::SemanticType;
@@ -51,18 +51,9 @@ impl DataRegion {
         Self { mito }
     }
 
-    /// Submit an alter request to underlying physical region.
-    ///
-    /// This method will change the nullability of those given columns.
-    /// [SemanticType::Tag] will become nullable column as it's shared between
-    /// logical regions.
-    ///
-    /// Invoker don't need to set up or verify the column id. This method will adjust
-    /// it using underlying schema, and reuse the persisted id of a column that the
-    /// physical region already has.
-    ///
-    /// This method will also set the nullable marker to true. All of those change are applies
-    /// to `columns` in-place.
+    /// Adds nullable columns to the shared physical region. Zero IDs request
+    /// legacy allocation. Nonzero IDs must match existing columns or be free
+    /// for new columns. A batch cannot mix allocation modes for new columns.
     ///
     /// Callers must hold the column-add lock of the physical region, otherwise two
     /// concurrent requests could read the same metadata and assign one column id to
@@ -141,25 +132,44 @@ impl DataRegion {
         }
         let new_column_count = columns_to_add.len();
 
-        // find the max column id
-        let new_column_id_start = 1 + region_metadata
-            .column_metadatas
-            .iter()
-            .filter_map(|c| {
-                if ReservedColumnId::is_reserved(c.column_id) {
-                    None
-                } else {
-                    Some(c.column_id)
+        // A logical ADD never allocates ID zero: a physical table already
+        // has a time index. Older metasrvs leave new IDs unassigned.
+        let mut assigned = HashSet::new();
+        let legacy = columns_to_add[0].column_id == 0;
+        for column in &columns_to_add {
+            let id = column.column_id;
+            snafu::ensure!(
+                (id == 0) == legacy
+                    && (legacy
+                        || (!ReservedColumnId::is_reserved(id)
+                            && region_metadata.column_by_id(id).is_none()
+                            && assigned.insert(id))),
+                crate::error::InvalidRequestSnafu {
+                    region_id,
+                    reason: format!(
+                        "Conflicting physical column ID {id} for {}",
+                        column.column_schema.name
+                    ),
                 }
-            })
-            .max()
-            .unwrap_or(0);
+            );
+        }
 
-        // overwrite semantic type
+        if legacy {
+            let first = 1 + region_metadata
+                .column_metadatas
+                .iter()
+                .map(|c| c.column_id)
+                .filter(|id| !ReservedColumnId::is_reserved(*id))
+                .max()
+                .unwrap_or(0);
+            for (offset, column) in columns_to_add.iter_mut().enumerate() {
+                column.column_id = first + offset as u32;
+            }
+        }
+
         let new_columns = columns_to_add
             .into_iter()
-            .enumerate()
-            .map(|(delta, mut c)| {
+            .map(|mut c| {
                 match c.semantic_type {
                     SemanticType::Tag => {
                         if !c.column_schema.data_type.is_string() {
@@ -184,7 +194,6 @@ impl DataRegion {
                     }
                 }
 
-                c.column_id = new_column_id_start + delta as u32;
                 c.column_schema.set_nullable();
                 if c.semantic_type == SemanticType::Tag {
                     match index_options {
@@ -263,9 +272,7 @@ impl DataRegion {
             | AlterKind::SetIndexes { options: _ }
             | AlterKind::UnsetIndexes { options: _ }
             | AlterKind::SetJsonSettings { .. }
-            | AlterKind::SyncColumns {
-                column_metadatas: _,
-            } => {
+            | AlterKind::SyncColumns { .. } => {
                 let region_id = utils::to_data_region_id(region_id);
                 self.mito
                     .handle_request(region_id, RegionRequest::Alter(request))
@@ -301,6 +308,44 @@ mod test {
             semantic_type: SemanticType::Tag,
             column_schema: ColumnSchema::new(name, ConcreteDataType::string_datatype(), false),
         }
+    }
+
+    #[tokio::test]
+    async fn test_assigned_physical_column_ids() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let region = env.default_physical_region_id();
+        let data = env.data_region();
+        let tag = |name, column_id| ColumnMetadata {
+            column_id,
+            ..tag_column(name)
+        };
+        for _ in 0..2 {
+            data.add_columns(
+                region,
+                vec![tag("az", 18), tag("rack", 12)],
+                IndexOptions::Inverted,
+            )
+            .await
+            .unwrap();
+        }
+        let before = data.physical_metadata(region).await.unwrap();
+        assert_eq!(before.column_by_name("rack").unwrap().column_id, 12);
+        assert_eq!(before.column_by_name("az").unwrap().column_id, 18);
+        for batch in [
+            vec![tag("az", 13)],
+            vec![tag("zone", 18)],
+            vec![tag("zone", 19), tag("node", 19)],
+            vec![tag("zone", ReservedColumnId::tsid())],
+        ] {
+            let err = data
+                .add_columns(region, batch, IndexOptions::Inverted)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        }
+        let after = data.physical_metadata(region).await.unwrap();
+        assert_eq!(before.column_metadatas, after.column_metadatas);
     }
 
     #[tokio::test]

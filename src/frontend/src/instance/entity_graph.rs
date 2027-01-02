@@ -104,17 +104,29 @@ impl EntityGraphProviderImpl {
         }
     }
 
+    fn missing_caller_error(catalog: &str) -> BoxedError {
+        BoxedError::new(
+            catalog::error::QueryAccessDeniedSnafu {
+                catalog,
+                schema: DEFAULT_PRIVATE_SCHEMA_NAME,
+            }
+            .build(),
+        )
+    }
+
     /// Whether the caller may read the derivation sources named by `targets`.
     /// `Ok(false)` = denied: the source is silently excluded, per the
     /// derivation contract. Errors other than a denial abort the scan.
     fn authorize_sources(
         &self,
+        catalog: &str,
         query_ctx: Option<&QueryContext>,
         targets: PermissionTableTargets,
     ) -> Result<bool, BoxedError> {
-        let Some(ctx) = query_ctx else {
+        if self.permission_checker.is_none() {
             return Ok(true);
-        };
+        }
+        let ctx = query_ctx.ok_or_else(|| Self::missing_caller_error(catalog))?;
         match self
             .permission_checker
             .as_ref()
@@ -388,6 +400,9 @@ impl EntityGraphProviderImpl {
         catalog: &str,
         query_ctx: Option<&QueryContext>,
     ) -> Result<(Vec<EntitySource>, Vec<TraceSource>), BoxedError> {
+        if self.permission_checker.is_some() && query_ctx.is_none() {
+            return Err(Self::missing_caller_error(catalog));
+        }
         let Some(catalog_manager) = self.catalog_manager.upgrade() else {
             return Ok((vec![], vec![]));
         };
@@ -399,12 +414,14 @@ impl EntityGraphProviderImpl {
         // A target-blind checker (e.g. the default mode-based one) answers the
         // same for every table: ask once up front instead of per table.
         let per_table_auth = match self.permission_checker.as_ref() {
-            Some(checker) if query_ctx.is_some() => {
+            Some(checker) => {
                 if checker.uses_table_targets() {
                     true
-                } else if self
-                    .authorize_sources(query_ctx, PermissionTableTargets::resolved(vec![]))?
-                {
+                } else if self.authorize_sources(
+                    catalog,
+                    query_ctx,
+                    PermissionTableTargets::resolved(vec![]),
+                )? {
                     false
                 } else {
                     debug!(
@@ -414,7 +431,7 @@ impl EntityGraphProviderImpl {
                     return Ok((vec![], vec![]));
                 }
             }
-            _ => false,
+            None => false,
         };
 
         let mut declarations = vec![];
@@ -441,6 +458,7 @@ impl EntityGraphProviderImpl {
                 if per_table_auth
                     && (is_trace || !table_declarations.is_empty())
                     && !self.authorize_sources(
+                        catalog,
                         query_ctx,
                         PermissionTableTargets::resolved(vec![
                             PermissionTableTarget::new(catalog, &schema, &table_info.name)
@@ -618,6 +636,7 @@ impl EntityGraphProviderImpl {
         };
         let table_info = table.table_info();
         if !self.authorize_sources(
+            catalog,
             query_ctx,
             PermissionTableTargets::resolved(vec![
                 PermissionTableTarget::new(
@@ -827,6 +846,123 @@ mod tests {
                     auth::PermissionResp::Allow
                 },
             )
+        }
+    }
+
+    #[tokio::test]
+    async fn test_entity_graph_missing_caller() {
+        use common_meta::kv_backend::memory::MemoryKvBackend;
+        use datafusion::prelude::SessionContext;
+        use datatypes::vectors::{StringVector, TimestampMillisecondVector, VectorRef};
+        use table::table::adapter::DfTableProviderAdapter;
+
+        let info = table_info(
+            &["service_name", "host"],
+            &[
+                ("greptime.semantic.entity.service.id", "service_name"),
+                // The runs_on rule links a service instance to its host.
+                (
+                    "greptime.semantic.entity.service.instance.id",
+                    "service_name",
+                ),
+                ("greptime.semantic.entity.host.id", "host"),
+            ],
+        );
+        let batch = common_recordbatch::RecordBatch::new(
+            info.meta.schema.clone(),
+            vec![
+                Arc::new(TimestampMillisecondVector::from_vec(vec![
+                    common_time::util::current_time_millis(),
+                ])) as VectorRef,
+                Arc::new(StringVector::from(vec!["svc-a"])),
+                Arc::new(StringVector::from(vec!["host-a"])),
+            ],
+        )
+        .unwrap();
+        let source = table::test_util::MemTable::table("t1", batch);
+        let table = Arc::new(table::Table::new(
+            Arc::new(info),
+            table::metadata::FilterPushDownType::Unsupported,
+            source.data_source(),
+        ));
+        let catalog: Arc<dyn CatalogManager> =
+            catalog::memory::MemoryCatalogManager::new_with_table(table);
+        let engine = query::QueryEngineFactory::new(
+            catalog.clone(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            query::options::QueryOptions::default(),
+        )
+        .query_engine();
+        let checker: PermissionCheckerRef = Arc::new(DenyPhysicalTables);
+        assert!(checker.uses_table_targets());
+        let provider = EntityGraphProviderImpl::new(engine.clone(), Arc::downgrade(&catalog), None);
+        for (stream, column) in [
+            (
+                provider
+                    .scan_entities(DEFAULT_CATALOG_NAME, ScanRequest::default(), None)
+                    .await,
+                "entity_id",
+            ),
+            (
+                provider
+                    .scan_relationships(DEFAULT_CATALOG_NAME, ScanRequest::default(), None)
+                    .await,
+                "src_id",
+            ),
+        ] {
+            let batches = common_recordbatch::util::collect_batches(stream.unwrap().unwrap())
+                .await
+                .unwrap();
+            assert!(
+                batches.iter().any(|batch| {
+                    let ids = batch.column_by_name(column).unwrap();
+                    (0..batch.num_rows()).any(|i| {
+                        datatypes::arrow_array::string_array_value_at_index(ids, i) == Some("svc-a")
+                    })
+                }),
+                "{column}"
+            );
+        }
+
+        let backend = Arc::new(MemoryKvBackend::default());
+        let registry = cache::build_datanode_layered_cache_registry(backend.clone());
+        let manager = catalog::kvbackend::KvBackendCatalogManagerBuilder::new(
+            Arc::new(catalog::information_schema::NoopInformationExtension),
+            backend,
+            Arc::new(registry),
+        )
+        .build();
+        manager.set_entity_graph_provider(Arc::new(EntityGraphProviderImpl::new(
+            engine,
+            Arc::downgrade(&catalog),
+            Some(checker),
+        )));
+        for name in ["semantic_entities", "semantic_relationships"] {
+            let table = manager
+                .table(
+                    DEFAULT_CATALOG_NAME,
+                    DEFAULT_PRIVATE_SCHEMA_NAME,
+                    name,
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let err = SessionContext::new()
+                .read_table(Arc::new(DfTableProviderAdapter::new(table)))
+                .unwrap()
+                .collect()
+                .await
+                .unwrap_err();
+            assert_eq!(
+                common_query::error::datafusion_status_code::<crate::error::Error>(&err, None),
+                StatusCode::AccessDenied,
+                "{name}: {err}"
+            );
         }
     }
 

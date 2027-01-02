@@ -28,9 +28,11 @@ use datafusion::error::DataFusionError;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::ExecutionPlan;
 use datatypes::schema::SchemaRef;
+use store_api::cache_inspect::{CacheEntry, SstCacheEntry};
+use store_api::compaction_progress::CompactionProgressEntry;
 use store_api::compaction_task::CompactionTaskEntry;
 use store_api::region_info::RegionInfoEntry;
-use store_api::sst_entry::{ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
+use store_api::sst_entry::{IndexMetaEntry, ManifestSstEntry, StorageSstEntry};
 use store_api::storage::ScanRequest;
 
 use crate::error::Error;
@@ -100,8 +102,14 @@ pub struct DatanodeInspectRequest {
 /// The kind of the datanode inspect request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DatanodeInspectKind {
+    /// Local cache budgets.
+    Caches,
+    /// File-cache residency of visible SSTs.
+    SstCache,
     /// Live compaction cycles.
     CompactionTasks,
+    /// Layout progress of the compaction time windows.
+    CompactionProgress,
     /// List SST entries recorded in manifest
     SstManifest,
     /// List SST entries discovered in storage layer
@@ -116,10 +124,15 @@ impl DatanodeInspectRequest {
     /// Builds a logical plan for the datanode inspect request.
     pub fn build_plan(self) -> std::result::Result<LogicalPlan, DataFusionError> {
         match self.kind {
+            DatanodeInspectKind::Caches => CacheEntry::build_plan(self.scan),
+            DatanodeInspectKind::SstCache => SstCacheEntry::build_plan(self.scan),
             DatanodeInspectKind::CompactionTasks => CompactionTaskEntry::build_plan(self.scan),
+            DatanodeInspectKind::CompactionProgress => {
+                CompactionProgressEntry::build_plan(self.scan)
+            }
             DatanodeInspectKind::SstManifest => ManifestSstEntry::build_plan(self.scan),
             DatanodeInspectKind::SstStorage => StorageSstEntry::build_plan(self.scan),
-            DatanodeInspectKind::SstIndexMeta => PuffinIndexMetaEntry::build_plan(self.scan),
+            DatanodeInspectKind::SstIndexMeta => IndexMetaEntry::build_plan(self.scan),
             DatanodeInspectKind::RegionInfo => RegionInfoEntry::build_plan(self.scan),
         }
     }

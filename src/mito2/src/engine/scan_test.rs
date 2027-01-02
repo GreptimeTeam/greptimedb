@@ -61,7 +61,8 @@ use store_api::region_request::{
 };
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use store_api::storage::{
-    FileId, RegionId, ScanReadPolicy, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
+    FileId, JsonKeyProjection, RegionId, ScanReadPolicy, ScanRequest, TimeSeriesDistribution,
+    TimeSeriesRowSelector,
 };
 use table::table::scan::RegionScanExec;
 
@@ -80,6 +81,38 @@ use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_series_index_request, reopen_region,
     sparse_metric_create_request,
 };
+
+#[tokio::test]
+async fn test_scan_replica_requirement() -> WhateverResult<()> {
+    use common_error::ext::RetryHint;
+    use store_api::region_engine::RegionRole;
+    use store_api::storage::ReplicaRequirement;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1024, 0);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("flat")),
+        )
+        .await?;
+    let request = ScanRequest {
+        replica_requirement: ReplicaRequirement::Leader,
+        ..Default::default()
+    };
+    let scan = engine.scan_region(region_id, request.clone())?;
+    engine.set_region_role(region_id, RegionRole::Follower)?;
+    // Demotion affects new snapshots only.
+    scan.scanner().await?;
+    engine.scan_region(region_id, ScanRequest::default())?;
+    let Err(err) = engine.scan_region(region_id, request) else {
+        panic!("follower accepted a leader scan");
+    };
+    assert_eq!(err.status_code(), StatusCode::RegionNotReady);
+    assert_eq!(err.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+    Ok(())
+}
 
 #[tokio::test]
 async fn test_sparse_upsert_after_adding_nullable_tag() -> WhateverResult<()> {
@@ -549,6 +582,194 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
     Ok(())
 }
 
+/// The series index cache only omits a row a published index already covers.
+///
+/// The first flush writes the actual sample range, the second widens that row to the whole
+/// coverage bucket, and the third writes no index at all because the published one covers it.
+/// Every row stays visible, which is the invariant the cache exists to preserve.
+#[tokio::test]
+async fn test_narthex_series_cache_skips_covered_rows() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    // The cache is off by default, so a case that exercises it turns it on.
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_series_index_cache_size: ReadableSize::mb(128),
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1024, 0);
+    let mut create = sparse_metric_create_request("narthex");
+    // A window is cached only while TTL reclamation cannot reach it.
+    create.options.insert("ttl".into(), "1d".into());
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await?;
+    let region = engine.find_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    // Start of the current hour keeps every sample in one coverage bucket.
+    let now = common_time::util::current_time_millis();
+    let base = now.div_euclid(3_600_000) * 3_600_000;
+    for offset in [1_000, 2_000, 3_000] {
+        engine
+            .handle_request(
+                id,
+                test_util::sparse_metric_put(key.clone(), base + offset, Some(1.0)),
+            )
+            .await?;
+        test_util::flush_region(&engine, id, None).await;
+    }
+
+    let version = region.version();
+    // Every flush wrote samples; only the first two wrote an index.
+    assert_eq!(version.ssts.levels()[0].files.len(), 3);
+    assert_eq!(version.ssts.series_indexes().len(), 2);
+    let bucket = base.div_euclid(6 * 3_600_000) * 6 * 3_600_000;
+    let covered = version
+        .ssts
+        .series_indexes()
+        .values()
+        .find(|file| file.meta_ref().num_series == 1 && file.time_range().0.value() == bucket)
+        .expect("the second flush covers the whole bucket");
+    assert_eq!(
+        covered.time_range().1,
+        Timestamp::new_millisecond(bucket + 6 * 3_600_000 - 1)
+    );
+
+    let rows = RecordBatches::try_collect(engine.scan_to_stream(id, ScanRequest::default()).await?)
+        .await?;
+    assert_eq!(3, rows.iter().map(|b| b.num_rows()).sum::<usize>());
+    engine.stop().await?;
+    Ok(())
+}
+
+/// A sample in the last index granularity of a bucket still covers the whole bucket.
+///
+/// The index stores bounds at 60 s granularity, so such a sample stores the bucket end as its
+/// upper bound. Treating that bound as "outside the bucket" would leave every series that ends
+/// near a bucket boundary on tight rows forever.
+#[tokio::test]
+async fn test_narthex_series_cache_covers_the_end_of_a_bucket() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    // The cache is off by default, so a case that exercises it turns it on.
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_series_index_cache_size: ReadableSize::mb(128),
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1024, 0);
+    let mut create = sparse_metric_create_request("narthex");
+    create.options.insert("ttl".into(), "1d".into());
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await?;
+    let region = engine.find_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    let now = common_time::util::current_time_millis();
+    let bucket = now.div_euclid(6 * 3_600_000) * 6 * 3_600_000;
+    let last = bucket + 6 * 3_600_000 - 1;
+    for ts in [last - 2, last - 1, last] {
+        engine
+            .handle_request(id, test_util::sparse_metric_put(key.clone(), ts, Some(1.0)))
+            .await?;
+        test_util::flush_region(&engine, id, None).await;
+    }
+
+    let version = region.version();
+    assert_eq!(version.ssts.levels()[0].files.len(), 3);
+    assert_eq!(version.ssts.series_indexes().len(), 2);
+    let covered = version
+        .ssts
+        .series_indexes()
+        .values()
+        .find(|file| file.time_range().0.value() == bucket)
+        .expect("the second flush covers the whole bucket");
+    assert_eq!(
+        covered.time_range().1,
+        Timestamp::new_millisecond(bucket + 6 * 3_600_000 - 1)
+    );
+
+    let rows = RecordBatches::try_collect(engine.scan_to_stream(id, ScanRequest::default()).await?)
+        .await?;
+    assert_eq!(3, rows.iter().map(|b| b.num_rows()).sum::<usize>());
+    engine.stop().await?;
+    Ok(())
+}
+
+/// A covering row stands for the whole bucket, so a narrow query still finds a later write.
+///
+/// The second flush widens the series row from its own sample range to the bucket, and the third
+/// only writes samples. Reading `[05:00, 05:02)` of the same bucket after a restart therefore
+/// succeeds only while the persisted row, not just the file, spans the bucket: with a full-range
+/// scan the reader would skip the per-series pruning that this asserts.
+#[tokio::test]
+async fn test_narthex_covering_row_serves_a_narrow_query_after_reopen() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    // The cache is off by default, so a case that exercises it turns it on.
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_series_index_cache_size: ReadableSize::mb(128),
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1024, 0);
+    let mut request = sparse_metric_create_request("narthex");
+    let table_dir = request.table_dir.clone();
+    // A window is cached only while TTL reclamation cannot reach it.
+    request.options.insert("ttl".into(), "1d".into());
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await?;
+    let region = engine.find_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+
+    let now = common_time::util::current_time_millis();
+    let base = now.div_euclid(6 * 3_600_000) * 6 * 3_600_000;
+    let narrow = base + 5 * 3_600_000;
+    for (offset, value) in [
+        (60_000, 1.0),
+        (3_660_000, 2.0),
+        (5 * 3_600_000 + 1_000, 3.0),
+    ] {
+        engine
+            .handle_request(
+                id,
+                test_util::sparse_metric_put(key.clone(), base + offset, Some(value)),
+            )
+            .await?;
+        test_util::flush_region(&engine, id, None).await;
+    }
+
+    let version = region.version();
+    assert_eq!(version.ssts.levels()[0].files.len(), 3);
+    assert_eq!(version.ssts.series_indexes().len(), 2);
+
+    reopen_region(&engine, id, table_dir, true, HashMap::new()).await;
+    let batches = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(
+                id,
+                ScanRequest {
+                    filters: vec![
+                        col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(narrow), None))),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await?,
+    )
+    .await?;
+    assert_eq!(
+        1,
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>()
+    );
+    let output = batches.pretty_print()?;
+    assert!(output.contains("api"), "{output}");
+    assert!(output.contains("3.0"), "{output}");
+    engine.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
     let mut env = TestEnv::new().await;
@@ -671,7 +892,7 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         region.access_layer.object_store().clone(),
         file.clone(),
         &region_dir,
-        crate::cache::columnar::MetadataCache::maintenance(engine.cache_manager().write_cache()),
+        crate::cache::columnar::NarthexCache::maintenance(engine.cache_manager().write_cache()),
     )
     .await;
     let error = result
@@ -1715,6 +1936,104 @@ async fn test_json2_mixed_subject_compaction_preserves_values() -> WhateverResul
             vec![json!("first"), json!(null), json!("last"), json!("42")],
             cids
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_json_key_projection_memtable_and_sst() -> WhateverResult<()> {
+    let mut request = CreateRequestBuilder::new()
+        .field_datatype(ConcreteDataType::json2(JsonNativeType::object()))
+        .insert_option("append_mode", "true")
+        .insert_option("memtable.type", "bulk")
+        .build();
+    let settings = JsonSettings::try_new(vec![], Some(1))?;
+    request.column_metadatas[1]
+        .column_schema
+        .with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            settings,
+        ))));
+    let schema = test_util::rows_schema(&request);
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1031, 0);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await?;
+
+    let docs = [
+        json!({"agent.id": "A", "keys": "user", "paths": {"a": {"x":1, "y":null}}, "paths.a":{"literal":1}, "z": null}),
+        json!({"agent.id": "B", "nested": {"b": true}}),
+    ];
+    for (i, doc) in docs.iter().enumerate() {
+        if i == 1 {
+            test_util::flush_region(&engine, region_id, None).await;
+        }
+        test_util::put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: vec![row(vec![
+                    ValueData::StringValue("tag".to_string()),
+                    ValueData::JsonValue(encode_json_value(JsonValue::from(doc.clone()))),
+                    ValueData::TimestampMillisecondValue(i as i64),
+                ])],
+            },
+        )
+        .await;
+        for (path, names) in [
+            (vec![], Some(vec!["agent.id", "keys"])),
+            (vec![], None),
+            (vec![], Some(vec![])),
+            (vec!["paths", "a"], Some(vec!["agent.id"])),
+            (vec!["paths.a"], Some(vec!["agent.id"])),
+            (vec!["nested"], Some(vec!["agent.id"])),
+            (vec![], Some(vec!["agent.id"])),
+        ] {
+            let mut scan = ScanRequest {
+                projection: Some(vec![1]),
+                ..Default::default()
+            };
+            if let Some(names) = &names {
+                scan.json_key_projections.insert(
+                    "field_0".into(),
+                    JsonKeyProjection {
+                        path: path.iter().map(|s| s.to_string()).collect(),
+                        strings: names.iter().map(|s| s.to_string()).collect(),
+                    },
+                );
+            }
+            let scanner = engine.scanner(region_id, scan).await?;
+            let batches = RecordBatches::try_collect(scanner.scan().await?).await?;
+            let mut actual = Vec::new();
+            for batch in batches.iter() {
+                let array = batch.column(0);
+                for j in 0..batch.num_rows() {
+                    actual.push(JsonArray::from(array).try_get_value(j)?);
+                }
+            }
+            let expected = docs[..=i]
+                .iter()
+                .map(|doc| {
+                    let Some(names) = &names else {
+                        return doc.clone();
+                    };
+                    let selected = path.iter().fold(doc, |v, &segment| &v[segment]);
+                    let mut result =
+                        json!({"keys": selected.as_object().map(|obj| obj.keys().collect::<Vec<_>>())});
+                    for &name in names {
+                        result["paths"][name] = doc[name].clone();
+                    }
+                    result
+                })
+                .collect::<Vec<_>>();
+            // Append scans can return the memtable and SST in either order.
+            assert_eq!(actual.len(), expected.len());
+            for value in expected {
+                assert!(actual.contains(&value), "missing {value} in {actual:?}");
+            }
+        }
     }
     Ok(())
 }
@@ -3015,6 +3334,67 @@ async fn test_series_scan_flat_small_permits() {
     }
 }
 
+#[rstest::rstest]
+#[case(true)]
+#[case(false)]
+#[tokio::test]
+async fn test_range_cache_bypasses_zoned_timestamp_literals(#[case] utc_first: bool) {
+    use datafusion_expr::Expr;
+    use datafusion_expr::expr::Cast;
+
+    let mut env = TestEnv::new().await;
+    let mut config = MitoConfig {
+        range_result_cache_size: ReadableSize::mb(64),
+        prefilter_result_cache_size: ReadableSize(0),
+        ..Default::default()
+    };
+    config.index.result_cache_size = ReadableSize(0);
+    let engine = env.create_engine(config).await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new()
+        .field_datatype(ConcreteDataType::date_datatype())
+        .build();
+    let rows = Rows {
+        schema: test_util::rows_schema(&create),
+        rows: vec![row(vec![
+            ValueData::StringValue("a".to_string()),
+            ValueData::DateValue(-1),
+            ValueData::TimestampMillisecondValue(0),
+        ])],
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    test_util::put_rows(&engine, region_id, rows).await;
+    test_util::flush_region(&engine, region_id, None).await;
+
+    // Epoch zero is 1969-12-31 in Los Angeles but 1970-01-01 in UTC.
+    // DataFusion considers the two timestamp literals equal.
+    for utc in [utc_first, !utc_first] {
+        let zone = if utc { "UTC" } else { "America/Los_Angeles" };
+        let timestamp = lit(ScalarValue::TimestampSecond(Some(0), Some(zone.into())));
+        let lower = Expr::Cast(Cast::new(Box::new(timestamp), DataType::Date32));
+        let request = ScanRequest {
+            filters: vec![
+                col("tag_0").eq(lit("a")),
+                col("field_0").between(lower, lit(ScalarValue::Date32(Some(0)))),
+            ],
+            ..Default::default()
+        };
+        let batches =
+            RecordBatches::try_collect(engine.scan_to_stream(region_id, request).await.unwrap())
+                .await
+                .unwrap();
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            usize::from(!utc),
+            "{zone}"
+        );
+    }
+    engine.stop().await.unwrap();
+}
+
 /// Regression test: `ts = a OR ts = b` extracts to a `TimestampRange` that
 /// `GenericRange::or` widens into `[min(a, b), max(a, b) + 1)`. Two such
 /// predicates with different `a` values can both extract to ranges that cover
@@ -3948,6 +4328,85 @@ fn build_bulk_insert_request(
 }
 
 #[tokio::test]
+async fn test_drop_bulk_scan_resumes_stalled_write_after_flush() {
+    use tokio::time::timeout;
+
+    use crate::engine::listener::StallListener;
+
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(StallListener::default());
+    let config = MitoConfig {
+        num_workers: 1,
+        global_write_buffer_size: ReadableSize::kb(64),
+        global_write_buffer_reject_size: ReadableSize::mb(16),
+        ..Default::default()
+    };
+    let stall_threshold = config.global_write_buffer_size.as_bytes() as usize;
+    let engine = env
+        .create_engine_with(config, None, Some(listener.clone()), None)
+        .await;
+    let src = RegionId::new(1, 1);
+    let dst = RegionId::new(2, 1);
+    let source = CreateRequestBuilder::new()
+        .insert_option("memtable.type", "bulk")
+        .build();
+    let target = CreateRequestBuilder::new().table_dir("dst/").build();
+    let rows = Rows {
+        schema: test_util::rows_schema(&target),
+        rows: test_util::build_rows(0, 1),
+    };
+    for (id, request) in [(src, source), (dst, target)] {
+        engine
+            .handle_request(id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+    }
+
+    // Keep the first part small so only the second write crosses the stall threshold.
+    const ROWS: usize = 32_768;
+    for range in [0..128, 128..ROWS] {
+        let bulk = build_bulk_insert_request(src, range.start, range.end);
+        engine
+            .handle_request(src, RegionRequest::BulkInserts(bulk))
+            .await
+            .unwrap();
+    }
+    let mut scan = engine
+        .scan_to_stream(src, ScanRequest::default())
+        .await
+        .unwrap();
+    let first_rows = scan.try_next().await.unwrap().unwrap().num_rows();
+    assert!(first_rows < ROWS);
+
+    // Finish the flush before submitting the write so its notification cannot resume it.
+    test_util::flush_region(&engine, src, None).await;
+    let workers = &engine.inner.workers;
+    let retained = workers.write_buffer_usage();
+    assert!(
+        retained >= stall_threshold,
+        "scan retained only {retained} bytes"
+    );
+
+    let write = test_util::put_rows(&engine, dst, rows);
+    tokio::pin!(write);
+    let limit = Duration::from_secs(10);
+    tokio::select! {
+        _ = &mut write => panic!("write completed while the scan held the flushed data"),
+        result = timeout(limit, listener.wait()) => result.expect("write did not stall"),
+    }
+
+    drop(scan);
+    timeout(limit, write)
+        .await
+        .expect("dropping the scan did not resume the write");
+    let remaining = workers.write_buffer_usage();
+    assert!(
+        remaining < stall_threshold,
+        "{remaining} bytes still charged after dropping the scan"
+    );
+}
+
+#[tokio::test]
 async fn test_bulk_skip_wal_recovery() {
     check_bulk_skip_wal_recovery(false, false, false).await;
     check_bulk_skip_wal_recovery(false, true, false).await;
@@ -4620,7 +5079,7 @@ async fn test_compaction_output_non_preserve_not_laundered_from_legacy_input(
     } else {
         7
     };
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(Some(7), manifest.committed_sequence);
     assert_eq!(
         if flush_after_edit { 10 } else { 6 },
@@ -5483,12 +5942,12 @@ async fn check_bulk_once_scan_leaves_range_and_page_caches_untouched(
         assert!(!matches!(scanner, Scanner::Unordered(_)));
         let stream = scanner.scan().await.unwrap();
         let batches = RecordBatches::try_collect(stream).await.unwrap();
-        let pages = cache.parquet_page_cache().unwrap();
+        let pages = cache.sst_page_cache().unwrap();
         (
             batches.pretty_print().unwrap(),
             cache.range_result_cache().unwrap().generation(),
             pages
-                .known_file_size(file_id, std::slice::from_ref(&first_page))
+                .known_parquet_file_size(file_id, std::slice::from_ref(&first_page))
                 .await
                 .is_some(),
         )
@@ -5503,8 +5962,11 @@ async fn check_bulk_once_scan_leaves_range_and_page_caches_untouched(
     assert_eq!(rows, bulk_rows);
 }
 
+#[rstest::rstest]
 #[tokio::test]
-async fn test_single_source_ranges_preserve_batches() {
+async fn test_single_source_ranges_preserve_batches(
+    #[values("last_row", "last_non_null")] merge_mode: &str,
+) {
     for (file_count, row_group_size) in [(1, 64), (1, 16), (2, 16)] {
         let mut env = TestEnv::new().await;
         let engine = env
@@ -5516,6 +5978,7 @@ async fn test_single_source_ranges_preserve_batches() {
         let region_id = RegionId::new(1, 1);
         let request = CreateRequestBuilder::new()
             .insert_option("memtable.type", "bulk")
+            .insert_option("merge_mode", merge_mode)
             .insert_option("max_row_group_row_count", &row_group_size.to_string())
             .build();
         let schema = test_util::rows_schema(&request);
@@ -5751,361 +6214,6 @@ async fn test_reset_state_discards_dynamic_field_pruning() {
         }
         values.sort_by(f64::total_cmp);
         assert_eq!(vec![1.0, 2.0, 3.0, 4.0, 5.0], values);
-    }
-}
-
-/// A default-cached legacy series scan accepts a dynamic hint before cache admission,
-/// applies dynamic prefilter pruning, and rejects late hints after a static commitment.
-#[tokio::test]
-async fn test_series_scan_dynamic_install_bypasses_cache_and_reset_restores_static() {
-    let mut env = TestEnv::with_prefix("test_series_scan_dynamic_install_bypasses_cache").await;
-    let engine = env
-        .create_engine(MitoConfig {
-            default_flat_format: true,
-            ..Default::default()
-        })
-        .await;
-    let region_id = RegionId::new(1, 1);
-    let request = CreateRequestBuilder::new()
-        .insert_option("max_row_group_row_count", "2")
-        .build();
-    let column_schemas = test_util::rows_schema(&request);
-    engine
-        .handle_request(region_id, RegionRequest::Create(request))
-        .await
-        .unwrap();
-    test_util::put_rows(
-        &engine,
-        region_id,
-        Rows {
-            schema: column_schemas,
-            rows: test_util::build_rows(0, 6),
-        },
-    )
-    .await;
-    test_util::flush_region(&engine, region_id, None).await;
-
-    let scanner = engine
-        .scanner(
-            region_id,
-            ScanRequest {
-                filters: vec![col("tag_0").gt_eq(lit("0"))],
-                distribution: Some(TimeSeriesDistribution::PerSeries),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let Scanner::Series(mut scanner) = scanner else {
-        panic!("expected series scan");
-    };
-    assert_eq!("legacy", scanner.mode());
-    let field = Arc::new(Column::new("field_0", 1));
-    let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
-        vec![field.clone()],
-        physical_lit(true),
-    ));
-    assert_eq!(
-        vec![true],
-        scanner.add_dyn_filter_to_predicate(vec![dynamic.clone()])
-    );
-    dynamic
-        .update(Arc::new(BinaryExpr::new(
-            field.clone(),
-            Operator::Gt,
-            physical_lit(2.0_f64),
-        )))
-        .unwrap();
-    let ctx = store_api::region_engine::QueryScanContext::default();
-    let batches = scanner
-        .scan_partition(&ctx, &ExecutionPlanMetricsSet::default(), 0)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(vec![3.0, 4.0, 5.0], scan_field_values(&batches));
-    assert_eq!(
-        (0, 0),
-        scanner.range_cache_counts_for_test(),
-        "dynamic execution must bypass the static range cache"
-    );
-
-    scanner.reset_state();
-    dynamic.update(physical_lit(false)).unwrap();
-    let batches = scanner
-        .scan_partition(&ctx, &ExecutionPlanMetricsSet::default(), 0)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let mut values = scan_field_values(&batches);
-    values.sort_by(f64::total_cmp);
-    assert_eq!(vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0], values);
-
-    let late = Arc::new(DynamicFilterPhysicalExpr::new(
-        vec![field],
-        physical_lit(true),
-    ));
-    assert_eq!(vec![false], scanner.add_dyn_filter_to_predicate(vec![late]));
-    assert!(
-        scanner
-            .input()
-            .predicate_group()
-            .predicate()
-            .unwrap()
-            .dyn_filters()
-            .is_empty()
-    );
-}
-
-/// A scanner reset replaces its pruner, and hence its dynamic inverted applier.
-#[tokio::test]
-async fn test_dynamic_index_reset_pruner_wiring() {
-    for append_mode in [false, true] {
-        let mut env = TestEnv::with_prefix(if append_mode {
-            "dynamic_reset_unordered"
-        } else {
-            "dynamic_reset_seq"
-        })
-        .await;
-        let engine = env.create_engine(MitoConfig::default()).await;
-        let region_id = RegionId::new(1, u32::from(append_mode) + 990);
-        let request = CreateRequestBuilder::new()
-            .all_not_null(true)
-            .insert_option("append_mode", &append_mode.to_string())
-            .insert_option("index.inverted_index.segment_row_count", "1")
-            .build_with_index();
-        let schema = test_util::rows_schema(&request);
-        engine
-            .handle_request(region_id, RegionRequest::Create(request))
-            .await
-            .unwrap();
-        test_util::put_rows(
-            &engine,
-            region_id,
-            Rows {
-                schema,
-                rows: test_util::build_rows(0, 10),
-            },
-        )
-        .await;
-        test_util::flush_region(&engine, region_id, None).await;
-        let mut scanner: Box<dyn RegionScanner> = match engine
-            .scanner(region_id, ScanRequest::default())
-            .await
-            .unwrap()
-        {
-            Scanner::Seq(scanner) => Box::new(scanner),
-            Scanner::Unordered(scanner) => Box::new(scanner),
-            Scanner::Series(_) => panic!("unexpected series scanner"),
-        };
-        let make_filter = |value: &'static str| {
-            let column = Arc::new(Column::new("tag_0", 0));
-            Arc::new(DynamicFilterPhysicalExpr::new(
-                vec![column.clone()],
-                Arc::new(BinaryExpr::new(column, Operator::Eq, physical_lit(value))),
-            ))
-        };
-        let a = make_filter("1");
-        assert_eq!(
-            vec![true],
-            scanner.add_dyn_filter_to_predicate(vec![a.clone()])
-        );
-        let run = |scanner: &dyn RegionScanner| {
-            scanner
-                .scan_partition(&Default::default(), &ExecutionPlanMetricsSet::default(), 0)
-                .unwrap()
-        };
-        let first = run(scanner.as_ref()).try_collect::<Vec<_>>().await.unwrap();
-        let values = |batches: &[common_recordbatch::RecordBatch]| {
-            batches
-                .iter()
-                .flat_map(|batch| {
-                    let tags = batch.column_by_name("tag_0").unwrap();
-                    (0..batch.num_rows()).map(move |row| {
-                        datatypes::arrow_array::string_array_value_at_index(tags, row)
-                            .unwrap()
-                            .to_string()
-                    })
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(vec!["1"], values(&first));
-        scanner.reset_state();
-        let b = make_filter("2");
-        use datafusion::physical_plan::PhysicalExpr;
-        assert_eq!(a.snapshot_generation(), b.snapshot_generation());
-        assert_eq!(vec![true], scanner.add_dyn_filter_to_predicate(vec![b]));
-        let second = run(scanner.as_ref()).try_collect::<Vec<_>>().await.unwrap();
-        assert_eq!(vec!["2"], values(&second));
-    }
-}
-
-/// A dynamic reset clears filters shared by reused memtable ranges. A mixed execution
-/// still reads its static SST and memtable rows, then a disjoint hint prunes the captured
-/// memtable parts; a memtable-only scan takes the same path without retirement.
-#[tokio::test]
-async fn test_series_scan_dynamic_reset_clears_reused_memtable_predicate() {
-    for memtable_only in [false, true] {
-        let mut env = TestEnv::with_prefix(if memtable_only {
-            "test_series_scan_dynamic_reset_memtable_only"
-        } else {
-            "test_series_scan_dynamic_reset_memtable"
-        })
-        .await;
-        let engine = env
-            .create_engine(MitoConfig {
-                default_flat_format: true,
-                ..Default::default()
-            })
-            .await;
-        let region_id = RegionId::new(1, u32::from(memtable_only) + 2);
-        let request = CreateRequestBuilder::new()
-            .insert_option("memtable.type", "bulk")
-            .insert_option("memtable.bulk.merge_threshold", "16")
-            .insert_option("memtable.bulk.encode_bytes_threshold", "1")
-            .build();
-        let schema = test_util::rows_schema(&request);
-        engine
-            .handle_request(region_id, RegionRequest::Create(request))
-            .await
-            .unwrap();
-        if !memtable_only {
-            test_util::put_rows(
-                &engine,
-                region_id,
-                Rows {
-                    schema: schema.clone(),
-                    rows: test_util::build_rows(0, 3),
-                },
-            )
-            .await;
-            test_util::flush_region(&engine, region_id, None).await;
-        }
-        for i in (if memtable_only { 0 } else { 3 })..6 {
-            test_util::put_rows(
-                &engine,
-                region_id,
-                Rows {
-                    schema: schema.clone(),
-                    rows: test_util::build_rows(i, i + 1),
-                },
-            )
-            .await;
-        }
-
-        let scanner = engine
-            .scanner(
-                region_id,
-                ScanRequest {
-                    filters: vec![col("tag_0").gt_eq(lit("0"))],
-                    distribution: Some(TimeSeriesDistribution::PerSeries),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let Scanner::Series(mut scanner) = scanner else {
-            panic!("expected series scan");
-        };
-        assert_eq!("legacy", scanner.mode());
-        assert_eq!(memtable_only, scanner.input().files.is_empty());
-        assert!(!scanner.input().memtables.is_empty());
-        assert_eq!(!memtable_only, scanner.input().scan_fingerprint().is_some());
-        let old_group = scanner.input().predicate_group().clone();
-        let tag = Arc::new(Column::new("tag_0", 0));
-        let field = Arc::new(Column::new("field_0", 1));
-        let first = Arc::new(DynamicFilterPhysicalExpr::new(
-            vec![tag.clone()],
-            physical_lit(true),
-        ));
-        assert_eq!(
-            vec![true],
-            scanner.add_dyn_filter_to_predicate(vec![first.clone()])
-        );
-        first
-            .update(Arc::new(BinaryExpr::new(
-                tag.clone(),
-                Operator::Eq,
-                physical_lit("9"),
-            )))
-            .unwrap();
-
-        scanner.reset_state();
-        assert!(
-            old_group.predicate().unwrap().dyn_filters().is_empty(),
-            "reused memtable ranges must not retain the previous dynamic filter"
-        );
-        if !memtable_only {
-            assert!(
-                !old_group.close_dynamic_install_for_cache(),
-                "the retired group must not admit a static range-cache key"
-            );
-        }
-
-        let ctx = store_api::region_engine::QueryScanContext::default();
-        let batches = scanner
-            .scan_partition(&ctx, &ExecutionPlanMetricsSet::default(), 0)
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        let mut values = scan_field_values(&batches);
-        values.sort_by(f64::total_cmp);
-        assert_eq!(vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0], values);
-
-        scanner.reset_state();
-        let tag_second = Arc::new(DynamicFilterPhysicalExpr::new(
-            vec![tag.clone()],
-            physical_lit(true),
-        ));
-        let field_second = Arc::new(DynamicFilterPhysicalExpr::new(
-            vec![field.clone()],
-            physical_lit(true),
-        ));
-        assert_eq!(
-            vec![true, true],
-            scanner.add_dyn_filter_to_predicate(vec![tag_second.clone(), field_second.clone(),])
-        );
-        tag_second
-            .update(Arc::new(BinaryExpr::new(
-                tag.clone(),
-                Operator::Eq,
-                physical_lit("4"),
-            )))
-            .unwrap();
-        field_second
-            .update(Arc::new(BinaryExpr::new(
-                field,
-                Operator::Eq,
-                physical_lit(4.0_f64),
-            )))
-            .unwrap();
-        let batches = scanner
-            .scan_partition(&ctx, &ExecutionPlanMetricsSet::default(), 0)
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        let mut values = scan_field_values(&batches);
-        values.sort_by(f64::total_cmp);
-        assert_eq!(
-            vec![4.0],
-            values,
-            "the next disjoint hint must prune reused memtable parts"
-        );
-        if !memtable_only {
-            assert!(
-                old_group.predicate().unwrap().dyn_filters().is_empty(),
-                "the retired SST pruner must not see the next hint"
-            );
-            let late = Arc::new(DynamicFilterPhysicalExpr::new(
-                vec![tag],
-                physical_lit(true),
-            ));
-            assert!(!old_group.add_dyn_filters(vec![late]));
-            assert!(old_group.predicate().unwrap().dyn_filters().is_empty());
-        }
     }
 }
 
@@ -7664,15 +7772,11 @@ async fn test_mito_raw_series_invalid_binding_before_legacy_read() {
         rows
     );
 
-    // A cacheable legacy series scan accepts dynamic hints before it commits to a static
-    // range-cache key. Accepted hints still disable native raw planning, and a plan built
-    // before the hint is caught at execute time. Files plus a tag filter make this scan able
-    // to admit a key.
+    // Runtime pruning wrappers are deliberately ineligible for native planning, and
+    // wrappers installed after planning must be caught at execute time.
     use datafusion::execution::TaskContext;
     use datafusion::physical_plan::ExecutionPlan;
-    test_util::flush_region(&engine, region_id, None).await;
     let dynamic_request = ScanRequest {
-        filters: vec![col("tag_0").in_list(vec![lit("0"), lit("1")], false)],
         distribution: Some(TimeSeriesDistribution::PerSeries),
         preserve_pk_dictionary_encoding: true,
         ..Default::default()
@@ -7709,8 +7813,7 @@ async fn test_mito_raw_series_invalid_binding_before_legacy_read() {
             .clone()
             .try_to_series_scan(before_source)
             .unwrap()
-            .is_none(),
-        "an accepted dynamic hint makes native raw planning ineligible"
+            .is_none()
     );
 
     let after = engine
@@ -7731,8 +7834,7 @@ async fn test_mito_raw_series_invalid_binding_before_legacy_read() {
     assert!(
         after_plan
             .execute(0, Arc::new(TaskContext::default()))
-            .is_err(),
-        "a raw plan must not execute after its dynamic hint is installed"
+            .is_err()
     );
 }
 
@@ -7882,4 +7984,179 @@ async fn test_time_windowed_seq_scan_keeps_files_with_disjoint_keys_together() {
     }
     // Rows come out in `(ts, primary key)` order without sorting them.
     assert_eq!(vec!["a", "b", "c"], keys);
+}
+
+#[tokio::test]
+async fn test_stage1_mid_stream_metrics_refresh_mito_dyn_filters_before_eof() {
+    use common_recordbatch::RecordBatchStream;
+    use common_recordbatch::adapter::{RecordBatchStreamAdapter, collect_plan_estimated_rows};
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::filter_pushdown::{
+        ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase, PushedDown,
+    };
+    use datafusion::physical_plan::projection::ProjectionExec;
+    use futures::StreamExt;
+
+    let mut env = TestEnv::with_prefix("test_stage1_mid_stream_dyn_filters").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let column_schemas = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    // Flush 3 SSTs in distinct 2-hour TWCS windows so sequential scan yields separate
+    // PartitionRange batches before EOF.
+    for (idx, key) in ["k1", "k2", "k3"].into_iter().enumerate() {
+        let start = idx * 7200;
+        let rows = Rows {
+            schema: column_schemas.clone(),
+            rows: test_util::build_rows_for_key(key, start, start + 2, idx * 10),
+        };
+        test_util::put_rows(&engine, region_id, rows).await;
+        test_util::flush_region(&engine, region_id, None).await;
+    }
+
+    // Exercise both DataFusion `handle_child_pushdown_result` and direct
+    // `RegionScanExec::add_dyn_filters_to_predicate`.
+    for use_pushdown_hook in [true, false] {
+        let scanner = engine
+            .handle_query(region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let region_scan =
+            Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap());
+        let field_col: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
+            Arc::new(Column::new("field_0", 1));
+        let dyn_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&field_col)],
+            physical_lit(true),
+        ));
+
+        let scan_plan: Arc<dyn ExecutionPlan> = if use_pushdown_hook {
+            let propagation = region_scan
+                .handle_child_pushdown_result(
+                    FilterPushdownPhase::Post,
+                    ChildPushdownResult {
+                        parent_filters: vec![ChildFilterPushdownResult {
+                            filter: dyn_filter.clone(),
+                            child_results: vec![PushedDown::No],
+                        }],
+                        self_filters: vec![],
+                    },
+                    &datafusion::config::ConfigOptions::default(),
+                )
+                .unwrap();
+            assert!(matches!(propagation.filters.as_slice(), [PushedDown::Yes]));
+            propagation.updated_node.unwrap()
+        } else {
+            assert_eq!(
+                region_scan.add_dyn_filters_to_predicate(vec![dyn_filter.clone()]),
+                vec![true]
+            );
+            region_scan
+        };
+
+        // Nest the Mito `RegionScanExec` under static parent operators (`ProjectionExec` ->
+        // static `FilterExec` with batch_size = 2) so batches stream incrementally without
+        // `FilterExec` coalescing all 3 SST ranges into one 8192-row batch.
+        let static_filter: Arc<dyn ExecutionPlan> = Arc::new(
+            FilterExec::try_new(
+                Arc::new(BinaryExpr::new(
+                    Arc::clone(&field_col),
+                    Operator::GtEq,
+                    physical_lit(0.0_f64),
+                )),
+                scan_plan,
+            )
+            .unwrap()
+            .with_batch_size(2)
+            .unwrap(),
+        );
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            ProjectionExec::try_new(
+                vec![(Arc::clone(&field_col), "field_0".to_string())],
+                static_filter,
+            )
+            .unwrap(),
+        );
+
+        let estimated = Arc::from(collect_plan_estimated_rows(plan.as_ref()));
+        let df_stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+        let mut adapter = RecordBatchStreamAdapter::try_new(df_stream).unwrap();
+        adapter.set_metrics2(Arc::clone(&plan));
+        adapter.set_estimated_rows(Some(estimated));
+
+        // 1. Poll the first batch and take a mid-stream Stage 1 snapshot while the dynamic
+        //    filter is still in its initial `empty` generation.
+        let first_batch = adapter.next().await.expect("first batch").unwrap();
+        assert!(first_batch.num_rows() > 0);
+        let first_snapshot = adapter.metrics().unwrap();
+        let first_scan_metric = first_snapshot
+            .plan_metrics
+            .iter()
+            .find(|m| m.plan_name == "RegionScanExec")
+            .expect("RegionScanExec metrics");
+        assert!(
+            first_scan_metric
+                .plan
+                .contains(r#""dyn_filters": ["DynamicFilter [ empty ]"]"#),
+            "expected initial empty dyn_filter in Mito compact scan plan, got: {}",
+            first_scan_metric.plan
+        );
+        let first_rows = first_scan_metric
+            .metrics
+            .iter()
+            .find_map(|(name, val)| (name == "output_rows").then_some(*val))
+            .unwrap_or(0);
+        assert!(first_rows >= first_batch.num_rows());
+
+        // 2. Tighten the dynamic filter after the first snapshot.
+        dyn_filter
+            .update(Arc::new(BinaryExpr::new(
+                Arc::clone(&field_col),
+                Operator::GtEq,
+                physical_lit(10.0_f64),
+            )))
+            .unwrap();
+
+        // 3. Poll the next batch and take the next Stage 1 snapshot BEFORE EOF (simulating a
+        //    parent LIMIT stopping polling before the scan reaches EOF).
+        let second_batch = adapter.next().await.expect("second batch").unwrap();
+        assert!(second_batch.num_rows() > 0);
+        let second_snapshot = adapter.metrics().unwrap();
+        let second_scan_metric = second_snapshot
+            .plan_metrics
+            .iter()
+            .find(|m| m.plan_name == "RegionScanExec")
+            .expect("RegionScanExec metrics");
+        assert!(
+            second_scan_metric
+                .plan
+                .contains(r#""dyn_filters": ["DynamicFilter [ field_0@1 >= 10 ]"]"#),
+            "expected tightened Mito dyn_filter before EOF (use_pushdown_hook={use_pushdown_hook}), got: {}",
+            second_scan_metric.plan
+        );
+        let second_rows = second_scan_metric
+            .metrics
+            .iter()
+            .find_map(|(name, val)| (name == "output_rows").then_some(*val))
+            .unwrap_or(0);
+        assert!(
+            second_rows > first_rows,
+            "expected refreshed live output_rows ({second_rows} > {first_rows})"
+        );
+
+        // Confirm the stream had not yet reached EOF when `second_snapshot` was taken,
+        // then drop early like a parent LIMIT.
+        assert!(
+            adapter.next().await.is_some(),
+            "stream must still have remaining data so second_snapshot was genuinely pre-EOF"
+        );
+        drop(adapter);
+    }
 }

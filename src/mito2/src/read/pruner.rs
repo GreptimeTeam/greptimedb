@@ -490,14 +490,6 @@ impl Pruner {
         }
     }
 
-    /// Returns this execution's dynamic applier for regression assertions.
-    #[cfg(test)]
-    pub(crate) fn dynamic_inverted_applier_for_test(
-        &self,
-    ) -> Option<&Arc<DynamicInvertedIndexApplier>> {
-        self.inner.dynamic_inverted_index_applier.as_ref()
-    }
-
     /// Adds reference counts for partition ranges that the caller will scan.
     ///
     /// The caller must keep these ranges consistent with the ranges passed to

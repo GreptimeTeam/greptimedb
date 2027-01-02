@@ -14,14 +14,17 @@
 
 //! A cache for files.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use common_base::readable_size::ReadableSize;
+use common_cache::metrics::{CacheSizeMetrics, CacheSizeRegistration};
 use common_runtime::Runtime;
 use common_telemetry::{debug, error, info, warn};
 use futures::io::{AsyncRead, AsyncWrite};
@@ -37,10 +40,8 @@ use store_api::storage::{FileId, RegionId};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 
 use crate::access_layer::TempFileCleaner;
-use crate::cache::cache_size::{
-    disk_cache_bytes_per_unit, disk_cache_metric_bytes, disk_cache_weight,
-};
-use crate::cache::preload::{EditPreloadPermit, PACED_PRELOAD_CHUNK};
+use crate::cache::cache_size::{disk_cache_bytes_per_unit, disk_cache_weight};
+use crate::cache::preload::{PACED_PRELOAD_CHUNK, PreloadObject, PreloadPermit};
 use crate::cache::{
     CachedSstMeta, FILE_TYPE, INDEX_TYPE, SstMetaPreparation, decode_sst_meta, prepare_sst_meta,
 };
@@ -50,14 +51,14 @@ use crate::metrics::{
     WRITE_CACHE_DOWNLOAD_ELAPSED,
 };
 use crate::region::opener::RegionLoadCacheTask;
-use crate::sst::parquet::helper::fetch_byte_ranges;
+use crate::sst::byte_range;
 use crate::sst::parquet::metadata::MetadataLoader;
 use crate::sst::parquet::reader::MetadataCacheMetrics;
 
 /// Subdirectory of cached files for write.
 ///
 /// This must contain three layers, corresponding to [`build_prometheus_metrics_layer`](object_store::layers::build_prometheus_metrics_layer).
-const FILE_DIR: &str = "cache/object/write/";
+pub(crate) const FILE_DIR: &str = "cache/object/write/";
 
 /// Default percentage for index (puffin) cache (20% of total capacity).
 pub(crate) const DEFAULT_INDEX_CACHE_PERCENT: u8 = 20;
@@ -88,6 +89,10 @@ struct FileCacheInner {
     puffin_index: FileCacheIndex,
     /// Downloads currently running, shared by every download path.
     downloads: Arc<Mutex<HashSet<IndexKey>>>,
+    /// Exact disk accounting, present only for a cache that owns its directory.
+    ledger: Option<Arc<dyn FileCacheLedger>>,
+    /// Whether the cache serves whole Parquet files only.
+    data_only: bool,
 }
 
 /// Keeps a download registered until it finishes or is cancelled.
@@ -111,16 +116,44 @@ struct DownloadRequest<'a> {
     remote_store: &'a ObjectStore,
     file_size: u64,
     concurrency: usize,
-    pace: Option<&'a EditPreloadPermit>,
+    pace: Option<&'a PreloadPermit>,
 }
 
-#[derive(Debug)]
 struct FileCacheIndex {
     cache: Cache<IndexKey, IndexValue>,
     bytes_per_unit: u64,
+    /// Publishers share the lock. Exclusive operations serialize with publication,
+    /// never with the download itself.
+    publication: tokio::sync::RwLock<()>,
+    /// Bytes the entries of this index hold, reported while the instance is alive.
+    bytes: Arc<AtomicU64>,
+    /// Withdraws this instance's contribution when it is dropped.
+    _metric: CacheSizeRegistration,
+}
+
+impl std::fmt::Debug for FileCacheIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileCacheIndex")
+            .field("entries", &self.cache.entry_count())
+            .field("bytes", &self.bytes.load(Ordering::Relaxed))
+            .field("bytes_per_unit", &self.bytes_per_unit)
+            .finish()
+    }
 }
 
 impl FileCacheIndex {
+    async fn invalidate_all(&self) {
+        crate::cache::invalidate_disk_cache(&self.cache, &self.publication).await;
+    }
+
+    fn stats(&self) -> common_cache::CacheStats {
+        common_cache::CacheStats {
+            capacity: self.cache.policy().max_capacity().unwrap_or_default() * self.bytes_per_unit,
+            used: self.bytes.load(Ordering::Relaxed),
+            entries: self.cache.entry_count(),
+        }
+    }
+
     fn can_fit(&self, size: u64, used_weight: u64) -> bool {
         let capacity = self.cache.policy().max_capacity().unwrap_or(0);
         capacity != 0
@@ -129,22 +162,46 @@ impl FileCacheIndex {
     }
 
     /// Accounts for the file before inserting, since Moka may evict during insertion.
-    async fn insert(&self, key: IndexKey, value: IndexValue, store: &ObjectStore) {
-        CACHE_BYTES
-            .with_label_values(&[key.file_type.metric_label()])
-            .add(disk_cache_metric_bytes(value.file_size));
+    ///
+    /// This is the only place that charges a file, so a published and a recovered file follow
+    /// the same path.
+    async fn insert(
+        &self,
+        key: IndexKey,
+        mut value: IndexValue,
+        store: &ObjectStore,
+        ledger: Option<&Arc<dyn FileCacheLedger>>,
+    ) {
         // Moka skips insertion and notification when its capacity is zero.
         if self.cache.policy().max_capacity() == Some(0) {
-            delete_cached_file(store, key, value).await;
+            delete_cached_file(store, key, value, ledger).await;
         } else {
+            // Charge the disk before the index can evict this file while inserting it.
+            if let Some(ledger) = ledger {
+                value.generation = ledger.occupied(key, value.file_size);
+            }
+            self.bytes.fetch_add(value.file_size, Ordering::Relaxed);
             self.cache.insert(key, value).await;
         }
     }
 }
 
 impl FileCacheInner {
-    /// Returns the appropriate memory index for the given file type.
+    /// Returns the memory index that holds `file_type`.
+    ///
+    /// A data-only cache serves every data object it admits - a Parquet data file and each part
+    /// of a Narthex samples or series index artifact - from the one budget it was created with, so
+    /// they evict each other. The write cache keeps its own split, where a series index shares the
+    /// Puffin pool.
     fn index(&self, file_type: FileType) -> &FileCacheIndex {
+        if self.data_only {
+            return match file_type {
+                FileType::Puffin(_) => &self.puffin_index,
+                FileType::Parquet | FileType::Samples(_) | FileType::Series(_) => {
+                    &self.parquet_index
+                }
+            };
+        }
         match file_type {
             FileType::Parquet | FileType::Samples(_) => &self.parquet_index,
             FileType::Puffin(_) | FileType::Series(_) => &self.puffin_index,
@@ -163,7 +220,10 @@ impl FileCacheInner {
     /// Registers a file already written to its final cache path.
     async fn put(&self, key: IndexKey, value: IndexValue) {
         let index = self.index(key.file_type);
-        index.insert(key, value, &self.local_store).await;
+        let _publish = index.publication.read().await;
+        index
+            .insert(key, value, &self.local_store, self.ledger.as_ref())
+            .await;
         index.cache.run_pending_tasks().await;
     }
 
@@ -183,6 +243,28 @@ impl FileCacheInner {
             let Some(key) = parse_index_key(entry.name()) else {
                 continue;
             };
+            if self.data_only && !key.file_type.is_data_object() {
+                warn!("Ignoring the cached file {} in a data-only cache", key);
+                continue;
+            }
+            // A non-canonical spelling names another path than the one reads and deletes use.
+            if self.data_only && entry.name() != key.to_string() {
+                warn!(
+                    "Ignoring the non-canonical cache file name {}",
+                    entry.name()
+                );
+                continue;
+            }
+            // Older binaries cached the bytes of version 0 under the legacy name of a later
+            // version. This binary never writes that name, so it is stale at any age.
+            if matches!(key.file_type, FileType::Puffin(version) if version > 0)
+                && key.to_string() != entry.name()
+            {
+                if let Err(error) = self.local_store.delete(entry.path()).await {
+                    warn!(error; "Failed to delete stale cached index {}", entry.path());
+                }
+                continue;
+            }
 
             let index = self.index(key.file_type);
             if index.cache.contains_key(&key) {
@@ -201,8 +283,21 @@ impl FileCacheInner {
                 continue;
             }
             let file_size = metadata.content_length();
+            if self.data_only && file_size == 0 {
+                // A zero-length file serves no range and would hold its name forever.
+                if let Err(error) = self.local_store.delete(entry.path()).await {
+                    warn!(error; "Failed to remove the empty cached file {}", entry.path());
+                }
+                continue;
+            }
+            let _publish = index.publication.read().await;
             index
-                .insert(key, IndexValue { file_size }, &self.local_store)
+                .insert(
+                    key,
+                    IndexValue::new(file_size),
+                    &self.local_store,
+                    self.ledger.as_ref(),
+                )
                 .await;
             total_size += u128::from(file_size);
             total_keys += 1;
@@ -233,7 +328,7 @@ impl FileCacheInner {
         remote_store: &ObjectStore,
         file_size: u64,
         concurrency: usize,
-        pace: Option<&EditPreloadPermit>,
+        pace: Option<&PreloadPermit>,
     ) -> Result<()> {
         let file_type = index_key.file_type;
         let timer = WRITE_CACHE_DOWNLOAD_ELAPSED
@@ -258,6 +353,16 @@ impl FileCacheInner {
             .into_futures_async_read(0..file_size)
             .await
             .context(error::OpenDalSnafu)?;
+
+        if pace.is_some_and(|p| p.manual) {
+            let cache = self.memory_index(file_type);
+            if cache.policy().time_to_idle().is_some() {
+                // A miss can hide an expired entry. Retire it and wait for any
+                // in-flight maintenance deleting this path before reusing it.
+                cache.invalidate(&index_key).await;
+                cache.run_pending_tasks().await;
+            }
+        }
 
         let cache_path = self.cache_file_path(index_key);
         let mut writer = self
@@ -301,10 +406,34 @@ impl FileCacheInner {
             remote_path, cache_path, bytes_written, region_id, elapsed,
         );
 
-        let index_value = IndexValue {
-            file_size: bytes_written,
-        };
-        self.put(index_key, index_value).await;
+        let index_value = IndexValue::new(bytes_written);
+        if pace.is_some_and(|p| p.manual) {
+            let index = self.index(file_type);
+            let _publish = index.publication.write().await;
+            index.cache.run_pending_tasks().await;
+            // A foreground fill may have consumed the space during the transfer.
+            if !index.can_fit(bytes_written, index.cache.weighted_size()) {
+                delete_cached_file(
+                    &self.local_store,
+                    index_key,
+                    index_value,
+                    self.ledger.as_ref(),
+                )
+                .await;
+                return Ok(());
+            }
+            index
+                .insert(
+                    index_key,
+                    index_value,
+                    &self.local_store,
+                    self.ledger.as_ref(),
+                )
+                .await;
+            index.cache.run_pending_tasks().await;
+        } else {
+            self.put(index_key, index_value).await;
+        }
         Ok(())
     }
 
@@ -357,7 +486,10 @@ impl FileCacheInner {
             }
 
             let filename = index_key.to_string();
-            TempFileCleaner::clean_atomic_dir_files(&self.local_store, &[&filename]).await;
+            TempFileCleaner::clean_atomic_dir_files(&self.local_store, |name| {
+                name.starts_with(&filename)
+            })
+            .await;
             return Err(e);
         }
 
@@ -382,12 +514,38 @@ impl FileCacheInner {
     }
 }
 
+/// Lifecycle and accounting operations the shared index needs from a cache that owns its
+/// directory.
+///
+/// The index stores, weighs and expires entries; a cache with a ledger decides how a file is
+/// charged, which generation owns a name and how the bytes reach the disk. Declaring that here
+/// keeps the index independent of the standalone implementation.
+#[async_trait]
+pub(crate) trait FileCacheLedger: std::fmt::Debug + Send + Sync {
+    /// Charges a file that is entering the index and returns the generation that owns its name.
+    fn occupied(&self, key: IndexKey, size: u64) -> Option<u64>;
+
+    /// Whether `generation` still owns the name of `key`.
+    fn owns(&self, key: IndexKey, generation: Option<u64>) -> bool;
+
+    /// Removes the file of one generation, keeping the directory until the removal ends.
+    async fn remove_file(
+        self: Arc<Self>,
+        store: ObjectStore,
+        path: String,
+        key: IndexKey,
+        generation: Option<u64>,
+    );
+}
+
 /// A file cache manages files on local store and evict files based
 /// on size.
 #[derive(Debug, Clone)]
 pub(crate) struct FileCache {
     /// Inner cache state shared with background worker.
     inner: Arc<FileCacheInner>,
+    /// Held across the startup scan so a clear cannot drain a partial index.
+    recovery: Arc<tokio::sync::Mutex<()>>,
     /// Channel for background download tasks. None if background worker is disabled.
     download_task_tx: Option<Sender<DownloadTask>>,
 }
@@ -395,6 +553,23 @@ pub(crate) struct FileCache {
 pub(crate) type FileCacheRef = Arc<FileCache>;
 
 impl FileCache {
+    pub(crate) async fn invalidate_all(&self, data: bool, index: bool) {
+        let _guard = self.recovery.lock().await;
+        if data {
+            self.inner.parquet_index.invalidate_all().await;
+        }
+        if index {
+            self.inner.puffin_index.invalidate_all().await;
+        }
+    }
+
+    pub(crate) fn stats(&self) -> (common_cache::CacheStats, common_cache::CacheStats) {
+        (
+            self.inner.parquet_index.stats(),
+            self.inner.puffin_index.stats(),
+        )
+    }
+
     /// Splits the configured total capacity between parquet and puffin caches
     /// without exceeding the requested overall budget.
     fn split_cache_capacities(total_capacity: u64, index_percent: u8) -> (u64, u64) {
@@ -415,6 +590,25 @@ impl FileCache {
         index_cache_percent: Option<u8>,
         enable_background_worker: bool,
     ) -> FileCache {
+        Self::new_with_metrics(
+            local_store,
+            capacity,
+            ttl,
+            index_cache_percent,
+            enable_background_worker,
+            &CACHE_BYTES,
+        )
+    }
+
+    /// Creates a new file cache that reports its bytes to `metrics`.
+    fn new_with_metrics(
+        local_store: ObjectStore,
+        capacity: ReadableSize,
+        ttl: Option<Duration>,
+        index_cache_percent: Option<u8>,
+        enable_background_worker: bool,
+        metrics: &CacheSizeMetrics,
+    ) -> FileCache {
         // Validate and use the provided percent or default
         let index_percent = index_cache_percent
             .filter(|&percent| percent > 0 && percent < 100)
@@ -432,8 +626,22 @@ impl FileCache {
             ReadableSize(puffin_capacity)
         );
 
-        let parquet_index = Self::build_cache(local_store.clone(), parquet_capacity, ttl);
-        let puffin_index = Self::build_cache(local_store.clone(), puffin_capacity, ttl);
+        let parquet_index = Self::build_cache(
+            local_store.clone(),
+            parquet_capacity,
+            ttl,
+            None,
+            FileType::Parquet.metric_label(),
+            metrics,
+        );
+        let puffin_index = Self::build_cache(
+            local_store.clone(),
+            puffin_capacity,
+            ttl,
+            None,
+            FileType::Puffin(0).metric_label(),
+            metrics,
+        );
 
         // Create inner cache shared with background worker
         let inner = Arc::new(FileCacheInner {
@@ -441,6 +649,8 @@ impl FileCache {
             parquet_index,
             puffin_index,
             downloads: Arc::new(Mutex::new(HashSet::new())),
+            ledger: None,
+            data_only: false,
         });
 
         // Only create channel and spawn worker if background download is enabled
@@ -454,6 +664,7 @@ impl FileCache {
 
         FileCache {
             inner,
+            recovery: Arc::default(),
             download_task_tx,
         }
     }
@@ -492,13 +703,71 @@ impl FileCache {
         });
     }
 
+    /// Creates a cache that serves whole data files and owns an independent directory.
+    ///
+    /// It admits the immutable objects of the read path - a Parquet data file and each part of a
+    /// Narthex samples or series index artifact - and holds them in one budget, so a part competes
+    /// for capacity with a Parquet file. A Puffin index has no capacity here, so a write of one is
+    /// rejected before a byte is staged. Background downloads stay out of this instance. The byte
+    /// gauge of the shared cache still follows the insertions and evictions here.
+    pub(crate) fn new_data_only(
+        local_store: ObjectStore,
+        capacity: ReadableSize,
+        ttl: Option<Duration>,
+        ledger: Arc<dyn FileCacheLedger>,
+    ) -> FileCache {
+        let parquet_index = Self::build_cache(
+            local_store.clone(),
+            capacity.as_bytes(),
+            ttl,
+            Some(ledger.clone()),
+            FileType::Parquet.metric_label(),
+            &CACHE_BYTES,
+        );
+        let puffin_index = Self::build_cache(
+            local_store.clone(),
+            0,
+            ttl,
+            Some(ledger.clone()),
+            FileType::Puffin(0).metric_label(),
+            &CACHE_BYTES,
+        );
+        info!(
+            "Initializing a data-only file cache with capacity {}",
+            capacity
+        );
+        FileCache {
+            inner: Arc::new(FileCacheInner {
+                local_store,
+                parquet_index,
+                puffin_index,
+                downloads: Arc::new(Mutex::new(HashSet::new())),
+                ledger: Some(ledger),
+                data_only: true,
+            }),
+            recovery: Arc::default(),
+            download_task_tx: None,
+        }
+    }
+
     /// Builds a cache for a specific file type.
     fn build_cache(
         local_store: ObjectStore,
         capacity: u64,
         ttl: Option<Duration>,
+        ledger: Option<Arc<dyn FileCacheLedger>>,
+        label: &str,
+        metrics: &CacheSizeMetrics,
     ) -> FileCacheIndex {
         let bytes_per_unit = disk_cache_bytes_per_unit(capacity);
+        // The gauge is sampled from this instance, so dropping the cache withdraws its bytes
+        // instead of leaving them behind for the next instance on the same directory.
+        let bytes = Arc::new(AtomicU64::new(0));
+        let metric = metrics.bind(&[label]).register({
+            let sampled = bytes.clone();
+            move || sampled.load(Ordering::Relaxed)
+        });
+        let listener_bytes = bytes.clone();
         let mut builder = Cache::builder()
             .eviction_policy(EvictionPolicy::lru())
             .weigher(move |_: &IndexKey, value: &IndexValue| {
@@ -507,14 +776,26 @@ impl FileCache {
             .max_capacity(capacity / bytes_per_unit)
             .async_eviction_listener(move |key, value, cause| {
                 let store = local_store.clone();
+                let ledger = ledger.clone();
+                let bytes = listener_bytes.clone();
                 async move {
+                    // The entry left the index in every case, so its bytes leave the count here.
+                    bytes
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                            Some(held.saturating_sub(value.file_size))
+                        })
+                        .ok();
                     if cause == RemovalCause::Replaced {
-                        CACHE_BYTES
-                            .with_label_values(&[key.file_type.metric_label()])
-                            .sub(disk_cache_metric_bytes(value.file_size));
-                    } else {
-                        delete_cached_file(&store, *key, value).await;
+                        return;
                     }
+                    // A stale entry can outlive its file: the name already belongs to a newer
+                    // generation, whose own charge and deletion cover that path.
+                    if let Some(ledger) = ledger.as_deref()
+                        && !ledger.owns(*key, value.generation)
+                    {
+                        return;
+                    }
+                    delete_cached_file(&store, *key, value, ledger.as_ref()).await;
                 }
                 .boxed()
             });
@@ -522,8 +803,11 @@ impl FileCache {
             builder = builder.time_to_idle(ttl);
         }
         FileCacheIndex {
+            publication: tokio::sync::RwLock::new(()),
             cache: builder.build(),
             bytes_per_unit,
+            bytes,
+            _metric: metric,
         }
     }
 
@@ -532,6 +816,41 @@ impl FileCache {
     /// The `WriteCache` should ensure the file is in the correct path.
     pub(crate) async fn put(&self, key: IndexKey, value: IndexValue) {
         self.inner.put(key, value).await
+    }
+
+    /// Drops the index entry of `key` and lets the eviction callback remove its file.
+    ///
+    /// The caller holds the name reservation for the generation it invalidates, so the entry
+    /// present here is that generation's and no replacement can appear until the callback has
+    /// removed the file.
+    pub(crate) async fn forget_file(&self, key: IndexKey) {
+        self.inner.memory_index(key.file_type).remove(&key).await;
+    }
+
+    /// Returns whether this cache serves files of `file_type`.
+    pub(crate) fn is_file_type_enabled(&self, file_type: FileType) -> bool {
+        if self.inner.data_only {
+            return file_type.is_data_object();
+        }
+        self.inner
+            .index(file_type)
+            .cache
+            .policy()
+            .max_capacity()
+            .is_some_and(|capacity| capacity > 0)
+    }
+
+    /// Processes pending evictions, including expired entries.
+    pub(crate) async fn run_pending_tasks(&self) {
+        self.inner.parquet_index.cache.run_pending_tasks().await;
+        self.inner.puffin_index.cache.run_pending_tasks().await;
+    }
+
+    /// Recovers the index from the local files and reports a failed scan.
+    ///
+    /// The caller gets an error instead of an open cache that misses files it should serve.
+    pub(crate) async fn recover_files(&self) -> Result<()> {
+        self.inner.recover(None).await
     }
 
     pub(crate) async fn get(&self, key: IndexKey) -> Option<IndexValue> {
@@ -581,6 +900,21 @@ impl FileCache {
         key: IndexKey,
         ranges: &[Range<u64>],
     ) -> Option<Vec<Bytes>> {
+        // The samples reader coalesces and reserves its own I/O windows.
+        let gap = match key.file_type {
+            FileType::Samples(_) => 0,
+            _ => byte_range::MERGE_GAP,
+        };
+        self.read_ranges_with_gap(key, ranges, gap).await
+    }
+
+    /// Reads cached ranges, coalescing gaps of at most `gap` bytes.
+    pub(crate) async fn read_ranges_with_gap(
+        &self,
+        key: IndexKey,
+        ranges: &[Range<u64>],
+        gap: usize,
+    ) -> Option<Vec<Bytes>> {
         let index = self.inner.memory_index(key.file_type);
         if index.get(&key).await.is_none() {
             CACHE_MISS
@@ -592,18 +926,8 @@ impl FileCache {
         let file_path = self.inner.cache_file_path(key);
         // In most cases, it will use blocking read,
         // because FileCache is normally based on local file system, which supports blocking read.
-        // The samples reader coalesces and reserves its own I/O windows.
-        let bytes_result = if matches!(key.file_type, FileType::Samples(_)) {
-            crate::sst::parquet::helper::fetch_byte_ranges_with_gap(
-                &file_path,
-                self.inner.local_store.clone(),
-                ranges,
-                0,
-            )
-            .await
-        } else {
-            fetch_byte_ranges(&file_path, self.inner.local_store.clone(), ranges).await
-        };
+        let bytes_result =
+            byte_range::fetch(&self.inner.local_store, &file_path, ranges, gap).await;
         match bytes_result {
             Ok(bytes)
                 if bytes.len() == ranges.len()
@@ -658,11 +982,14 @@ impl FileCache {
         // Capture the cutoff before serving writes. Leave room for filesystems
         // that round modification timestamps down (FAT has two-second resolution).
         let modified_before = (!sync).then(|| SystemTime::now() - Duration::from_secs(2));
+        // Reserve the scan before spawning it, even if the task has yet to run.
+        let recovery = self.recovery.clone().lock_owned().await;
         let moved_self = self.clone();
         let handle = tokio::spawn(async move {
             if let Err(err) = moved_self.inner.recover(modified_before).await {
                 error!(err; "Failed to recover file cache.")
             }
+            drop(recovery);
 
             // Spawns background task to process region load cache tasks after recovery.
             // So it won't block the recovery when `sync` is true.
@@ -813,6 +1140,36 @@ impl FileCache {
         self.inner.index(key.file_type).can_fit(size, 0)
     }
 
+    /// All objects of a single artifact use the same budget. Charge each missing
+    /// part separately because each Moka weight rounds up independently.
+    pub(crate) fn can_warmup(
+        &self,
+        objects: &[PreloadObject],
+        pending: &HashMap<IndexKey, u64>,
+    ) -> bool {
+        let Some(first) = objects.first() else {
+            return true;
+        };
+        let index = self.inner.index(first.index_key.file_type);
+        // Sibling regions can reference the same physical file. Charge it only once,
+        // even if another reader has published it since we queued the download.
+        let missing = objects
+            .iter()
+            .filter(|o| !pending.contains_key(&o.index_key))
+            .map(|o| (&o.index_key, &o.file_size));
+        let mut used = index.cache.weighted_size();
+        for (key, &size) in pending.iter().chain(missing) {
+            if self.contains_key(key) {
+                continue;
+            }
+            if !index.can_fit(size, used) {
+                return false;
+            }
+            used += u64::from(disk_cache_weight(size, index.bytes_per_unit));
+        }
+        true
+    }
+
     /// Checks whether a preload fits without evicting an existing entry.
     pub(crate) fn can_preload(&self, key: IndexKey, size: u64) -> bool {
         let index = self.inner.index(key.file_type);
@@ -821,10 +1178,8 @@ impl FileCache {
 
     /// Downloads a file into the write cache as a preload.
     ///
-    /// Reads one 8 MiB range at a time so many regions opening at once do not multiply their
-    /// in-flight object store requests. A permit adds bandwidth pacing and cancellation, which
-    /// switches to one 1 MiB paced read at a time; without one the transfer is unpaced. Cached,
-    /// oversized and already in-flight files are skipped so a best-effort preload never waits.
+    /// Manual warmup can read multiple ranges per object. A bandwidth limit forces
+    /// one paced read at a time. Skip cached, oversized and already in-flight objects.
     ///
     /// Returns whether this call performed the download.
     pub(crate) async fn download_preload(
@@ -833,7 +1188,7 @@ impl FileCache {
         remote_path: &str,
         remote_store: &ObjectStore,
         file_size: u64,
-        permit: Option<&EditPreloadPermit>,
+        permit: Option<&PreloadPermit>,
     ) -> Result<bool> {
         if self.contains_key(&index_key) {
             return Ok(false);
@@ -845,7 +1200,11 @@ impl FileCache {
                 remote_path,
                 remote_store,
                 file_size,
-                concurrency: PRELOAD_READ_CONCURRENCY,
+                concurrency: if permit.is_some_and(|p| p.manual) {
+                    WARMUP_READ_CONCURRENCY
+                } else {
+                    PRELOAD_READ_CONCURRENCY
+                },
                 pace: permit,
             })
             .await
@@ -923,6 +1282,9 @@ impl FileCache {
     }
 }
 
+/// Maximum parallel range reads per unpaced manual warmup object.
+const WARMUP_READ_CONCURRENCY: usize = 8;
+
 /// Reader concurrency used by edit preloads when no bandwidth limit is set.
 ///
 /// Preloads keep the larger range chunks of a normal download so their request count does not
@@ -956,7 +1318,7 @@ fn cancelled_download_io_error() -> std::io::Error {
 async fn copy_paced<R, W>(
     mut reader: R,
     writer: &mut W,
-    permit: &EditPreloadPermit,
+    permit: &PreloadPermit,
     file_size: u64,
 ) -> std::io::Result<u64>
 where
@@ -1001,8 +1363,12 @@ where
 /// Key of file cache index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IndexKey {
+    /// Physical region that owns the file. It stays the same across splits and repartitions,
+    /// which is what lets sibling regions share one cached copy.
     pub region_id: RegionId,
+    /// Identifier of the immutable file inside its region.
     pub file_id: FileId,
+    /// Format of the file and, for a Narthex or Puffin file, the part or version it names.
     pub file_type: FileType,
 }
 
@@ -1086,12 +1452,13 @@ impl fmt::Display for IndexKey {
 /// Type of the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileType {
-    /// Parquet file.
+    /// Parquet data file.
     Parquet,
-    /// Puffin file.
+    /// Puffin index file, identified by its version.
     Puffin(u64),
-    /// Immutable numbered Narthex part.
+    /// Numbered part of a Narthex series index file.
     Series(u32),
+    /// Numbered part of a Narthex samples file. Each part is cached under its own key.
     Samples(u32),
 }
 
@@ -1110,12 +1477,23 @@ impl fmt::Display for FileType {
             FileType::Samples(part) => write!(f, "{part}.samples"),
             FileType::Series(part) => write!(f, "{part}.series"),
             FileType::Parquet => write!(f, "parquet"),
-            FileType::Puffin(version) => write!(f, "{}.puffin", version),
+            FileType::Puffin(0) => write!(f, "0.puffin"),
+            // Distinct from the legacy `{version}.puffin`, see `FileCacheInner::recover`.
+            FileType::Puffin(version) => write!(f, "v{version}.puffin"),
         }
     }
 }
 
 impl FileType {
+    /// Whether this file type is a whole immutable data object of the read path.
+    ///
+    /// A data-only cache serves exactly these: Parquet data files and every part of a Narthex
+    /// samples or series index artifact. A Puffin index is a sidecar of a Parquet file, not a data
+    /// object, so it never enters one.
+    fn is_data_object(&self) -> bool {
+        matches!(self, Self::Parquet | Self::Samples(_) | Self::Series(_))
+    }
+
     /// Parses the file type from string.
     pub(crate) fn parse(s: &str) -> Option<FileType> {
         if let Some(part) = s.strip_suffix(".series") {
@@ -1123,6 +1501,13 @@ impl FileType {
         }
         if let Some(part) = s.strip_suffix(".samples") {
             return part.parse().ok().map(Self::Samples);
+        }
+        if let Some(version) = s.strip_prefix('v').and_then(|s| s.strip_suffix(".puffin")) {
+            return version
+                .parse()
+                .ok()
+                .filter(|version| *version > 0)
+                .map(Self::Puffin);
         }
         crate::sst::location::SstObjectType::parse(s).map(Self::from)
     }
@@ -1143,20 +1528,42 @@ impl FileType {
 pub(crate) struct IndexValue {
     /// Size of the file in bytes.
     pub(crate) file_size: u64,
+    /// Generation that owns the name, when the cache charges its disk.
+    pub(crate) generation: Option<u64>,
 }
 
-/// Removes an evicted file and accounts for its bytes when deletion succeeds.
-async fn delete_cached_file(store: &ObjectStore, key: IndexKey, value: IndexValue) {
+impl IndexValue {
+    /// Returns an entry that no ledger has charged yet.
+    pub(crate) fn new(file_size: u64) -> Self {
+        Self {
+            file_size,
+            generation: None,
+        }
+    }
+}
+
+/// Removes an evicted file. The caller has already accounted for the index entry.
+async fn delete_cached_file(
+    store: &ObjectStore,
+    key: IndexKey,
+    value: IndexValue,
+    ledger: Option<&Arc<dyn FileCacheLedger>>,
+) {
     let file_path = cache_file_path(FILE_DIR, key);
-    match store.delete(&file_path).await {
-        Ok(()) => {
-            CACHE_BYTES
-                .with_label_values(&[key.file_type.metric_label()])
-                .sub(disk_cache_metric_bytes(value.file_size));
+    match ledger {
+        // A cache that owns its directory keeps it until the removal ends.
+        Some(ledger) => {
+            Arc::clone(ledger)
+                .remove_file(store.clone(), file_path, key, value.generation)
+                .await;
         }
-        Err(error) => {
-            warn!(error; "Failed to delete cached file {} for region {}", file_path, key.region_id);
-        }
+        None => match store.delete(&file_path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                warn!(error; "Failed to delete cached file {} for region {}", file_path, key.region_id);
+            }
+        },
     }
 }
 
@@ -1224,7 +1631,7 @@ mod tests {
         cache
             .put(
                 IndexKey::new(region_id, file_id, FileType::Parquet),
-                IndexValue { file_size: 5 },
+                IndexValue::new(5),
             )
             .await;
 
@@ -1265,7 +1672,7 @@ mod tests {
         cache
             .put(
                 IndexKey::new(region_id, file_id, FileType::Parquet),
-                IndexValue { file_size: 5 },
+                IndexValue::new(5),
             )
             .await;
 
@@ -1288,6 +1695,138 @@ mod tests {
         // The file also not exists.
         assert!(!local_store.exists(&file_path).await.unwrap());
         assert_eq!(0, cache.inner.parquet_index.cache.weighted_size());
+    }
+
+    #[tokio::test]
+    async fn test_clear_cache_waits_for_slow_disk_evictions() {
+        use object_store::layers::mock;
+
+        struct SlowDelete(mock::Deleter);
+
+        impl mock::Delete for SlowDelete {
+            async fn delete(&mut self, path: &str, args: mock::OpDelete) -> mock::Result<()> {
+                // Exceed Moka's maintenance deadline in the first batch.
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                self.0.delete(path, args).await
+            }
+
+            async fn close(&mut self) -> mock::Result<()> {
+                self.0.close().await
+            }
+        }
+
+        for ttl in [None, Some(Duration::from_secs(1))] {
+            let deletes = Arc::new(AtomicUsize::new(0));
+            let counter = deletes.clone();
+            let layer = MockLayerBuilder::default()
+                .deleter_factory(Arc::new(move |inner| {
+                    if counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                        Box::new(SlowDelete(inner))
+                    } else {
+                        inner
+                    }
+                }))
+                .build()
+                .unwrap();
+            let store = ObjectStore::new(object_store::services::Memory::default())
+                .unwrap()
+                .layer(layer);
+            let capacity = ReadableSize::mb(10);
+            let cache = FileCache::new(store.clone(), capacity, ttl, None, false);
+            for i in 0..1536 {
+                let key =
+                    IndexKey::new(RegionId::new(2000, i), FileId::random(), FileType::Parquet);
+                store.write(&cache.cache_file_path(key), "x").await.unwrap();
+            }
+            cache.recover(true, None).await;
+            assert_eq!(cache.stats().0.entries, 1536);
+            if ttl.is_some() {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while cache.inner.parquet_index.cache.iter().next().is_some() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(deletes.load(Ordering::Relaxed), 0);
+            }
+            cache.invalidate_all(true, false).await;
+            assert_eq!(deletes.load(Ordering::Relaxed), 1536);
+            assert_eq!(cache.stats().0.entries, 0);
+            drop(cache);
+
+            let recovered = FileCache::new(store, capacity, None, None, false);
+            recovered.recover(true, None).await;
+            assert_eq!(recovered.stats().0.entries, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_clear_cache_waits_for_file_recovery() {
+        let dir = create_temp_dir("");
+        let faults = crate::test_util::DeltaFaults::default();
+        let store = new_fs_store(dir.path().to_str().unwrap()).layer(faults.layer());
+        let capacity = ReadableSize::mb(10);
+        let cache = FileCache::new(store.clone(), capacity, None, None, false);
+        let key = IndexKey::new(RegionId::new(1, 1), FileId::random(), FileType::Parquet);
+        let path = cache.cache_file_path(key);
+        store.write(&path, "old").await.unwrap();
+        // Async recovery ignores files written close to startup.
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(&path))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+
+        faults.list_gate.arm();
+        cache.recover(false, None).await;
+        faults.list_gate.wait_entered().await;
+        let mut clear = std::pin::pin!(cache.invalidate_all(true, false));
+        assert!(futures::poll!(&mut clear).is_pending());
+        faults.list_gate.release();
+        tokio::time::timeout(Duration::from_secs(5), clear)
+            .await
+            .unwrap();
+        assert!(!store.exists(&path).await.unwrap());
+        let reopened = FileCache::new(store, capacity, None, None, false);
+        reopened.recover(true, None).await;
+        assert_eq!(reopened.stats().0.entries, 0);
+    }
+
+    #[tokio::test]
+    async fn test_clear_cache_preserves_unselected_files() {
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let cache = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
+        let region = RegionId::new(2000, 0);
+        for (data, index) in [(true, false), (false, true), (true, true)] {
+            let file = FileId::random();
+            let keys = [
+                IndexKey::new(region, file, FileType::Parquet),
+                IndexKey::new(region, file, FileType::Puffin(3)),
+            ];
+            for key in keys {
+                store
+                    .write(&cache.cache_file_path(key), b"hello".as_slice())
+                    .await
+                    .unwrap();
+                cache.put(key, IndexValue::new(5)).await;
+            }
+            cache.invalidate_all(data, index).await;
+            for (key, cleared) in keys.into_iter().zip([data, index]) {
+                assert_eq!(cache.get(key).await.is_some(), !cleared);
+                assert_eq!(
+                    store.exists(&cache.cache_file_path(key)).await.unwrap(),
+                    !cleared
+                );
+            }
+        }
+        drop(cache);
+        let recovered = FileCache::new(store, ReadableSize::mb(10), None, None, false);
+        recovered.recover(true, None).await;
+        let (data, index) = recovered.stats();
+        assert_eq!((data.entries, index.entries), (0, 0));
     }
 
     #[tokio::test]
@@ -1316,7 +1855,7 @@ mod tests {
         cache
             .put(
                 IndexKey::new(region_id, file_id, FileType::Parquet),
-                IndexValue { file_size: 5 },
+                IndexValue::new(5),
             )
             .await;
 
@@ -1364,6 +1903,54 @@ mod tests {
         cache.recover(true, None).await;
         assert!(cache.contains_key(&at_cutoff));
         assert!(cache.contains_key(&new));
+    }
+
+    #[tokio::test]
+    async fn test_file_cache_recover_drops_legacy_index_versions() {
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let region = RegionId::new(2000, 0);
+        let file_id = FileId::random();
+        let v0 = IndexKey::new(region, file_id, FileType::Puffin(0));
+        let v2 = IndexKey::new(region, file_id, FileType::Puffin(2));
+        let legacy_v2 = format!("{FILE_DIR}{}.{file_id}.2.puffin", region.as_u64());
+        let cache = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
+        let past = SystemTime::now() - Duration::from_secs(60);
+        for path in [cache.cache_file_path(v0), legacy_v2.clone()] {
+            store.write(&path, b"data".as_slice()).await.unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(path))
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+        }
+        // A legacy entry written right before the restart is still dropped by the
+        // async recovery, which skips recently modified files.
+        let fresh_legacy_v3 = format!("{FILE_DIR}{}.{file_id}.3.puffin", region.as_u64());
+        store
+            .write(&fresh_legacy_v3, b"data".as_slice())
+            .await
+            .unwrap();
+
+        cache
+            .inner
+            .recover(Some(SystemTime::now() - Duration::from_secs(2)))
+            .await
+            .unwrap();
+        assert!(cache.contains_key(&v0));
+        assert!(!cache.contains_key(&v2));
+        assert!(!store.exists(&legacy_v2).await.unwrap());
+        assert!(!store.exists(&fresh_legacy_v3).await.unwrap());
+
+        store
+            .write(&cache.cache_file_path(v2), b"data".as_slice())
+            .await
+            .unwrap();
+        let cache = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
+        cache.recover(true, None).await;
+        assert!(cache.contains_key(&v0));
+        assert!(cache.contains_key(&v2));
     }
 
     #[cfg(unix)]
@@ -1450,7 +2037,7 @@ mod tests {
 
         // One MiB per second with a one MiB bucket: the first chunk is free and each later
         // chunk costs a second.
-        let permit = EditPreloadPermit::paced_for_test(ReadableSize::mb(1));
+        let permit = PreloadPermit::paced_for_test(ReadableSize::mb(1));
         let start = tokio::time::Instant::now();
         assert!(
             cache
@@ -1462,6 +2049,109 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_secs(3));
         let cached = cache.reader(key).await.unwrap().read(..).await.unwrap();
         assert_eq!(data, cached.to_vec());
+    }
+
+    #[tokio::test]
+    async fn test_warmup_reserves_missing_parts_once() {
+        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let cache = FileCache::new(store, ReadableSize(20), None, Some(50), false);
+        let id = FileId::random();
+        let part = |n, file_size| PreloadObject {
+            index_key: IndexKey::new(RegionId::new(1, 1), id, FileType::Samples(n)),
+            remote_path: String::new(),
+            file_size,
+        };
+        let parts = [part(0, 6), part(1, 4), part(2, 1)];
+        let key = parts[0].index_key;
+        let pending = HashMap::from([(key, 6)]);
+        // A sibling references the same first part. Only four bytes remain.
+        assert!(cache.can_warmup(&parts[..2], &pending));
+        assert!(!cache.can_warmup(&parts[1..], &pending));
+        // Publication can precede our observation of the download's completion.
+        cache.put(key, IndexValue::new(6)).await;
+        cache.run_pending_tasks().await;
+        assert!(cache.can_warmup(&parts[..2], &pending));
+        assert!(!cache.can_warmup(&parts[1..], &pending));
+    }
+
+    #[tokio::test]
+    async fn test_warmup_replaces_expired_file() {
+        let remote = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        remote.write("candidate", "new").await.unwrap();
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let cache = FileCache::new(
+            store.clone(),
+            ReadableSize::mb(10),
+            Some(Duration::from_millis(100)),
+            None,
+            false,
+        );
+        let key = IndexKey::new(RegionId::new(1, 1), FileId::random(), FileType::Parquet);
+        let path = cache.cache_file_path(key);
+        store.write(&path, "old").await.unwrap();
+        cache.put(key, IndexValue::new(3)).await;
+        cache.run_pending_tasks().await;
+        assert!(cache.contains_key(&key));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cache.contains_key(&key) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(store.exists(&path).await.unwrap());
+
+        let mut permit = PreloadPermit::unthrottled_for_test();
+        permit.manual = true;
+        assert!(
+            cache
+                .download_preload(key, "candidate", &remote, 3, Some(&permit))
+                .await
+                .unwrap()
+        );
+        cache.run_pending_tasks().await;
+        assert!(cache.contains_key(&key));
+        assert_eq!(store.read(&path).await.unwrap().to_vec(), b"new");
+    }
+
+    #[tokio::test]
+    async fn test_warmup_rechecks_capacity_at_publication() {
+        let remote = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let local = create_temp_dir("");
+        let cache = FileCache::new(
+            new_fs_store(local.path().to_str().unwrap()),
+            ReadableSize(20),
+            None,
+            None,
+            false,
+        );
+        let key = |id| {
+            IndexKey::new(
+                RegionId::new(1, 1),
+                FileId::from_bytes([id; 16]),
+                FileType::Parquet,
+            )
+        };
+        remote.write("candidate", vec![0; 6]).await.unwrap();
+        assert!(cache.can_preload(key(1), 6));
+        // Simulate an intervening foreground fill after selection and before publication.
+        cache.put(key(2), IndexValue::new(5)).await;
+        let mut permit = PreloadPermit::unthrottled_for_test();
+        permit.manual = true;
+        cache
+            .download_preload(key(1), "candidate", &remote, 6, Some(&permit))
+            .await
+            .unwrap();
+        assert!(cache.contains_key(&key(2)));
+        assert!(!cache.contains_key(&key(1)));
+        assert!(
+            !cache
+                .local_store()
+                .exists(&cache.cache_file_path(key(1)))
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1494,7 +2184,7 @@ mod tests {
         remote.write(path, data.clone()).await.unwrap();
 
         // The first download is paced so it stays in flight while the second joins it.
-        let permit = EditPreloadPermit::paced_for_test(ReadableSize::mb(1));
+        let permit = PreloadPermit::paced_for_test(ReadableSize::mb(1));
         let leader = {
             let cache = cache.clone();
             let remote = remote.clone();
@@ -1560,7 +2250,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_paced_copy_reserves_bandwidth_before_each_read() {
-        let permit = EditPreloadPermit::paced_for_test(ReadableSize::mb(1));
+        let permit = PreloadPermit::paced_for_test(ReadableSize::mb(1));
         let reads = Arc::new(Mutex::new(Vec::new()));
         let file_size = 3 * PACED_PRELOAD_CHUNK as u64;
         let reader = ReadTimeline {
@@ -1619,9 +2309,7 @@ mod tests {
             cache
                 .put(
                     IndexKey::new(region_id, *file_id, file_type),
-                    IndexValue {
-                        file_size: bytes.len() as u64,
-                    },
+                    IndexValue::new(bytes.len() as u64),
                 )
                 .await;
             total_size += bytes.len();
@@ -1690,7 +2378,7 @@ mod tests {
             .await
             .unwrap();
         // Add to the cache.
-        file_cache.put(key, IndexValue { file_size: 5 }).await;
+        file_cache.put(key, IndexValue::new(5)).await;
         // Ranges
         let ranges = vec![0..5, 6..10, 15..19, 0..data.len() as u64];
         let bytes = file_cache.read_ranges(key, &ranges).await.unwrap();
@@ -1722,6 +2410,82 @@ mod tests {
         assert_eq!(total_capacity, parquet_capacity + puffin_capacity);
         assert_eq!(ReadableSize::gb(4).as_bytes(), parquet_capacity);
         assert_eq!(ReadableSize::gb(1).as_bytes(), puffin_capacity);
+    }
+
+    #[cfg(test)]
+    impl FileCache {
+        /// Creates a file cache that reports its bytes to `metrics`.
+        fn new_with_metrics_for_test(
+            local_store: ObjectStore,
+            capacity: ReadableSize,
+            metrics: &CacheSizeMetrics,
+        ) -> FileCache {
+            FileCache::new_with_metrics(local_store, capacity, None, None, false, metrics)
+        }
+    }
+
+    /// Sums the bytes the collector samples for `metrics` under `label`.
+    fn sampled_bytes(metrics: &CacheSizeMetrics, label: &str) -> f64 {
+        use prometheus::core::Collector;
+
+        metrics
+            .collect()
+            .iter()
+            .flat_map(|family| family.get_metric())
+            .filter(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|pair| pair.name() == "type" && pair.value() == label)
+            })
+            .map(|metric| metric.get_gauge().value())
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn test_metric_follows_the_live_instances_through_the_collector() {
+        let metrics = CacheSizeMetrics::new(
+            prometheus::Opts::new("test_file_cache_bytes", "test gauge"),
+            &["type"],
+        )
+        .unwrap();
+        let capacity = ReadableSize::mb(10);
+        let first_dir = create_temp_dir("");
+        let first_store = new_fs_store(first_dir.path().to_str().unwrap());
+        let first = FileCache::new_with_metrics_for_test(first_store.clone(), capacity, &metrics);
+        let first_key = IndexKey::new(RegionId::new(2000, 0), FileId::random(), FileType::Parquet);
+        first_store
+            .write(&first.cache_file_path(first_key), b"hello".as_slice())
+            .await
+            .unwrap();
+        first.put(first_key, IndexValue::new(5)).await;
+        // A Parquet file reports under `file`; the index pool stays empty.
+        assert_eq!(sampled_bytes(&metrics, "file"), 5.0);
+        assert_eq!(sampled_bytes(&metrics, "index"), 0.0);
+
+        // Two instances over two directories are sampled as one sum.
+        let second_dir = create_temp_dir("");
+        let second_store = new_fs_store(second_dir.path().to_str().unwrap());
+        let second = FileCache::new_with_metrics_for_test(second_store.clone(), capacity, &metrics);
+        let second_key = IndexKey::new(RegionId::new(2000, 1), FileId::random(), FileType::Parquet);
+        second_store
+            .write(&second.cache_file_path(second_key), b"hello".as_slice())
+            .await
+            .unwrap();
+        second.put(second_key, IndexValue::new(5)).await;
+        assert_eq!(sampled_bytes(&metrics, "file"), 10.0);
+        assert_eq!(sampled_bytes(&metrics, "index"), 0.0);
+
+        // Removing an entry takes its bytes out while the instance is still alive.
+        first.remove(first_key).await;
+        assert_eq!(sampled_bytes(&metrics, "file"), 5.0);
+        assert_eq!(sampled_bytes(&metrics, "index"), 0.0);
+
+        // Dropping an instance withdraws its contribution.
+        drop(first);
+        assert_eq!(sampled_bytes(&metrics, "file"), 5.0);
+        drop(second);
+        assert_eq!(sampled_bytes(&metrics, "file"), 0.0);
     }
 
     #[test]
@@ -1759,6 +2523,12 @@ mod tests {
             IndexKey::new(region_id, file_id, FileType::Puffin(42)),
             parse_index_key("5299989643269.3368731b-a556-42b8-a5df-9c31ce155095.42.puffin")
                 .unwrap()
+        );
+        let v42 = IndexKey::new(region_id, file_id, FileType::Puffin(42));
+        assert_eq!(v42, parse_index_key(&v42.to_string()).unwrap());
+        assert!(
+            parse_index_key("5299989643269.3368731b-a556-42b8-a5df-9c31ce155095.v0.puffin")
+                .is_none()
         );
         assert!(parse_index_key("").is_none());
         assert!(parse_index_key(".").is_none());

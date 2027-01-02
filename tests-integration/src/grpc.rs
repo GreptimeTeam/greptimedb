@@ -1997,4 +1997,353 @@ CREATE TABLE {table_name} (
         )
         .await;
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_standalone_storage_option_upgrade_and_alter_collisions() {
+        let standalone = GreptimeDbStandaloneBuilder::new(
+            "test_standalone_storage_option_upgrade_and_alter_collisions",
+        )
+        .build()
+        .await;
+        let instance = standalone.fe_instance().clone();
+        verify_storage_option_upgrade_and_alter_collisions(
+            &instance,
+            instance.table_metadata_manager(),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_distributed_storage_option_upgrade_and_alter_collisions() {
+        let cluster = tests::create_distributed_instance(
+            "test_distributed_storage_option_upgrade_and_alter_collisions",
+        )
+        .await;
+        let instance = cluster.frontend();
+        verify_storage_option_upgrade_and_alter_collisions(
+            &instance,
+            cluster.table_metadata_manager(),
+        )
+        .await;
+    }
+
+    async fn verify_storage_option_upgrade_and_alter_collisions(
+        instance: &Arc<Instance>,
+        table_metadata_manager: &common_meta::key::TableMetadataManagerRef,
+    ) {
+        use std::collections::BTreeMap;
+
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+        use common_meta::key::schema_name::{SchemaNameKey, SchemaNameValue};
+        use common_time::TimeToLive;
+
+        use crate::test_util::try_execute_sql;
+
+        // Upgrade regression: simulate a database created on a previous version via gRPC
+        // with uppercase `"TTL": "instant"` stored as an inert extra_options entry.
+        let schema_name = "legacy_upper_ttl_db";
+        table_metadata_manager
+            .schema_manager()
+            .create(
+                SchemaNameKey::new(DEFAULT_CATALOG_NAME, schema_name),
+                Some(SchemaNameValue {
+                    ttl: None,
+                    extra_options: BTreeMap::from([("TTL".to_string(), "instant".to_string())]),
+                    create_procedure_id: None,
+                }),
+                false,
+            )
+            .await
+            .unwrap();
+
+        execute_sql(
+            instance,
+            &format!("CREATE TABLE {schema_name}.t (ts TIMESTAMP TIME INDEX, v INT)"),
+        )
+        .await;
+        execute_sql(
+            instance,
+            &format!("INSERT INTO {schema_name}.t VALUES (1000, 42)"),
+        )
+        .await;
+        let expected_row = "\
++---------------------+----+
+| ts                  | v  |
++---------------------+----+
+| 1970-01-01T00:00:01 | 42 |
++---------------------+----+";
+        execute_sql_and_expect(
+            instance,
+            &format!("SELECT ts, v FROM {schema_name}.t"),
+            expected_row,
+        )
+        .await;
+
+        execute_sql(
+            instance,
+            &format!(
+                "CREATE TABLE {schema_name}.t_with_ttl (ts TIMESTAMP TIME INDEX, v INT) WITH (ttl = '7d')"
+            ),
+        )
+        .await;
+        let t_with_ttl = instance
+            .catalog_manager()
+            .table(DEFAULT_CATALOG_NAME, schema_name, "t_with_ttl", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            t_with_ttl.table_info().meta.options.ttl,
+            Some(TimeToLive::from_humantime_or_str("7d").unwrap())
+        );
+
+        // ALTER TABLE SET case-collision regression across SQL and gRPC.
+        execute_sql(
+            instance,
+            "CREATE TABLE alter_collision_t (k INT PRIMARY KEY, v INT, ts TIMESTAMP TIME INDEX) \
+             WITH ('append_mode' = 'false', 'merge_mode' = 'last_non_null', 'ttl' = '30d')",
+        )
+        .await;
+
+        for sql in [
+            "ALTER TABLE alter_collision_t SET 'ttl' = '30d', 'TTL' = '1d'",
+            "ALTER TABLE alter_collision_t SET 'APPEND_MODE' = 'true', 'append_mode' = 'false'",
+        ] {
+            let err = try_execute_sql(instance, sql).await.unwrap_err();
+            assert_eq!(
+                err.status_code(),
+                StatusCode::InvalidArguments,
+                "{sql}: {err}"
+            );
+            assert!(
+                err.output_msg().contains("Duplicate option key"),
+                "{sql}: {}",
+                err.output_msg()
+            );
+        }
+
+        let grpc_alter = Request::Ddl(DdlRequest {
+            expr: Some(DdlExpr::AlterTable(AlterTableExpr {
+                catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                schema_name: "public".to_string(),
+                table_name: "alter_collision_t".to_string(),
+                kind: Some(alter_table_expr::Kind::SetTableOptions(
+                    api::v1::SetTableOptions {
+                        table_options: vec![
+                            api::v1::Option {
+                                key: "APPEND_MODE".to_string(),
+                                value: "true".to_string(),
+                            },
+                            api::v1::Option {
+                                key: "append_mode".to_string(),
+                                value: "false".to_string(),
+                            },
+                        ],
+                    },
+                )),
+            })),
+        });
+        let err = GrpcQueryHandler::do_query(instance.as_ref(), grpc_alter, QueryContext::arc())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(
+            err.output_msg().contains("Duplicate option key"),
+            "unexpected gRPC alter error: {}",
+            err.output_msg()
+        );
+
+        let table = instance
+            .catalog_manager()
+            .table(DEFAULT_CATALOG_NAME, "public", "alter_collision_t", None)
+            .await
+            .unwrap()
+            .unwrap();
+        let options = &table.table_info().meta.options;
+        assert_eq!(
+            options.ttl,
+            Some(TimeToLive::from_humantime_or_str("30d").unwrap())
+        );
+        assert_eq!(
+            options.extra_options.get("append_mode").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            options.extra_options.get("merge_mode").map(String::as_str),
+            Some("last_non_null")
+        );
+
+        // Verify last_non_null merge behavior is still active on the Mito region.
+        // Use current timestamps so flushed rows stay within the table's 30d TTL.
+        let now_ms = common_time::util::current_time_millis();
+        execute_sql(
+            instance,
+            &format!("INSERT INTO alter_collision_t VALUES (1, 10, {now_ms})"),
+        )
+        .await;
+        execute_sql(
+            instance,
+            &format!("INSERT INTO alter_collision_t VALUES (1, NULL, {now_ms})"),
+        )
+        .await;
+        let expected_merged = "\
++---+----+
+| k | v  |
++---+----+
+| 1 | 10 |
++---+----+";
+        execute_sql_and_expect(
+            instance,
+            "SELECT k, v FROM alter_collision_t",
+            expected_merged,
+        )
+        .await;
+
+        // Combined ALTER TABLE SET with write_buffer_size + append_mode + preserve_row_sequence
+        // must succeed end-to-end regardless of option order after BTreeMap canonicalization.
+        execute_sql(
+            instance,
+            "ALTER TABLE alter_collision_t SET \
+             'WRITE_BUFFER_SIZE' = '128MiB', \
+             'APPEND_MODE' = 'True', \
+             'PRESERVE_ROW_SEQUENCE' = 'TRUE'",
+        )
+        .await;
+        let updated = instance
+            .catalog_manager()
+            .table(DEFAULT_CATALOG_NAME, "public", "alter_collision_t", None)
+            .await
+            .unwrap()
+            .unwrap();
+        let updated_opts = &updated.table_info().meta.options;
+        assert_eq!(
+            updated_opts.write_buffer_size,
+            Some(common_base::readable_size::ReadableSize::mb(128))
+        );
+        assert_eq!(
+            updated_opts
+                .extra_options
+                .get("append_mode")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            updated_opts
+                .extra_options
+                .get("preserve_row_sequence")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert!(!updated_opts.extra_options.contains_key("merge_mode"));
+
+        let next_ms = now_ms + 1000;
+        execute_sql(
+            instance,
+            &format!("INSERT INTO alter_collision_t VALUES (2, 20, {next_ms})"),
+        )
+        .await;
+        let expected_after_alter = "\
++---+----+
+| k | v  |
++---+----+
+| 1 | 10 |
+| 2 | 20 |
++---+----+";
+        execute_sql_and_expect(
+            instance,
+            "SELECT k, v FROM alter_collision_t ORDER BY k",
+            expected_after_alter,
+        )
+        .await;
+
+        // Direct gRPC CREATE DATABASE must reject append_mode=true combined with merge_mode.
+        let invalid_db_req = Request::Ddl(DdlRequest {
+            expr: Some(DdlExpr::CreateDatabase(CreateDatabaseExpr {
+                catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                schema_name: "db_append_merge_conflict".to_string(),
+                create_if_not_exists: false,
+                options: HashMap::from([
+                    ("APPEND_MODE".to_string(), "TrUe".to_string()),
+                    ("MERGE_MODE".to_string(), "Last_Non_Null".to_string()),
+                ]),
+            })),
+        });
+        let err =
+            GrpcQueryHandler::do_query(instance.as_ref(), invalid_db_req, QueryContext::arc())
+                .await
+                .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+
+        // Direct gRPC CREATE DATABASE must not normalize table-only WRITE_BUFFER_SIZE
+        // into an active database default that breaks subsequent CREATE TABLE calls.
+        let table_only_db_req = Request::Ddl(DdlRequest {
+            expr: Some(DdlExpr::CreateDatabase(CreateDatabaseExpr {
+                catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                schema_name: "db_table_only_opt".to_string(),
+                create_if_not_exists: false,
+                options: HashMap::from([("WRITE_BUFFER_SIZE".to_string(), "invalid".to_string())]),
+            })),
+        });
+        query(instance, table_only_db_req).await;
+        execute_sql(
+            instance,
+            "CREATE TABLE db_table_only_opt.t (ts TIMESTAMP TIME INDEX, v INT)",
+        )
+        .await;
+
+        // Direct gRPC CREATE TABLE with matching TWCS trigger aliases must succeed on datanodes;
+        // conflicting values must be rejected.
+        let make_twcs_create = |table_name: &str, active_val: &str| {
+            Request::Ddl(DdlRequest {
+                expr: Some(DdlExpr::CreateTable(CreateTableExpr {
+                    catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                    schema_name: "public".to_string(),
+                    table_name: table_name.to_string(),
+                    column_defs: vec![
+                        ColumnDef {
+                            name: "v".to_string(),
+                            data_type: ColumnDataType::Int32 as _,
+                            is_nullable: true,
+                            default_constraint: vec![],
+                            semantic_type: SemanticType::Field as i32,
+                            ..Default::default()
+                        },
+                        ColumnDef {
+                            name: "ts".to_string(),
+                            data_type: ColumnDataType::TimestampMillisecond as _,
+                            is_nullable: false,
+                            default_constraint: vec![],
+                            semantic_type: SemanticType::Timestamp as i32,
+                            ..Default::default()
+                        },
+                    ],
+                    time_index: "ts".to_string(),
+                    engine: MITO_ENGINE.to_string(),
+                    table_options: HashMap::from([
+                        ("compaction.type".to_string(), "TWCS".to_string()),
+                        (
+                            store_api::mito_engine_options::TWCS_TRIGGER_FILE_NUM.to_string(),
+                            "4".to_string(),
+                        ),
+                        (
+                            store_api::mito_engine_options::TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM
+                                .to_ascii_uppercase(),
+                            active_val.to_string(),
+                        ),
+                    ]),
+                    ..Default::default()
+                })),
+            })
+        };
+        query(instance, make_twcs_create("twcs_alias_ok", "4")).await;
+        let err = GrpcQueryHandler::do_query(
+            instance.as_ref(),
+            make_twcs_create("twcs_alias_conflict", "8"),
+            QueryContext::arc(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    }
 }

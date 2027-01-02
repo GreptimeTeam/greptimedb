@@ -28,7 +28,7 @@ on:
         type: string
         default: ""
       case:
-        description: Query perf case path(s), all, or heavy
+        description: Query perf case path(s), all, nightly, or heavy
         required: false
         type: string
         default: all
@@ -97,7 +97,9 @@ jobs:
     uses: ./.github/workflows/query-regression.yml
     secrets: inherit
     with:
-      case: ${{ github.event_name == 'workflow_dispatch' && inputs.case || 'all' }}
+      # Scheduled runs add promql_discovery_shared_narthex to the routine cases;
+      # manual dispatch keeps its existing input/default (`all` unchanged).
+      case: ${{ github.event_name == 'workflow_dispatch' && (inputs.case || 'all') || 'nightly' }}
       base_ref: ${{ needs.resolve-refs.outputs.base_sha }}
       candidate_ref: ${{ needs.resolve-refs.outputs.candidate_sha }}
       cargo_profile: nightly

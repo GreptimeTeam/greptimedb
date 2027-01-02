@@ -19,6 +19,7 @@ mod last_non_null;
 pub mod memory_manager;
 mod overlap;
 pub mod picker;
+pub(crate) mod progress;
 mod reader;
 #[cfg(test)]
 pub(crate) use reader::CompactionSstReaderBuilder;
@@ -48,11 +49,14 @@ pub(crate) use scheduler::{
 pub use scheduler::{CompactionGuard, CompactionRequest};
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
-use store_api::mito_engine_options::{TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_TRIGGER_FILE_NUM};
-use store_api::storage::RegionId;
+use store_api::mito_engine_options::{
+    COMPACTION_TWCS_PREFIX, COMPACTION_TYPE, COMPACTION_TYPE_TWCS,
+    TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_TRIGGER_FILE_NUM,
+};
+use store_api::storage::{RegionId, SequenceNumber};
 
 use crate::error::{GetSchemaMetadataSnafu, Result, TimeoutSnafu};
-use crate::sst::file::{FileHandle, FileMeta, Level};
+use crate::sst::file::{FileHandle, FileMeta, FileTimeRange, Level};
 
 /// Finds compaction options and TTL together with a single metadata fetch to reduce RTT.
 pub(crate) async fn find_dynamic_options(
@@ -108,6 +112,14 @@ pub(crate) async fn find_dynamic_options(
             if map.contains_key(TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM) {
                 map.remove(TWCS_TRIGGER_FILE_NUM);
             }
+            // Database metadata can contain TWCS settings without an explicit type.
+            if map
+                .keys()
+                .any(|key| key.starts_with(COMPACTION_TWCS_PREFIX))
+            {
+                map.entry(COMPACTION_TYPE.to_string())
+                    .or_insert_with(|| COMPACTION_TYPE_TWCS.to_string());
+            }
             if map.is_empty() {
                 region_options.compaction.clone()
             } else {
@@ -148,8 +160,15 @@ pub struct CompactionOutput {
     pub inputs: Vec<FileHandle>,
     /// Whether to remove deletion markers.
     pub filter_deleted: bool,
+    /// Flushed sequence of the Version that `filter_deleted` and `unselected_ranges` were decided
+    /// on. Zero if unknown.
+    pub flushed_sequence: SequenceNumber,
     /// Compaction output time range. Only windowed compaction specifies output time range.
     pub output_time_range: Option<TimestampRange>,
+    /// Sorted, disjoint and inclusive time ranges of the other SSTs. SSTs that do not overlap the
+    /// output may be left out. Only output rows inside the ranges can have another version in an
+    /// SST. `None` if not computed, as when `filter_deleted` is set.
+    pub unselected_ranges: Option<Vec<FileTimeRange>>,
 }
 
 /// SerializedCompactionOutput is a serialized version of [CompactionOutput] by replacing [FileHandle] with [FileMeta].
@@ -158,7 +177,13 @@ pub struct SerializedCompactionOutput {
     output_level: Level,
     inputs: Vec<FileMeta>,
     filter_deleted: bool,
+    /// Missing in jobs from older datanodes.
+    #[serde(default)]
+    flushed_sequence: SequenceNumber,
     output_time_range: Option<TimestampRange>,
+    /// Missing in jobs from older datanodes.
+    #[serde(default)]
+    unselected_ranges: Option<Vec<FileTimeRange>>,
 }
 
 /// Returns the printable reason carried by a caught panic payload.

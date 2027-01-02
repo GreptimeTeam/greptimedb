@@ -15,6 +15,7 @@
 mod catalog;
 mod registrations;
 mod remote_dyn_filter;
+mod scan_bounds;
 
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -33,7 +34,7 @@ use api::v1::region::{
     RegionResponse as RegionResponseV1, SyncRequest, region_request,
 };
 use api::v1::{ResponseHeader, Status};
-use arrow_flight::{FlightData, Ticket};
+use arrow_flight::{FlightData, FlightDescriptor, FlightInfo, Ticket};
 use async_trait::async_trait;
 use bytes::Bytes;
 use common_error::ext::{BoxedError, ErrorExt};
@@ -80,6 +81,7 @@ use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::logstore::EntryId;
 use store_api::metric_engine_consts::{
     FILE_ENGINE_NAME, LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, RELATIONAL_ENGINE_NAME,
+    SYNC_COLUMNS_PRIMARY_KEY_EXTENSION_KEY,
 };
 use store_api::region_engine::{
     RegionEngineRef, RegionManifestInfo, RegionRole, RegionStatistic, RemapManifestsRequest,
@@ -90,7 +92,7 @@ use store_api::region_request::{
     self as store_region_request, AffectedRows, BatchRegionDdlRequest, RegionCatchupRequest,
     RegionCloseRequest, RegionOpenRequest, RegionRequest,
 };
-use store_api::storage::RegionId;
+use store_api::storage::{RegionId, ReplicaRequirement};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{self, timeout};
 use tonic::{Request, Response, Result as TonicResult};
@@ -120,6 +122,23 @@ pub struct RegionServer {
     flight_compression: FlightCompression,
     suspend: Arc<AtomicBool>,
 }
+
+const _: fn(&RegionServer) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let RegionServer {
+        inner,
+        flight_compression,
+        suspend,
+    } = this;
+    assert_send_sync(inner);
+    assert_send_sync(flight_compression);
+    assert_send_sync(suspend);
+};
+
+// SAFETY: Every field of `RegionServer` is verified `Send + Sync` by the exhaustive
+// destructuring above.
+unsafe impl Send for RegionServer {}
+unsafe impl Sync for RegionServer {}
 
 pub struct RegionStat {
     pub region_id: RegionId,
@@ -289,6 +308,16 @@ impl RegionServer {
         region_id: RegionId,
         request: RegionRequest,
     ) -> Result<RegionResponse> {
+        let fut: futures::future::BoxFuture<'_, Result<RegionResponse>> =
+            Box::pin(self.handle_request_dispatch(region_id, request));
+        fut.await
+    }
+
+    async fn handle_request_dispatch(
+        &self,
+        region_id: RegionId,
+        request: RegionRequest,
+    ) -> Result<RegionResponse> {
         if RegionServerInner::is_ingest_request(&request) {
             let inner = self.inner.clone();
             let request_type = request.request_type();
@@ -306,6 +335,7 @@ impl RegionServer {
         &self,
         region_id: RegionId,
         ctx: Option<QueryContextRef>,
+        replica_requirement: ReplicaRequirement,
     ) -> Result<Arc<dyn TableProvider>> {
         let status = self
             .inner
@@ -321,7 +351,7 @@ impl RegionServer {
         let provider = self
             .inner
             .table_provider_factory
-            .create(region_id, status.into_engine(), ctx)
+            .create(region_id, status.into_engine(), ctx, replica_requirement)
             .await
             .context(ExecuteLogicalPlanSnafu)?;
 
@@ -1011,6 +1041,34 @@ impl RegionServer {
         Ok(result)
     }
 
+    async fn handle_warmup_table(
+        &self,
+        request: api::v1::region::WarmupTableRequest,
+    ) -> Result<RegionResponse> {
+        let engine = self.mito_engine().context(UnexpectedSnafu {
+            violated: "mito engine not available",
+        })?;
+        let range = request
+            .time_range
+            .map(|range| {
+                common_time::range::TimestampRange::with_unit(
+                    range.start,
+                    range.end,
+                    common_time::timestamp::TimeUnit::Nanosecond,
+                )
+                .context(error::InvalidWarmupRequestSnafu {
+                    reason: "Invalid warmup time range",
+                })
+            })
+            .transpose()?;
+        let ids: Vec<_> = request
+            .region_ids
+            .into_iter()
+            .map(RegionId::from_u64)
+            .collect();
+        Ok(RegionResponse::new(engine.warmup_table(&ids, range).await))
+    }
+
     async fn handle_sync_region_request(&self, request: &SyncRequest) -> Result<RegionResponse> {
         let region_id = RegionId::from_u64(request.region_id);
         let manifest_info = request
@@ -1041,6 +1099,23 @@ impl RegionServer {
         .trace(span)
         .await
         .map(|_| RegionResponse::new(AffectedRows::default()))
+    }
+
+    async fn handle_clear_cache(
+        &self,
+        request: api::v1::region::ClearCacheRequest,
+    ) -> Result<RegionResponse> {
+        let engine = self.mito_engine().context(UnexpectedSnafu {
+            violated: "mito engine not available",
+        })?;
+        let target = request.cache_name.parse().map_err(|_| {
+            error::InvalidCacheRequestSnafu {
+                reason: format!("Unknown cache: {}", request.cache_name),
+            }
+            .build()
+        })?;
+        engine.cache_manager().clear_cache(target).await;
+        Ok(RegionResponse::new(1))
     }
 
     /// Handles the ListMetadata request and retrieves metadata for specified regions.
@@ -1080,7 +1155,14 @@ impl RegionServer {
         // Serialize metadata to JSON
         let json_result = serde_json::to_vec(&region_metadatas).context(SerializeJsonSnafu)?;
 
-        let response = RegionResponse::from_metadata(json_result);
+        let mut response = RegionResponse::from_metadata(json_result);
+        response
+            .extensions
+            .insert(SYNC_COLUMNS_PRIMARY_KEY_EXTENSION_KEY.to_string(), vec![]);
+        response.extensions.insert(
+            store_api::metric_engine_consts::METRIC_ASSIGNED_COLUMN_IDS_KEY.to_string(),
+            vec![],
+        );
 
         Ok(response)
     }
@@ -1271,10 +1353,12 @@ impl RegionServer {
         let failed_requests_cnt = crate::metrics::REGION_SERVER_REQUEST_FAILURE_COUNT
             .with_label_values(&[request.as_ref()]);
         let response = match request {
+            region_request::Body::WarmupTable(request) => self.handle_warmup_table(request).await,
             region_request::Body::SketchQuery(request) => self.handle_sketch_request(request).await,
             region_request::Body::Creates(_)
             | region_request::Body::Drops(_)
             | region_request::Body::Alters(_) => self.handle_batch_ddl_requests(request).await,
+            region_request::Body::ClearCache(request) => self.handle_clear_cache(request).await,
             region_request::Body::Sync(sync_request) => {
                 self.handle_sync_region_request(&sync_request).await
             }
@@ -1340,6 +1424,13 @@ impl RegionServer {
 
 #[async_trait]
 impl FlightCraft for RegionServer {
+    async fn get_flight_info(
+        &self,
+        request: Request<FlightDescriptor>,
+    ) -> TonicResult<Response<FlightInfo>> {
+        self.handle_flight_scan_bounds(request.into_inner()).await
+    }
+
     async fn do_get(
         &self,
         request: Request<Ticket>,
@@ -4053,6 +4144,11 @@ mod tests {
             .unwrap();
         let decoded_metadata: Vec<Option<RegionMetadata>> =
             serde_json::from_slice(&response.metadata).unwrap();
+        assert!(
+            response
+                .extensions
+                .contains_key(SYNC_COLUMNS_PRIMARY_KEY_EXTENSION_KEY)
+        );
         assert_eq!(metadatas, decoded_metadata);
     }
 
@@ -4806,7 +4902,7 @@ mod tests {
             assert_eq!(response.failures[0].0, failed_index);
             assert_eq!(
                 response.failures[0].1.status_code(),
-                StatusCode::InvalidArguments
+                StatusCode::RequestOutdated
             );
             let engine = server
                 .inner

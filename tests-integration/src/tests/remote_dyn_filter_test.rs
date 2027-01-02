@@ -244,6 +244,41 @@ async fn test_remote_dyn_filter_inverted_bounds_in_e2e() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_remote_dyn_filter_inverted_default_parallelism() {
+    let distributed =
+        tests::create_distributed_instance("test_remote_dyn_filter_inverted_default_parallelism")
+            .await;
+    let frontend = distributed.frontend();
+    prepare_remote_dyn_filter_inverted_tables(&frontend).await;
+    // Populate several hash partitions without adding matches in the probe SST.
+    let extra = (100..164)
+        .map(|k| format!("({k},{k})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    execute_sql(
+        &frontend,
+        &format!("INSERT INTO rdf_inv_build VALUES {extra}"),
+    )
+    .await;
+    let sql = remote_dyn_filter_inverted_join_sql();
+    let result = output_to_pretty_string(execute_sql(&frontend, sql).await).await;
+    assert_eq!(result, remote_dyn_filter_inverted_expected());
+    let explain = output_to_pretty_string(
+        execute_sql(&frontend, &format!("EXPLAIN ANALYZE VERBOSE {sql}")).await,
+    )
+    .await;
+    assert_contains(&explain, "MergeScanExec");
+    if SessionConfig::new().target_partitions() > 1 {
+        assert_contains(&explain, "HashJoinExec: mode=Partitioned");
+        assert_seq_scan_dyn_filter_contains(&explain, &["CASE", "WHEN", "ELSE false END"]);
+    }
+    assert!(
+        seq_scan_dynamic_inverted_filtered_rows(&explain) > 0,
+        "{explain}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_remote_dyn_filter_inverted_bounds_in_standalone() {
     common_telemetry::init_default_ut_logging();
 

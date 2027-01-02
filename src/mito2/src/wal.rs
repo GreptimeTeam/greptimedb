@@ -33,9 +33,11 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use snafu::{OptionExt, ResultExt};
+#[cfg(test)]
+use store_api::logstore::AppendBatchResponse;
 use store_api::logstore::entry::Entry;
 use store_api::logstore::provider::Provider;
-use store_api::logstore::{AppendBatchResponse, AppendTicket, LogStore, WalReadUpperBound};
+use store_api::logstore::{AppendTicket, LogStore, WalReadUpperBound};
 use store_api::storage::RegionId;
 use tokio::sync::watch;
 
@@ -43,6 +45,7 @@ use crate::error::{
     BuildEntrySnafu, CheckWalHistorySnafu, DeleteWalSnafu, HandoffWalSnafu, ReadNodeWalSnafu,
     RemoteWalUnsupportedSnafu, ResolveWalProviderSnafu, Result, WaitWalDurableSnafu, WriteWalSnafu,
 };
+use crate::manifest::action::PendingTail;
 use crate::wal::entry_reader::{LogStoreEntryReader, WalEntryReader, decode_raw_entry};
 use crate::wal::raw_entry_reader::{LogStoreRawEntryReader, RegionRawEntryReader};
 
@@ -50,6 +53,40 @@ use crate::wal::raw_entry_reader::{LogStoreRawEntryReader, RegionRawEntryReader}
 pub type EntryId = store_api::logstore::entry::Id;
 /// A stream that yields tuple of WAL entry id and corresponding entry.
 pub type WalEntryStream<'a> = BoxStream<'a, Result<(EntryId, WalEntry)>>;
+
+/// The entry id through which the WAL of a region can be released on this node.
+///
+/// The region may still have to recover [PendingTail]s at or below its flushed entry id, so every
+/// release has to state what happens to them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WalRelease(EntryId);
+
+impl WalRelease {
+    /// Releases entries through `upto`, but none of a pending tail of node `node_id`.
+    pub(crate) fn keeping_tails(
+        pending_tails: &[PendingTail],
+        node_id: Option<u64>,
+        upto: EntryId,
+    ) -> Self {
+        let upto = pending_tails
+            .iter()
+            .filter(|tail| Some(tail.node_id) == node_id)
+            .map(|tail| tail.after)
+            .fold(upto, EntryId::min);
+        Self(upto)
+    }
+
+    /// Releases entries through `upto`, including those of pending tails. Only for a region that
+    /// is never recovered again.
+    pub(crate) fn discarding_tails(upto: EntryId) -> Self {
+        Self(upto)
+    }
+
+    /// Returns the last entry id to release.
+    pub(crate) fn upto(self) -> EntryId {
+        self.0
+    }
+}
 
 /// Waits until the WAL of one region is durable through an entry id.
 ///
@@ -167,16 +204,16 @@ impl<S: LogStore> Wal<S> {
     /// Returns a [OnRegionOpened] function.
     pub(crate) fn on_region_opened(
         &self,
-    ) -> impl FnOnce(RegionId, EntryId, &Provider) -> BoxFuture<Result<()>> {
+    ) -> impl FnOnce(RegionId, WalRelease, &Provider) -> BoxFuture<Result<()>> {
         let store = self.store.clone();
-        move |region_id, last_entry_id, provider| -> BoxFuture<'_, Result<()>> {
+        move |region_id, release, provider| -> BoxFuture<'_, Result<()>> {
             if let Provider::Noop = provider {
                 debug!("Skip obsolete for region: {}", region_id);
                 return Box::pin(async move { Ok(()) });
             }
             Box::pin(async move {
                 store
-                    .obsolete(provider, region_id, last_entry_id)
+                    .obsolete(provider, region_id, release.upto())
                     .await
                     .map_err(BoxedError::new)
                     .context(DeleteWalSnafu { region_id })
@@ -326,18 +363,18 @@ impl<S: LogStore> Wal<S> {
         reader.read(provider, start_id)
     }
 
-    /// Mark entries whose ids `<= last_id` as deleted.
-    pub async fn obsolete(
+    /// Marks the entries that `release` covers as deleted.
+    pub(crate) async fn obsolete(
         &self,
         region_id: RegionId,
-        last_id: EntryId,
+        release: WalRelease,
         provider: &Provider,
     ) -> Result<()> {
         if let Provider::Noop = provider {
             return Ok(());
         }
         self.store
-            .obsolete(provider, region_id, last_id)
+            .obsolete(provider, region_id, release.upto())
             .await
             .map_err(BoxedError::new)
             .context(DeleteWalSnafu { region_id })
@@ -369,17 +406,17 @@ impl<S: LogStore> Wal<S> {
 
     /// Queues a persistent release through the region's safe recovery watermark.
     /// Success acknowledges admission, not persistence; see [LogStore::release_entries].
-    pub async fn release_entries(
+    pub(crate) async fn release_entries(
         &self,
         region_id: RegionId,
-        entry_id: EntryId,
+        release: WalRelease,
         provider: &Provider,
     ) -> Result<()> {
         if let Provider::Noop = provider {
             return Ok(());
         }
         self.store
-            .release_entries(provider, region_id, entry_id)
+            .release_entries(provider, region_id, release.upto())
             .await
             .map_err(BoxedError::new)
             .context(DeleteWalSnafu { region_id })
@@ -388,6 +425,9 @@ impl<S: LogStore> Wal<S> {
     /// Marks all WAL entries of a region as obsolete and removes its dedicated namespace when
     /// supported by the backend.
     pub async fn obsolete_all(&self, region_id: RegionId, provider: &Provider) -> Result<()> {
+        if let Provider::Noop = provider {
+            return Ok(());
+        }
         self.store
             .obsolete_all(provider, region_id)
             .await
@@ -455,9 +495,8 @@ impl<S: LogStore> WalWriter<S> {
     }
 
     /// Write all buffered entries to the WAL.
-    pub async fn write_to_wal(&mut self) -> Result<AppendBatchResponse> {
-        // TODO(yingwen): metrics.
-
+    #[cfg(test)]
+    pub(crate) async fn write_to_wal(&mut self) -> Result<AppendBatchResponse> {
         let entries = mem::take(&mut self.entries);
         self.store
             .append_batch(entries)
@@ -520,6 +559,7 @@ mod tests {
     use store_api::storage::SequenceNumber;
 
     use super::*;
+    use crate::test_util::tail;
 
     #[test]
     fn test_flush_candidates_share_refresh_and_retry_without_progress() {
@@ -827,7 +867,8 @@ mod tests {
         writer.write_to_wal().await.unwrap();
 
         // Delete 1, 2.
-        wal.obsolete(region_id, 2, &ns).await.unwrap();
+        let release = WalRelease::keeping_tails(&[], None, 2);
+        wal.obsolete(region_id, release, &ns).await.unwrap();
 
         // Put 4.
         let mut writer = wal.writer();
@@ -838,5 +879,16 @@ mod tests {
         let stream = wal.scan(region_id, 1, &ns).unwrap();
         let actual: Vec<_> = stream.try_collect().await.unwrap();
         check_entries(&entries[2..], 3, &actual);
+    }
+
+    #[test]
+    fn test_wal_release_keeps_tails_of_node() {
+        let tails = [tail(1, 20, 25), tail(2, 5, 60), tail(1, 30, 40)];
+        let keeping = |node_id, upto| WalRelease::keeping_tails(&tails, node_id, upto).upto();
+
+        assert_eq!(keeping(Some(1), 50), 20);
+        assert_eq!(keeping(Some(1), 10), 10);
+        assert_eq!(keeping(Some(3), 50), 50);
+        assert_eq!(keeping(None, 50), 50);
     }
 }

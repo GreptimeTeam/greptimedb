@@ -37,7 +37,6 @@ use table::metadata::TableId;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::ddl::DdlContext;
-use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
 #[cfg(feature = "enterprise")]
 use crate::ddl::create_table::CreateTableProcedure;
 use crate::ddl::drop_table::{DropTableProcedure, DropTableState};
@@ -47,14 +46,17 @@ use crate::ddl::purge_dropped_table::PurgeDroppedTableProcedure;
 use crate::ddl::test_util::create_default_schema;
 use crate::ddl::test_util::create_table::test_create_table_task;
 use crate::ddl::test_util::datanode_handler::{DatanodeWatcher, NaiveDatanodeHandler};
+#[cfg(feature = "enterprise")]
+use crate::ddl::test_util::test_create_logical_table_task;
 use crate::ddl::test_util::{
     create_logical_table, create_physical_table, create_physical_table_metadata,
-    put_datanode_address, test_create_logical_table_task, test_create_physical_table_task,
+    put_datanode_address, test_create_physical_table_task,
 };
 #[cfg(feature = "enterprise")]
 use crate::ddl::undrop_table::UndropTableProcedure;
 use crate::ddl::{DetectingRegion, RegionFailureDetectorController, TableMetadata};
 use crate::error::{self, Error};
+use crate::key::dropped_table::DroppedTableKey;
 #[cfg(feature = "enterprise")]
 use crate::key::schema_name::SchemaNameKey;
 #[cfg(feature = "enterprise")]
@@ -246,6 +248,7 @@ async fn test_recovered_soft_drop_preserves_persisted_mode() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -332,6 +335,26 @@ async fn test_disabled_soft_drop_creates_hard_drop_procedure() {
     assert_eq!(None, procedure.data.retention_expires_at);
 }
 
+/// The first drop fails before it deletes the metadata.
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn test_soft_drop_deletes_record_of_failed_hard_drop() {
+    let mut context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+    let table_id = create_physical_table(&context, "foo").await;
+    let task = new_drop_table_task("foo", table_id, false);
+    let table_metadata_manager = context.table_metadata_manager.clone();
+    let dropped_table_manager = table_metadata_manager.dropped_table_manager();
+    let mut procedure = DropTableProcedure::new(task.clone(), context.clone());
+    procedure.on_prepare().await.unwrap();
+    assert!(dropped_table_manager.get(table_id).await.unwrap().is_some());
+
+    context.soft_drop_enabled = true;
+    let mut procedure = DropTableProcedure::new(task, context);
+    procedure.on_prepare().await.unwrap();
+
+    assert!(dropped_table_manager.get(table_id).await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn test_recovered_hard_drop_ignores_soft_runtime_context() {
     let (tx, mut rx) = mpsc::channel(8);
@@ -351,6 +374,7 @@ async fn test_recovered_hard_drop_ignores_soft_runtime_context() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -537,6 +561,7 @@ async fn test_on_datanode_drop_regions() {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
                 RegionRoute {
                     region: Region::new_test(RegionId::new(table_id, 2)),
@@ -545,6 +570,7 @@ async fn test_on_datanode_drop_regions() {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
                 RegionRoute {
                     region: Region::new_test(RegionId::new(table_id, 3)),
@@ -553,6 +579,7 @@ async fn test_on_datanode_drop_regions() {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
             ]),
             HashMap::new(),
@@ -629,6 +656,7 @@ async fn test_on_datanode_drop_regions_remaps_addresses_when_retrying() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -682,6 +710,7 @@ async fn test_soft_drop_closes_regions_and_keeps_tombstone() {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
                 RegionRoute {
                     region: Region::new_test(RegionId::new(table_id, 2)),
@@ -690,6 +719,7 @@ async fn test_soft_drop_closes_regions_and_keeps_tombstone() {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
             ]),
             HashMap::new(),
@@ -805,6 +835,7 @@ async fn test_soft_drop_keeps_metadata_live_until_regions_close() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -962,6 +993,7 @@ async fn test_hard_drop_keeps_delete_tombstone_flow() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -1187,6 +1219,7 @@ async fn test_undrop_table_restores_metadata_and_reopens_regions() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -1297,6 +1330,7 @@ async fn test_undrop_table_opens_regions_before_restoring_live_metadata() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -1356,6 +1390,7 @@ async fn test_undrop_logical_table_skips_datanode_open() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -1446,6 +1481,7 @@ async fn test_soft_drop_metric_physical_table_remains_enabled() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -1704,6 +1740,7 @@ async fn test_undrop_table_closes_opened_regions_when_restore_metadata_races_wit
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -2052,6 +2089,7 @@ async fn test_purge_dropped_table_cleans_regions_offline_and_deletes_tombstone()
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -2599,6 +2637,7 @@ async fn test_purge_dropped_table_by_id_selects_tombstone_when_live_table_exists
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -2669,19 +2708,8 @@ async fn test_on_rollback() {
         TableRouteValue::Physical(table_route),
     )
     .await;
-    // The create logical table procedure.
     let physical_table_id = table_id;
-    // Creates the logical table metadata.
-    let task = test_create_logical_table_task("foo");
-    let mut procedure =
-        CreateLogicalTablesProcedure::new(vec![task], physical_table_id, ddl_context.clone());
-    procedure.on_prepare().await.unwrap();
     let ctx = new_test_procedure_context();
-    procedure.execute(&ctx).await.unwrap();
-    // Triggers procedure to create table metadata
-    let status = procedure.execute(&ctx).await.unwrap();
-    let table_ids = status.downcast_output_ref::<Vec<u32>>().unwrap();
-    assert_eq!(*table_ids, vec![1025]);
 
     let expected_kvs = kv_backend.dump();
     // Drops the physical table
@@ -2708,13 +2736,18 @@ async fn test_on_rollback() {
         // Rollback again
         assert!(procedure.rollback_supported());
         procedure.rollback(&ctx).await.unwrap();
-        let kvs = kv_backend.dump();
+        let mut kvs = kv_backend.dump();
+        // GC deletes the record of a table that still exists.
+        let record = DroppedTableKey::new(physical_table_id).to_bytes();
+        assert!(kvs.remove(&record).is_some());
         assert_eq!(kvs, expected_kvs);
     }
 
     // Drops the logical table
+    let logical_id = create_logical_table(ddl_context.clone(), physical_table_id, "foo").await;
+    assert_eq!(1025, logical_id);
     ddl_context.soft_drop_enabled = false;
-    let task = new_drop_table_task("foo", table_ids[0], false);
+    let task = new_drop_table_task("foo", logical_id, false);
     let mut procedure = DropTableProcedure::new(task, ddl_context.clone());
     procedure.on_prepare().await.unwrap();
     assert!(!procedure.rollback_supported());

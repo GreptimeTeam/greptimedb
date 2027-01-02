@@ -45,9 +45,7 @@ use crate::error::{
     ApplyInvertedIndexSnafu, BuildIndexApplierSnafu, MetadataSnafu, PuffinBuildReaderSnafu,
     PuffinReadBlobSnafu, Result,
 };
-use crate::metrics::{
-    DYNAMIC_INDEX_APPLY_MEMORY_USAGE, INDEX_APPLY_ELAPSED, INDEX_APPLY_MEMORY_USAGE,
-};
+use crate::metrics::{INDEX_APPLY_ELAPSED, INDEX_APPLY_MEMORY_USAGE};
 use crate::sst::file::RegionIndexId;
 use crate::sst::index::inverted_index::INDEX_BLOB_TYPE;
 use crate::sst::index::puffin_manager::{BlobReader, PuffinManagerFactory, SstPuffinManager};
@@ -148,12 +146,8 @@ pub(crate) struct InvertedIndexApplier {
     /// All collected predicates.
     predicates: BTreeMap<IndexTarget, Vec<Predicate>>,
 
-    /// Whether memory is charged to the dynamic rather than static metric.
-    dynamic_metrics: bool,
     /// Default apply plan built from all collected predicates.
     default_plan: SstApplyPlan,
-    /// Memory charged to the gauge by `default_plan`, released on drop.
-    memory_usage: i64,
 
     /// Expected predicate target types from the latest region metadata.
     expected_predicate_target_types: BTreeMap<IndexTarget, ConcreteDataType>,
@@ -169,7 +163,6 @@ pub(crate) struct SstApplyPlan {
 
 impl InvertedIndexApplier {
     /// Creates a new `InvertedIndexApplier`.
-    #[cfg(test)]
     pub fn new(
         table_dir: String,
         path_type: PathType,
@@ -178,37 +171,12 @@ impl InvertedIndexApplier {
         predicates: BTreeMap<IndexTarget, Vec<Predicate>>,
         expected_predicate_target_types: BTreeMap<IndexTarget, ConcreteDataType>,
     ) -> Result<Self> {
-        Self::new_with_metrics(
-            table_dir,
-            path_type,
-            store,
-            puffin_manager_factory,
-            predicates,
-            expected_predicate_target_types,
-            false,
-        )
-    }
-
-    pub(crate) fn new_with_metrics(
-        table_dir: String,
-        path_type: PathType,
-        store: ObjectStore,
-        puffin_manager_factory: PuffinManagerFactory,
-        predicates: BTreeMap<IndexTarget, Vec<Predicate>>,
-        expected_predicate_target_types: BTreeMap<IndexTarget, ConcreteDataType>,
-        dynamic_metrics: bool,
-    ) -> Result<Self> {
         let remote_puffin_manager = puffin_manager_factory.build(
             store.clone(),
             RegionFilePathFactory::new(table_dir.clone(), path_type),
         );
         let default_plan = Self::build_apply_plan(&predicates)?;
-        let bytes = default_plan.index_applier.memory_usage() as i64;
-        if dynamic_metrics {
-            DYNAMIC_INDEX_APPLY_MEMORY_USAGE.add(bytes);
-        } else {
-            INDEX_APPLY_MEMORY_USAGE.add(bytes);
-        }
+        INDEX_APPLY_MEMORY_USAGE.add(default_plan.index_applier.memory_usage() as i64);
 
         Ok(Self {
             table_dir,
@@ -222,9 +190,7 @@ impl InvertedIndexApplier {
             inverted_index_cache: None,
             puffin_metadata_cache: None,
             predicates,
-            dynamic_metrics,
             default_plan,
-            memory_usage: bytes,
             expected_predicate_target_types,
         })
     }
@@ -531,11 +497,7 @@ impl InvertedIndexApplier {
 
 impl Drop for InvertedIndexApplier {
     fn drop(&mut self) {
-        if self.dynamic_metrics {
-            DYNAMIC_INDEX_APPLY_MEMORY_USAGE.sub(self.memory_usage);
-        } else {
-            INDEX_APPLY_MEMORY_USAGE.sub(self.memory_usage);
-        }
+        INDEX_APPLY_MEMORY_USAGE.sub(self.default_plan.index_applier.memory_usage() as i64);
     }
 }
 

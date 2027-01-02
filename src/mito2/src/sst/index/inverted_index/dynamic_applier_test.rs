@@ -14,13 +14,11 @@
 
 //! Tests of the live-handle dynamic inverted-index applier.
 //!
-//! Covers the phase-1 admission matrix, the NULL guards, the live handle (add,
-//! generation change, reset), fail-open on an unknown index, rename and type drift, the
-//! differential result check against the parquet-only path, and the measurement of the
-//! three arms (static index, parquet prefilter, live-handle index).
+//! Covers the phase-1 admission matrix, the partitioned CASE union, the NULL guards, the
+//! live handle (add, generation change), fail-open on an unknown index, rename and type
+//! drift, and the differential result check against the parquet-only path.
 
 use std::collections::HashSet;
-use std::time::Instant;
 
 use api::v1::SemanticType;
 use datafusion::physical_plan::PhysicalExpr;
@@ -28,7 +26,6 @@ use datafusion::physical_plan::expressions::{
     BinaryExpr as PhysicalBinaryExpr, CaseExpr, CastExpr, Column as PhysicalColumn,
     DynamicFilterPhysicalExpr, InListExpr, IsNullExpr, NotExpr, lit, try_cast,
 };
-use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{Expr, Operator, col};
 use datatypes::arrow::array::{
@@ -41,7 +38,6 @@ use datatypes::arrow::datatypes::{
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::ColumnSchema;
-use futures::TryStreamExt;
 use mito_codec::row_converter::{DensePrimaryKeyCodec, PrimaryKeyCodecExt, SortField};
 use parquet::basic::Type as PhysicalType;
 use parquet::file::metadata::{
@@ -50,23 +46,16 @@ use parquet::file::metadata::{
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::{SchemaDescriptor, Type};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataBuilder};
-use store_api::region_engine::{PartitionRange, RegionScanner};
 use store_api::region_request::PathType;
 use store_api::storage::RegionId;
 use table::predicate::Predicate;
 
 use super::*;
-use crate::access_layer::{AccessLayer, Metrics, RegionFilePathFactory, WriteType};
+use crate::access_layer::{Metrics, RegionFilePathFactory, WriteType};
 use crate::cache::{CacheManager, CacheStrategy};
 use crate::config::IndexConfig;
 use crate::read::flat_projection::FlatProjectionMapper;
-use crate::read::pruner::{PartitionPruner, Pruner};
-use crate::read::range_cache::build_range_cache_key;
 use crate::read::read_columns::ReadColumns;
-use crate::read::scan_region::{PredicateGroup, ScanInput, StreamContext};
-use crate::read::scan_util::PartitionMetrics;
-use crate::read::seq_scan::{FlatReadMode, SeqScan};
-use crate::read::series_scan::{SeriesRangeCachePause, SeriesScan};
 use crate::region::options::{IndexOptions, InvertedIndexOptions};
 use crate::sst::file::{FileHandle, FileMeta};
 use crate::sst::file_purger::NoopFilePurger;
@@ -77,7 +66,6 @@ use crate::sst::parquet::metadata::MetadataLoader;
 use crate::sst::parquet::reader::{
     MetadataCacheMetrics, ParquetReader, ParquetReaderBuilder, ReaderMetrics,
 };
-use crate::sst::parquet::row_group::ParquetFetchMetricsData;
 use crate::sst::parquet::row_selection::RowGroupSelection;
 use crate::sst::parquet::writer::ParquetWriter;
 use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
@@ -262,7 +250,7 @@ fn phys_col(name: &str) -> Arc<dyn PhysicalExpr> {
     phys_col_on(&fixture_arrow_schema(), name)
 }
 
-fn phys_in_list_on(name: &str, values: Vec<ScalarValue>, negated: bool) -> Arc<dyn PhysicalExpr> {
+fn phys_in_list(name: &str, values: Vec<ScalarValue>, negated: bool) -> Arc<dyn PhysicalExpr> {
     let schema = fixture_arrow_schema();
     let list = values
         .into_iter()
@@ -271,13 +259,7 @@ fn phys_in_list_on(name: &str, values: Vec<ScalarValue>, negated: bool) -> Arc<d
     Arc::new(InListExpr::try_new(phys_col(name), list, negated, &schema).unwrap())
 }
 
-fn phys_in_list(name: &str, values: Vec<ScalarValue>, negated: bool) -> Arc<dyn PhysicalExpr> {
-    phys_in_list_on(name, values, negated)
-}
-
 fn phys_eq(name: &str, value: ScalarValue) -> Arc<dyn PhysicalExpr> {
-    let schema = fixture_arrow_schema();
-    let _ = &schema;
     Arc::new(PhysicalBinaryExpr::new(
         phys_col(name),
         Operator::Eq,
@@ -286,8 +268,6 @@ fn phys_eq(name: &str, value: ScalarValue) -> Arc<dyn PhysicalExpr> {
 }
 
 fn phys_cmp(name: &str, op: Operator, value: ScalarValue) -> Arc<dyn PhysicalExpr> {
-    let schema = fixture_arrow_schema();
-    let _ = &schema;
     Arc::new(PhysicalBinaryExpr::new(phys_col(name), op, lit(value)))
 }
 
@@ -296,8 +276,6 @@ fn phys_combine(
     op: Operator,
     right: Arc<dyn PhysicalExpr>,
 ) -> Arc<dyn PhysicalExpr> {
-    let schema = fixture_arrow_schema();
-    let _ = &schema;
     Arc::new(PhysicalBinaryExpr::new(left, op, right))
 }
 
@@ -330,6 +308,19 @@ fn logical_atom(name: &str, values: Vec<ScalarValue>) -> Expr {
             .collect(),
         negated: false,
     })
+}
+
+/// Builds a boolean dynamic CASE filter.
+fn case_filter(
+    route: Option<Arc<dyn PhysicalExpr>>,
+    branches: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)>,
+    else_expr: Option<Arc<dyn PhysicalExpr>>,
+) -> Arc<dyn PhysicalExpr> {
+    Arc::new(CaseExpr::try_new(route, branches, else_expr).unwrap())
+}
+
+fn bool_lit(value: bool) -> Arc<dyn PhysicalExpr> {
+    lit(ScalarValue::Boolean(Some(value)))
 }
 
 // ---------------------------------------------------------------------------
@@ -400,7 +391,7 @@ fn test_dynamic_index_admission_matrix() {
             datafusion::physical_plan::expressions::IsNotNullExpr::new(phys_col("tag"))
         )])
     );
-    // Rejected: CASE.
+    // Rejected: a CASE whose branch is not a necessary membership.
     let case = CaseExpr::try_new(
         None,
         vec![(
@@ -601,7 +592,7 @@ fn test_dynamic_index_admission_matrix() {
         &ConcreteDataType::string_datatype()
     ));
 
-    // Rejected: two guarded columns.
+    // Two guarded columns: the first eligible tag column is kept.
     let two_columns = phys_combine(
         phys_in_list("tag", int64_list(&[1, 2]), false),
         Operator::And,
@@ -611,7 +602,10 @@ fn test_dynamic_index_admission_matrix() {
             false,
         ),
     );
-    assert_eq!(None, admit(vec![two_columns]));
+    let admitted = admit_dynamic_filters(&metadata, &indexed, &schema, &[two_columns])
+        .expect("the first eligible tag is kept");
+    assert_eq!("tag", admitted.column.name);
+    assert_eq!(1, admitted.atoms.len());
 }
 
 #[test]
@@ -660,7 +654,7 @@ fn test_dynamic_index_extracts_membership_under_bounds_and_skips_unsupported_sib
     // A bounds-only filter still declines.
     assert!(admit(vec![bounds.clone()]).is_none());
 
-    // No descent through OR, CASE or NOT: a positive IN inside them is not extracted.
+    // No descent through OR or NOT; a CASE whose THEN branch is not membership declines.
     let in_or = phys_combine(
         phys_in_list("tag", int64_list(&[1]), false),
         Operator::Or,
@@ -698,6 +692,226 @@ fn test_dynamic_index_extracts_membership_under_bounds_and_skips_unsupported_sib
         let filter = phys_combine(bounds.clone(), Operator::And, bad_expr);
         assert!(admit(vec![filter]).is_none());
     }
+}
+
+/// A partitioned join publishes a routed CASE whose branches carry
+/// `bounds AND IN` / equality membership and whose ELSE is false. The union of every
+/// branch's necessary set is a necessary condition.
+#[test]
+fn test_dynamic_index_partitioned_case_unions_branch_membership() {
+    let metadata = test_metadata();
+    let indexed = indexed_column_ids(&metadata);
+    let schema = fixture_arrow_schema();
+    let admit =
+        |expr: Arc<dyn PhysicalExpr>| admit_dynamic_filters(&metadata, &indexed, &schema, &[expr]);
+    let bounds = || {
+        phys_combine(
+            phys_cmp("tag", Operator::GtEq, ScalarValue::Int64(Some(0))),
+            Operator::And,
+            phys_cmp("tag", Operator::LtEq, ScalarValue::Int64(Some(100))),
+        )
+    };
+    let when = |value: i64| lit(ScalarValue::Int64(Some(value)));
+
+    // `CASE tag WHEN 0 THEN bounds AND IN (1, 2) WHEN 1 THEN tag = 3
+    //  WHEN 2 THEN false ELSE false END`
+    let case = case_filter(
+        Some(phys_col("tag")),
+        vec![
+            (
+                when(0),
+                phys_combine(
+                    bounds(),
+                    Operator::And,
+                    phys_in_list("tag", int64_list(&[1, 2]), false),
+                ),
+            ),
+            (when(1), phys_eq("tag", ScalarValue::Int64(Some(3)))),
+            (when(2), bool_lit(false)),
+        ],
+        Some(bool_lit(false)),
+    );
+    let admitted = admit(case).expect("the partitioned CASE union is admitted");
+    assert_eq!("tag", admitted.column.name);
+    assert_eq!(TAG_COLUMN_ID, admitted.column.column_id);
+    assert_eq!(
+        vec![logical_atom("tag", int64_list(&[1, 2, 3]))],
+        admitted.atoms
+    );
+
+    // Membership conjuncts within one branch intersect before the branches are unioned.
+    let case = case_filter(
+        Some(phys_col("tag")),
+        vec![
+            (
+                when(0),
+                phys_combine(
+                    phys_in_list("tag", int64_list(&[1, 2, 3]), false),
+                    Operator::And,
+                    phys_eq("tag", ScalarValue::Int64(Some(2))),
+                ),
+            ),
+            (when(1), phys_eq("tag", ScalarValue::Int64(Some(4)))),
+        ],
+        Some(bool_lit(false)),
+    );
+    let admitted = admit(case).expect("the branch intersection is admitted");
+    assert_eq!(
+        vec![logical_atom("tag", int64_list(&[2, 4]))],
+        admitted.atoms
+    );
+
+    // A searched CASE needs no router; each WHEN still selects a membership branch.
+    let case = case_filter(
+        None,
+        vec![
+            (
+                phys_eq("tag", ScalarValue::Int64(Some(1))),
+                phys_in_list("tag", int64_list(&[5, 6]), false),
+            ),
+            (
+                phys_eq("tag", ScalarValue::Int64(Some(2))),
+                phys_eq("tag", ScalarValue::Int64(Some(7))),
+            ),
+        ],
+        Some(bool_lit(false)),
+    );
+    let admitted = admit(case).expect("the searched CASE union is admitted");
+    assert_eq!(
+        vec![logical_atom("tag", int64_list(&[5, 6, 7]))],
+        admitted.atoms
+    );
+}
+
+#[test]
+fn test_dynamic_index_partitioned_case_declines_unsupported_shapes() {
+    let metadata = test_metadata();
+    let indexed = indexed_column_ids(&metadata);
+    let schema = fixture_arrow_schema();
+    let admit =
+        |expr: Arc<dyn PhysicalExpr>| admit_dynamic_filters(&metadata, &indexed, &schema, &[expr]);
+    let when = |value: i64| lit(ScalarValue::Int64(Some(value)));
+    let membership = || phys_in_list("tag", int64_list(&[1, 2]), false);
+    let bounds_only = || phys_cmp("tag", Operator::GtEq, ScalarValue::Int64(Some(1)));
+    let one_branch = |then_expr: Arc<dyn PhysicalExpr>,
+                      else_expr: Option<Arc<dyn PhysicalExpr>>| {
+        case_filter(Some(phys_col("tag")), vec![(when(0), then_expr)], else_expr)
+    };
+
+    // ELSE must be an explicit false. `CaseExpr::try_new` normalizes a NULL literal to a
+    // missing ELSE, so both NULL and absent ELSE decline, as does true.
+    assert!(admit(one_branch(membership(), None)).is_none());
+    assert!(admit(one_branch(membership(), Some(bool_lit(true)))).is_none());
+
+    // Every non-false branch must contribute membership; bounds-only and true branches
+    // decline the whole CASE.
+    for then_expr in [bounds_only(), bool_lit(true)] {
+        let case = case_filter(
+            Some(phys_col("tag")),
+            vec![(when(0), membership()), (when(1), then_expr)],
+            Some(bool_lit(false)),
+        );
+        assert!(admit(case).is_none());
+    }
+    // A CASE whose only branch is false contributes an empty union and declines.
+    let false_only = case_filter(
+        Some(phys_col("tag")),
+        vec![(when(0), bool_lit(false))],
+        Some(bool_lit(false)),
+    );
+    assert!(admit(false_only).is_none());
+
+    // Mixed columns, whether across branches or within one conjunction, decline.
+    let payload_member = phys_in_list(
+        "payload",
+        vec![ScalarValue::Utf8(Some("a".to_string()))],
+        false,
+    );
+    let mixed_branches = case_filter(
+        Some(phys_col("tag")),
+        vec![(when(0), membership()), (when(1), payload_member.clone())],
+        Some(bool_lit(false)),
+    );
+    assert!(admit(mixed_branches).is_none());
+    let mixed_conjunction = case_filter(
+        Some(phys_col("tag")),
+        vec![(
+            when(0),
+            phys_combine(membership(), Operator::And, payload_member),
+        )],
+        Some(bool_lit(false)),
+    );
+    assert!(admit(mixed_conjunction).is_none());
+    let other_column = case_filter(
+        Some(phys_col("tag")),
+        vec![(
+            when(0),
+            phys_in_list(
+                "payload",
+                vec![ScalarValue::Utf8(Some("a".to_string()))],
+                false,
+            ),
+        )],
+        Some(bool_lit(false)),
+    );
+    assert!(admit(other_column).is_none());
+
+    // NULL list literals and empty intersections decline.
+    let null_literal = case_filter(
+        Some(phys_col("tag")),
+        vec![(
+            when(0),
+            phys_in_list(
+                "tag",
+                vec![ScalarValue::Int64(Some(1)), ScalarValue::Int64(None)],
+                false,
+            ),
+        )],
+        Some(bool_lit(false)),
+    );
+    assert!(admit(null_literal).is_none());
+    let empty_intersection = case_filter(
+        Some(phys_col("tag")),
+        vec![(
+            when(0),
+            phys_combine(
+                phys_in_list("tag", int64_list(&[1]), false),
+                Operator::And,
+                phys_in_list("tag", int64_list(&[2]), false),
+            ),
+        )],
+        Some(bool_lit(false)),
+    );
+    assert!(admit(empty_intersection).is_none());
+
+    // A null-preserving OR wrapper is not entered.
+    let valid = one_branch(membership(), Some(bool_lit(false)));
+    let wrapped = phys_combine(
+        Arc::new(IsNullExpr::new(phys_col("tag"))),
+        Operator::Or,
+        valid,
+    );
+    assert!(admit(wrapped).is_none());
+
+    // The union budget is all-or-nothing: one value past it declines.
+    let over = MAX_CASE_UNION_VALUES + 1;
+    let split = over / 2;
+    let values: Vec<i64> = (0..over as i64).collect();
+    let large = case_filter(
+        Some(phys_col("tag")),
+        vec![
+            (
+                when(0),
+                phys_in_list("tag", int64_list(&values[..split]), false),
+            ),
+            (
+                when(1),
+                phys_in_list("tag", int64_list(&values[split..]), false),
+            ),
+        ],
+        Some(bool_lit(false)),
+    );
+    assert!(admit(large).is_none());
 }
 
 /// A `STRING` primary-key tag is read as `Dictionary(UInt32, Utf8)`, so a join reaches it
@@ -864,9 +1078,9 @@ fn test_dynamic_index_admits_dictionary_string_tag() {
 }
 
 #[test]
-fn test_dynamic_index_declines_two_indexed_tags() {
-    // Two indexed tags both stay tracked, so the multi-column publication still degrades
-    // instead of combining two index selections.
+fn test_dynamic_index_keeps_one_of_two_indexed_tags() {
+    // Both indexed tags stay tracked; one column's atoms are retained and the other is
+    // dropped instead of declining the whole translation.
     let two_tags = two_tag_metadata();
     let two_schema = two_tag_arrow_schema();
     let eq_on = |name: &str| -> Arc<dyn PhysicalExpr> {
@@ -889,15 +1103,73 @@ fn test_dynamic_index_declines_two_indexed_tags() {
         )
         .len()
     );
-    assert!(
-        admit_dynamic_filters(
-            &two_tags,
-            &two_indexed,
-            &two_schema,
-            &[eq_on("tag_a"), eq_on("tag_b")],
-        )
-        .is_none()
+    let admitted = admit_dynamic_filters(
+        &two_tags,
+        &two_indexed,
+        &two_schema,
+        &[eq_on("tag_a"), eq_on("tag_b")],
+    )
+    .expect("one indexed tag stays admitted");
+    assert_eq!("tag_a", admitted.column.name);
+    assert_eq!(TAG_COLUMN_ID, admitted.column.column_id);
+    assert_eq!(
+        vec![col("tag_a").eq(Expr::Literal(ScalarValue::Int64(Some(1)), None))],
+        admitted.atoms
     );
+
+    // A malformed first tag does not prevent keeping the second tag.
+    let bad_a: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+        phys_col_on(&two_schema, "tag_a"),
+        Operator::Eq,
+        lit(ScalarValue::Float64(Some(1.5))),
+    ));
+    let admitted = admit_dynamic_filters(
+        &two_tags,
+        &two_indexed,
+        &two_schema,
+        &[bad_a, eq_on("tag_b")],
+    )
+    .expect("the second tag is kept when the first is malformed");
+    assert_eq!("tag_b", admitted.column.name);
+    assert_eq!(PAYLOAD_COLUMN_ID, admitted.column.column_id);
+
+    // The retained column carries its own nullable flag for the per-file NULL guard.
+    let mut nullable_metadata = (*two_tags).clone();
+    nullable_metadata.column_metadatas[0].column_schema = ColumnSchema::new(
+        "tag_a".to_string(),
+        ConcreteDataType::int64_datatype(),
+        true,
+    )
+    .with_inverted_index(true);
+    let nullable_metadata = Arc::new(nullable_metadata);
+    let admitted = admit_dynamic_filters(
+        &nullable_metadata,
+        &two_indexed,
+        &two_schema,
+        &[eq_on("tag_a"), eq_on("tag_b")],
+    )
+    .unwrap();
+    assert_eq!("tag_a", admitted.column.name);
+    assert!(admitted.column.nullable);
+    let format = test_read_format(&nullable_metadata);
+    assert!(guards_pass(
+        &admitted.column,
+        &nullable_metadata,
+        &format,
+        &synthetic_parquet_meta(Some(0))
+    ));
+    assert!(!guards_pass(
+        &admitted.column,
+        &nullable_metadata,
+        &format,
+        &synthetic_parquet_meta(Some(1))
+    ));
+    assert!(!guards_pass(
+        &admitted.column,
+        &nullable_metadata,
+        &format,
+        &synthetic_parquet_meta(None)
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -1088,20 +1360,20 @@ fn test_dynamic_index_null_guards() {
         )
         .is_some()
     );
-    // A second guarded child (another column) is declined.
-    assert!(
-        admit_dynamic_filters(
-            &metadata,
-            &indexed_column_ids(&metadata),
-            &schema,
-            &[phys_combine(
-                phys_in_list("tag", int64_list(&[1]), false),
-                Operator::And,
-                phys_eq("payload", ScalarValue::Utf8(Some("a".to_string()))),
-            )]
-        )
-        .is_none()
-    );
+    // A second guarded child (another column) is dropped, keeping the eligible tag.
+    let admitted = admit_dynamic_filters(
+        &metadata,
+        &indexed_column_ids(&metadata),
+        &schema,
+        &[phys_combine(
+            phys_in_list("tag", int64_list(&[1]), false),
+            Operator::And,
+            phys_eq("payload", ScalarValue::Utf8(Some("a".to_string()))),
+        )],
+    )
+    .expect("the eligible tag is kept");
+    assert_eq!("tag", admitted.column.name);
+    assert_eq!(1, admitted.atoms.len());
 }
 
 // ---------------------------------------------------------------------------
@@ -1287,28 +1559,6 @@ fn test_cache() -> std::sync::Arc<CacheManager> {
     )
 }
 
-fn static_applier(
-    env: &TestEnv,
-    object_store: object_store::ObjectStore,
-    metadata: std::sync::Arc<RegionMetadata>,
-    exprs: &[Expr],
-    cache: &std::sync::Arc<CacheManager>,
-) -> Option<std::sync::Arc<InvertedIndexApplier>> {
-    InvertedIndexApplierBuilder::new(
-        FILE_DIR.to_string(),
-        PathType::Bare,
-        object_store,
-        &metadata,
-        metadata.inverted_indexed_column_ids(std::iter::empty()),
-        env.get_puffin_manager(),
-    )
-    .with_inverted_index_cache(cache.inverted_index_cache().cloned())
-    .with_puffin_metadata_cache(cache.puffin_metadata_cache().cloned())
-    .build(exprs)
-    .unwrap()
-    .map(std::sync::Arc::new)
-}
-
 fn dynamic_applier(
     env: &TestEnv,
     object_store: object_store::ObjectStore,
@@ -1372,71 +1622,21 @@ fn matched_rows(
     .row_count()
 }
 
-/// Reads only the guarded tag column over all files.
-///
-/// `page_size_to_fetch_store` aggregates the prefilter and the projection passes, so this
-/// probe isolates the filter-column part of a scan: it projects nothing but the tag.
-async fn probe_tag_column_bytes(
-    object_store: object_store::ObjectStore,
-    metadata: std::sync::Arc<RegionMetadata>,
-    files: &[WrittenFile],
-    index_applier: Option<std::sync::Arc<InvertedIndexApplier>>,
-    predicate: Predicate,
-) -> (u64, usize) {
-    let cache = test_cache();
-    let mut bytes = 0;
-    let mut pages = 0;
-    for file in files {
-        let builder = ParquetReaderBuilder::new(
-            FILE_DIR.to_string(),
-            PathType::Bare,
-            file.handle.clone(),
-            object_store.clone(),
-        )
-        .predicate(Some(predicate.clone()))
-        .expected_metadata(Some(metadata.clone()))
-        .inverted_index_appliers([index_applier.clone(), None])
-        .projection(Some(ReadColumns::new([TAG_COLUMN_ID])))
-        .cache(CacheStrategy::EnableAll(cache.clone()));
-        let mut metrics = ReaderMetrics::default();
-        if let Some((context, selection)) = builder.build_reader_input(&mut metrics).await.unwrap()
-        {
-            let mut reader = ParquetReader::new(std::sync::Arc::new(context), selection)
-                .await
-                .unwrap();
-            while reader.next_record_batch().await.unwrap().is_some() {}
-            let fetch = reader.fetch_metrics_snapshot();
-            bytes += fetch.page_size_to_fetch_store;
-            pages += fetch.pages_to_fetch_store;
-        }
-    }
-    (bytes, pages)
-}
-
-/// What one arm read for one file.
-#[derive(Clone)]
-struct ArmResult {
+/// What one read returned for one file.
+struct ReadResult {
     rows: Vec<(i64, i64)>,
     filter_metrics: crate::sst::parquet::reader::ReaderFilterMetrics,
-    fetch: ParquetFetchMetricsData,
-    elapsed_us: u128,
-    index_apply_us: u128,
-    index_blob_bytes: u64,
 }
 
 /// Reads one file and collects `(ts, tag)` pairs plus the reader counters.
-#[allow(clippy::too_many_arguments)]
 async fn read_file(
     object_store: object_store::ObjectStore,
     metadata: std::sync::Arc<RegionMetadata>,
     file: &WrittenFile,
     cache: &std::sync::Arc<CacheManager>,
-    index_applier: Option<std::sync::Arc<InvertedIndexApplier>>,
     predicate: Option<Predicate>,
     dynamic: Option<std::sync::Arc<DynamicInvertedIndexApplier>>,
-    enable_prefilter: bool,
-) -> ArmResult {
-    let start = Instant::now();
+) -> ReadResult {
     let builder = ParquetReaderBuilder::new(
         FILE_DIR.to_string(),
         PathType::Bare,
@@ -1445,17 +1645,14 @@ async fn read_file(
     )
     .predicate(predicate)
     .expected_metadata(Some(metadata))
-    .inverted_index_appliers([index_applier, None])
-    .enable_predicate_prefilter(enable_prefilter)
+    .enable_predicate_prefilter(false)
     .cache(CacheStrategy::EnableAll(cache.clone()))
     .dynamic_inverted_index_applier(dynamic);
 
     let mut metrics = ReaderMetrics::default();
     // The reader only fills the applier metrics when they are already present.
-    metrics.filter_metrics.inverted_index_apply_metrics = Some(Default::default());
     metrics.filter_metrics.dynamic_inverted_index_apply_metrics = Some(Default::default());
     let mut rows = Vec::new();
-    let mut fetch = ParquetFetchMetricsData::default();
     if let Some((context, selection)) = builder.build_reader_input(&mut metrics).await.unwrap() {
         let mut reader = ParquetReader::new(std::sync::Arc::new(context), selection)
             .await
@@ -1472,29 +1669,11 @@ async fn read_file(
                 rows.push((ts.value(index), tag.value(index)));
             }
         }
-        fetch = reader.fetch_metrics_snapshot();
     }
-    let elapsed_us = start.elapsed().as_micros();
-    let (index_apply_us, index_blob_bytes) = metrics
-        .filter_metrics
-        .inverted_index_apply_metrics
-        .as_ref()
-        .map(|m| (m.apply_elapsed.as_micros(), m.blob_read_bytes))
-        .unwrap_or((0, 0));
-    let dynamic_apply = metrics
-        .filter_metrics
-        .dynamic_inverted_index_apply_metrics
-        .as_ref()
-        .map(|m| (m.apply_elapsed.as_micros(), m.blob_read_bytes))
-        .unwrap_or((0, 0));
 
-    ArmResult {
+    ReadResult {
         rows,
         filter_metrics: metrics.filter_metrics,
-        fetch,
-        elapsed_us,
-        index_apply_us: index_apply_us + dynamic_apply.0,
-        index_blob_bytes: index_blob_bytes + dynamic_apply.1,
     }
 }
 
@@ -1516,648 +1695,6 @@ async fn single_file_env() -> (TestEnv, object_store::ObjectStore, WrittenFile) 
     )
     .await;
     (env, object_store, file)
-}
-
-fn cache_test_input(
-    env: &TestEnv,
-    object_store: object_store::ObjectStore,
-    metadata: &Arc<RegionMetadata>,
-    file: &WrittenFile,
-    cache: Arc<CacheManager>,
-) -> ScanInput {
-    let access = Arc::new(AccessLayer::new(
-        FILE_DIR,
-        PathType::Bare,
-        object_store,
-        env.get_puffin_manager(),
-        env.get_intermediate_manager(),
-    ));
-    let mapper = FlatProjectionMapper::new(metadata, 0..metadata.column_metadatas.len()).unwrap();
-    let predicate =
-        PredicateGroup::new(metadata, &[col("tag").gt_eq(datafusion_expr::lit(0_i64))]).unwrap();
-    ScanInput::builder(access, mapper)
-        .with_predicate(predicate)
-        .with_files(vec![file.handle.clone()])
-        .with_cache(CacheStrategy::EnableAll(cache))
-        .with_dynamic_indexed_column_ids(Some(indexed_column_ids(metadata)))
-        .build()
-}
-
-fn cache_test_context(
-    env: &TestEnv,
-    object_store: object_store::ObjectStore,
-    metadata: &Arc<RegionMetadata>,
-    file: &WrittenFile,
-    cache: Arc<CacheManager>,
-) -> Arc<StreamContext> {
-    Arc::new(StreamContext::seq_scan_ctx(cache_test_input(
-        env,
-        object_store,
-        metadata,
-        file,
-        cache,
-    )))
-}
-
-fn cache_test_partition(
-    context: &Arc<StreamContext>,
-    range: &PartitionRange,
-) -> Arc<PartitionPruner> {
-    let pruner = Arc::new(Pruner::new(context.clone(), 1));
-    pruner.add_partition_ranges(std::slice::from_ref(range));
-    Arc::new(PartitionPruner::new(pruner, std::slice::from_ref(range)))
-}
-
-fn cache_test_metrics(region_id: RegionId) -> PartitionMetrics {
-    PartitionMetrics::new(
-        region_id,
-        0,
-        "dynamic_cache_test",
-        Instant::now(),
-        true,
-        &ExecutionPlanMetricsSet::new(),
-    )
-}
-
-async fn cache_test_read(
-    context: &Arc<StreamContext>,
-    range: &PartitionRange,
-    partition: Arc<PartitionPruner>,
-) -> (Vec<RecordBatch>, PartitionMetrics) {
-    let metrics = cache_test_metrics(context.input.region_metadata().region_id);
-    let (stream, _) = SeqScan::build_flat_partition_range_read(
-        context,
-        range,
-        FlatReadMode::Sequential,
-        &metrics,
-        partition,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    (stream.try_collect().await.unwrap(), metrics)
-}
-
-async fn collect_series_rows(scanner: &mut SeriesScan) -> Vec<RecordBatch> {
-    scanner
-        .build_stream()
-        .await
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|batch| batch.into_df_record_batch())
-        .collect()
-}
-
-fn cache_test_tags(batches: &[RecordBatch]) -> Vec<i64> {
-    batches
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .column_by_name("tag")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .values()
-                .iter()
-                .copied()
-        })
-        .collect()
-}
-
-#[tokio::test]
-async fn test_dynamic_index_range_cache_late_install_and_reset() {
-    let (env, object_store, file) = single_file_env().await;
-    let metadata = test_metadata();
-    let cache = Arc::new(
-        CacheManager::builder()
-            .range_result_cache_size(1024 * 1024)
-            // The cache builder also creates an index cache, which requires a
-            // nonzero page size even when index content caching is disabled.
-            .index_content_page_size(1024 * 1024)
-            .build(),
-    );
-    let context = cache_test_context(&env, object_store.clone(), &metadata, &file, cache.clone());
-    let range = context.partition_ranges()[0];
-    let partition = cache_test_partition(&context, &range);
-    let key = build_range_cache_key(&context, &range, Some(&partition)).unwrap();
-
-    // The filter is installed only after static-key admission and before index apply.
-    // Rejection, not a recheck at publication, protects prefetched builders too.
-    let rejected_before = crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
-        .with_label_values(&["range_cache", "rejected_install"])
-        .get();
-    let a = dyn_handle(phys_eq("tag", ScalarValue::Int64(Some(1))));
-    assert_eq!(vec![false], context.add_dyn_filter_to_predicate(vec![a]));
-    assert!(
-        crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
-            .with_label_values(&["range_cache", "rejected_install"])
-            .get()
-            > rejected_before
-    );
-    assert!(
-        context
-            .input
-            .predicate_group()
-            .predicate()
-            .unwrap()
-            .dyn_filters()
-            .is_empty()
-    );
-
-    // The shared pruner's background prefetch must also see the static-only
-    // predicate, even if it builds the file before the loader requests it.
-    let pruner = Arc::new(Pruner::new(context.clone(), 1));
-    pruner.add_partition_ranges(std::slice::from_ref(&range));
-    let prefetch_metrics = cache_test_metrics(metadata.region_id);
-    pruner.get_file_builder_background(
-        0,
-        context.range_pre_filter_mode(&range),
-        Some(prefetch_metrics),
-    );
-    let partition = Arc::new(PartitionPruner::new(pruner, std::slice::from_ref(&range)));
-    let (owner, _) = cache_test_read(&context, &range, partition).await;
-    assert_eq!(100, cache_test_tags(&owner).len());
-    assert!(cache_test_tags(&owner).contains(&2));
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while context
-            .input
-            .cache_strategy
-            .get_range_result(&key)
-            .is_none()
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-
-    // A different static-only scan replays the same key and still sees tag 2.
-    let follower = cache_test_context(&env, object_store.clone(), &metadata, &file, cache.clone());
-    let follower_range = follower.partition_ranges()[0];
-    let (replayed, metrics) = cache_test_read(
-        &follower,
-        &follower_range,
-        cache_test_partition(&follower, &follower_range),
-    )
-    .await;
-    assert_eq!(cache_test_tags(&owner), cache_test_tags(&replayed));
-    assert!(format!("{metrics:?}").contains("\"range_cache_hit\":"));
-
-    // Reset reopens this execution gate. A fresh pruner sees B, bypasses the
-    // static cache, and actually translates B into the inverted index.
-    context.input.predicate.clear_dyn_filters();
-    let b = dyn_handle(phys_eq("tag", ScalarValue::Int64(Some(2))));
-    assert_eq!(vec![true], context.add_dyn_filter_to_predicate(vec![b]));
-    let reset_pruner = Arc::new(Pruner::new(context.clone(), 1));
-    reset_pruner.add_partition_ranges(std::slice::from_ref(&range));
-    let reset_applier = reset_pruner
-        .dynamic_inverted_applier_for_test()
-        .unwrap()
-        .clone();
-    let partition = Arc::new(PartitionPruner::new(
-        reset_pruner,
-        std::slice::from_ref(&range),
-    ));
-    assert!(build_range_cache_key(&context, &range, Some(&partition)).is_none());
-    let (reset_rows, metrics) = cache_test_read(&context, &range, partition).await;
-    assert_eq!(vec![2; 10], cache_test_tags(&reset_rows));
-    let stats = reset_applier.stats();
-    assert_eq!(
-        1, stats.translations,
-        "stats={stats:?}, metrics={metrics:?}"
-    );
-    assert_eq!(
-        1, stats.applied_files,
-        "stats={stats:?}, metrics={metrics:?}"
-    );
-
-    // Exercise the public scanner reset, not just the predicate helper.
-    let input = cache_test_input(&env, object_store, &metadata, &file, cache);
-    let mut scanner = SeqScan::new(input);
-    let first = scanner
-        .build_stream()
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(
-        100,
-        first.iter().map(|batch| batch.num_rows()).sum::<usize>()
-    );
-    assert_eq!(
-        vec![false],
-        scanner.add_dyn_filter_to_predicate(vec![dyn_handle(phys_eq(
-            "tag",
-            ScalarValue::Int64(Some(1)),
-        ))]),
-    );
-    scanner.reset_state();
-    assert_eq!(
-        vec![true],
-        scanner.add_dyn_filter_to_predicate(vec![dyn_handle(phys_eq(
-            "tag",
-            ScalarValue::Int64(Some(2)),
-        ))]),
-    );
-    let second = scanner
-        .build_stream()
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let tags = second
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .column_by_name("tag")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .values()
-                .iter()
-                .copied()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(vec![2; 10], tags);
-}
-
-/// A detached legacy series loader remains static across drop, reset, and a new dynamic execution.
-#[tokio::test]
-async fn test_dynamic_index_series_reset_cannot_contaminate_range_cache() {
-    let (env, object_store, file) = single_file_env().await;
-    let metadata = test_metadata();
-    let cache = Arc::new(
-        CacheManager::builder()
-            .range_result_cache_size(1024 * 1024)
-            .index_content_page_size(1024 * 1024)
-            .build(),
-    );
-    let input = cache_test_input(&env, object_store.clone(), &metadata, &file, cache.clone());
-    // Memtables retain clones of this same group, rather than a separate gate.
-    let memtable_group = input.predicate_group().clone();
-    let mut series = SeriesScan::new(input);
-    assert_eq!("legacy", series.mode());
-
-    let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel();
-    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
-    series.pause_range_cache_for_test(SeriesRangeCachePause {
-        admitted: admitted_tx,
-        resume: resume_rx,
-    });
-    let stream = series.build_stream().await.unwrap();
-    let key = tokio::time::timeout(std::time::Duration::from_secs(5), admitted_rx)
-        .await
-        .expect("series loader never admitted a static key")
-        .expect("series loader exited before cache admission");
-    drop(stream);
-    series.reset_state();
-
-    let rejected_before = crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
-        .with_label_values(&["range_cache", "rejected_install"])
-        .get();
-    let b = dyn_handle(phys_eq("tag", ScalarValue::Int64(Some(2))));
-    assert_eq!(
-        vec![true],
-        series.add_dyn_filter_to_predicate(vec![b.clone()])
-    );
-    assert!(!memtable_group.add_dyn_filters(vec![b.clone()]));
-    assert!(!memtable_group.close_dynamic_install_for_cache());
-    assert!(
-        crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
-            .with_label_values(&["range_cache", "rejected_install"])
-            .get()
-            > rejected_before
-    );
-    assert!(memtable_group.predicate().unwrap().dyn_filters().is_empty());
-    assert_eq!(
-        1,
-        series
-            .input()
-            .predicate_group()
-            .predicate()
-            .unwrap()
-            .dyn_filters()
-            .len()
-    );
-
-    // The new execution owns a fresh predicate, filters with B and bypasses the
-    // static cache entry while the old detached loader is still paused.
-    let rows = collect_series_rows(&mut series).await;
-    assert_eq!(vec![2; 10], cache_test_tags(&rows));
-    assert_eq!(
-        (0, 0),
-        series.range_cache_counts_for_test(),
-        "a dynamic execution must not admit the static range-cache key"
-    );
-
-    // The old distributor continues independently, drains its range stream and
-    // publishes under the key admitted before reset, despite its receiver being gone.
-    resume_tx.send(()).unwrap();
-    let cached = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if let Some(cached) = series.input().cache_strategy.get_range_result(&key) {
-                break cached;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("detached series loader did not publish its static result");
-    let cached_rows: Vec<_> = cached
-        .cached_batches()
-        .map(|(batch, _)| batch.clone())
-        .collect();
-    let mut cached_tags = cache_test_tags(&cached_rows);
-    cached_tags.sort_unstable();
-    let mut expected_tags: Vec<_> = (0..100).map(|i| i % 10).collect();
-    expected_tags.sort_unstable();
-    assert_eq!(
-        expected_tags, cached_tags,
-        "the old cache entry must remain static"
-    );
-
-    let mut follower = SeriesScan::new(cache_test_input(
-        &env,
-        object_store.clone(),
-        &metadata,
-        &file,
-        cache.clone(),
-    ));
-    assert_eq!((0, 0), follower.range_cache_counts_for_test());
-    let replayed = follower
-        .build_stream()
-        .await
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let replayed: Vec<_> = replayed
-        .into_iter()
-        .map(|batch| batch.into_df_record_batch())
-        .collect();
-    let mut replayed_tags = cache_test_tags(&replayed);
-    replayed_tags.sort_unstable();
-    assert_eq!(expected_tags, replayed_tags);
-    assert_eq!(
-        (1, 0),
-        follower.range_cache_counts_for_test(),
-        "the follower must replay the admitted entry rather than run a fresh scan"
-    );
-    assert_eq!(
-        vec![false],
-        follower.add_dyn_filter_to_predicate(vec![b.clone()])
-    );
-
-    // A separate sequential scanner owns a fresh group and still translates B.
-    let mut seq = SeqScan::new(cache_test_input(
-        &env,
-        object_store,
-        &metadata,
-        &file,
-        cache,
-    ));
-    let applier = seq
-        .pruner_for_test()
-        .dynamic_inverted_applier_for_test()
-        .unwrap()
-        .clone();
-    assert_eq!(vec![true], seq.add_dyn_filter_to_predicate(vec![b]));
-    let rows = seq
-        .build_stream()
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let rows: Vec<_> = rows
-        .into_iter()
-        .map(|batch| batch.into_df_record_batch())
-        .collect();
-    assert_eq!(vec![2; 10], cache_test_tags(&rows));
-    let stats = applier.stats();
-    assert_eq!(1, stats.translations, "{stats:?}");
-    assert_eq!(1, stats.applied_files, "{stats:?}");
-}
-
-/// A reset retires a dynamic execution before cache admission, so its old pruner cannot
-/// later admit a static key after the filters are cleared for memtable reuse.
-#[tokio::test]
-async fn test_dynamic_index_series_dynamic_reset_retires_cache_admission() {
-    let (env, object_store, file) = single_file_env().await;
-    let metadata = test_metadata();
-    let cache = Arc::new(
-        CacheManager::builder()
-            .range_result_cache_size(1024 * 1024)
-            .index_content_page_size(1024 * 1024)
-            .build(),
-    );
-    let context = cache_test_context(&env, object_store.clone(), &metadata, &file, cache.clone());
-    let range = context.partition_ranges()[0];
-    let a = dyn_handle(phys_eq("tag", ScalarValue::Int64(Some(1))));
-    assert_eq!(vec![true], context.add_dyn_filter_to_predicate(vec![a]));
-
-    // Prefetch the file under the dynamic filter so the old pruner caches a dynamically
-    // pruned builder before any static key admission.
-    let pruner = Arc::new(Pruner::new(context.clone(), 1));
-    pruner.add_partition_ranges(std::slice::from_ref(&range));
-    pruner.add_partition_ranges(std::slice::from_ref(&range));
-    let old_applier = pruner.dynamic_inverted_applier_for_test().unwrap().clone();
-    let mut reader_metrics = ReaderMetrics::default();
-    let row_group = context.ranges[range.identifier].row_group_indices[0];
-    let ranges = pruner
-        .build_file_ranges(
-            row_group,
-            context.range_pre_filter_mode(&range),
-            &cache_test_metrics(metadata.region_id),
-            &mut reader_metrics,
-        )
-        .await
-        .unwrap();
-    assert!(!ranges.is_empty());
-    assert_eq!(1, old_applier.stats().applied_files);
-
-    let old_group = context.input.predicate_group().clone();
-    let fresh = old_group
-        .reset_series_execution(true)
-        .expect("cache-capable legacy reset isolates the next execution");
-    assert!(
-        old_group.predicate().unwrap().dyn_filters().is_empty(),
-        "the retired group clears its filters for reused memtable ranges"
-    );
-    assert!(
-        !old_group.close_dynamic_install_for_cache(),
-        "a retired dynamic group must never admit a static range-cache key"
-    );
-    let partition = cache_test_partition(&context, &range);
-    assert!(
-        build_range_cache_key(&context, &range, Some(&partition)).is_none(),
-        "the old pruner cannot admit a key after reset"
-    );
-
-    // New filters reach only the fresh execution, never the retired pruner's predicate.
-    let b = dyn_handle(phys_eq("tag", ScalarValue::Int64(Some(2))));
-    assert!(!old_group.add_dyn_filters(vec![b.clone()]));
-    assert!(fresh.add_dyn_filters(vec![b]));
-    assert!(old_group.predicate().unwrap().dyn_filters().is_empty());
-    assert_eq!(1, fresh.predicate().unwrap().dyn_filters().len());
-}
-
-/// A legacy series scan accepts dynamic filters before static cache admission for the
-/// statistics and Parquet paths; a cacheable one then bypasses the static cache.
-#[tokio::test]
-async fn test_dynamic_index_series_install_requires_cache_key() {
-    let (env, object_store, file) = single_file_env().await;
-    let metadata = test_metadata();
-
-    // No range result cache: a detached loader cannot publish anything, so nothing can be
-    // contaminated and the group stays open.
-    let mut uncached = SeriesScan::new(cache_test_input(
-        &env,
-        object_store.clone(),
-        &metadata,
-        &file,
-        Arc::new(CacheManager::default()),
-    ));
-    assert_eq!("legacy", uncached.mode());
-    let b = dyn_handle(phys_eq("tag", ScalarValue::Int64(Some(2))));
-    assert_eq!(
-        vec![true],
-        uncached.add_dyn_filter_to_predicate(vec![b.clone()])
-    );
-    let rows = collect_series_rows(&mut uncached).await;
-    assert_eq!(vec![2; 10], cache_test_tags(&rows));
-
-    // The reset ends that execution: its accepted filter must not survive into the next one.
-    uncached.reset_state();
-    assert!(
-        uncached
-            .input()
-            .predicate_group()
-            .predicate()
-            .unwrap()
-            .dyn_filters()
-            .is_empty(),
-        "a reset must not leave the previous execution's filter installed"
-    );
-    let rows = collect_series_rows(&mut uncached).await;
-    assert_eq!(
-        100,
-        rows.iter().map(|batch| batch.num_rows()).sum::<usize>()
-    );
-    assert!(cache_test_tags(&rows).contains(&1));
-
-    // A new execution accepts a new filter instead of appending to the cleared one.
-    uncached.reset_state();
-    assert_eq!(
-        vec![true],
-        uncached.add_dyn_filter_to_predicate(vec![b.clone()])
-    );
-    let rows = collect_series_rows(&mut uncached).await;
-    assert_eq!(vec![2; 10], cache_test_tags(&rows));
-
-    // A cacheable scan accepts a filter installed before execution, filters with
-    // it, and bypasses the static range cache.
-    let cache = Arc::new(
-        CacheManager::builder()
-            .range_result_cache_size(1024 * 1024)
-            .index_content_page_size(1024 * 1024)
-            .build(),
-    );
-    let mut cacheable = SeriesScan::new(cache_test_input(
-        &env,
-        object_store,
-        &metadata,
-        &file,
-        cache,
-    ));
-    assert_eq!("legacy", cacheable.mode());
-    assert_eq!(vec![true], cacheable.add_dyn_filter_to_predicate(vec![b]));
-    assert_eq!(
-        1,
-        cacheable
-            .input()
-            .predicate_group()
-            .predicate()
-            .unwrap()
-            .dyn_filters()
-            .len()
-    );
-    let rows = collect_series_rows(&mut cacheable).await;
-    assert_eq!(vec![2; 10], cache_test_tags(&rows));
-    assert_eq!(
-        (0, 0),
-        cacheable.range_cache_counts_for_test(),
-        "a dynamic execution must not admit the static range cache"
-    );
-}
-
-#[tokio::test]
-async fn test_dynamic_index_noncacheable_late_install_and_gate_race() {
-    let (env, object_store, file) = single_file_env().await;
-    let metadata = test_metadata();
-    let uncached = Arc::new(CacheManager::default());
-    let context = cache_test_context(&env, object_store.clone(), &metadata, &file, uncached);
-    let range = context.partition_ranges()[0];
-    let partition = cache_test_partition(&context, &range);
-    assert!(build_range_cache_key(&context, &range, Some(&partition)).is_none());
-    assert_eq!(
-        vec![true],
-        context.add_dyn_filter_to_predicate(vec![dyn_handle(phys_eq(
-            "tag",
-            ScalarValue::Int64(Some(1)),
-        ))])
-    );
-    let (rows, metrics) = cache_test_read(&context, &range, partition).await;
-    assert_eq!(vec![1; 10], cache_test_tags(&rows));
-    assert!(format!("{metrics:?}").contains("\"rows_dynamic_inverted_filtered\":"));
-
-    // Competing threads start together: an install winning the mutex prevents a
-    // key; admission winning it rejects the install. Existing filters are retained.
-    let cache = Arc::new(
-        CacheManager::builder()
-            .range_result_cache_size(1024 * 1024)
-            .build(),
-    );
-    for _ in 0..64 {
-        let context =
-            cache_test_context(&env, object_store.clone(), &metadata, &file, cache.clone());
-        let range = context.partition_ranges()[0];
-        let barrier = Arc::new(std::sync::Barrier::new(3));
-        let installer = context.clone();
-        let installer_barrier = barrier.clone();
-        let install = std::thread::spawn(move || {
-            installer_barrier.wait();
-            installer.add_dyn_filter_to_predicate(vec![dyn_handle(phys_eq(
-                "tag",
-                ScalarValue::Int64(Some(1)),
-            ))])[0]
-        });
-        let admission = context.clone();
-        let admission_barrier = barrier.clone();
-        let key = std::thread::spawn(move || {
-            admission_barrier.wait();
-            build_range_cache_key(&admission, &range, None).is_some()
-        });
-        barrier.wait();
-        let installed = install.join().unwrap();
-        let admitted = key.join().unwrap();
-        assert_ne!(installed, admitted);
-        assert_eq!(
-            installed,
-            !context
-                .input
-                .predicate_group()
-                .predicate()
-                .unwrap()
-                .dyn_filters()
-                .is_empty()
-        );
-    }
 }
 
 #[tokio::test]
@@ -2279,9 +1816,7 @@ async fn test_dynamic_index_projected_column_binding_declines() {
     let wrong_expr: Arc<dyn PhysicalExpr> =
         Arc::new(PhysicalBinaryExpr::new(wrong, Operator::Eq, lit("x")));
     let wrong_publication = DynamicFilterPhysicalExpr::new(vec![valid], wrong_expr.clone());
-    assert!(
-        ApprovedDynamicFilter::new(&wrong_publication, &wrong_expr, &projected_schema).is_none()
-    );
+    assert!(approved_dynamic_column(&wrong_publication, &wrong_expr, &projected_schema).is_none());
     let out_of_bounds: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("tag_0", 2));
     let out_expr: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
         out_of_bounds.clone(),
@@ -2289,7 +1824,7 @@ async fn test_dynamic_index_projected_column_binding_declines() {
         lit("x"),
     ));
     let out_handle = DynamicFilterPhysicalExpr::new(vec![out_of_bounds], out_expr.clone());
-    assert!(ApprovedDynamicFilter::new(&out_handle, &out_expr, &projected_schema).is_none());
+    assert!(approved_dynamic_column(&out_handle, &out_expr, &projected_schema).is_none());
 
     // Exercise the actual reader as well, isolating the inverted-index path.
     let builder = ParquetReaderBuilder::new(
@@ -2360,8 +1895,6 @@ async fn test_dynamic_index_live_handle() {
         &cache,
         None,
         None,
-        None,
-        false,
     )
     .await;
     let empty = read_file(
@@ -2369,10 +1902,8 @@ async fn test_dynamic_index_live_handle() {
         metadata.clone(),
         &file,
         &cache,
-        None,
         Some(predicate.clone()),
         Some(applier.clone()),
-        false,
     )
     .await;
     assert_eq!(baseline.rows, empty.rows);
@@ -2458,9 +1989,43 @@ async fn test_dynamic_index_live_handle() {
     assert_eq!(before + 2, applier.stats().translations);
 }
 
+#[tokio::test]
+async fn test_dynamic_index_partitioned_case_prunes() {
+    let (env, object_store, file) = single_file_env().await;
+    let metadata = test_metadata();
+    let cache = test_cache();
+    let format = test_read_format(&metadata);
+    let predicate = Predicate::new(vec![]);
+    let case = case_filter(
+        Some(phys_col("tag")),
+        vec![
+            (
+                lit(ScalarValue::Int64(Some(0))),
+                phys_combine(
+                    phys_cmp("tag", Operator::GtEq, ScalarValue::Int64(Some(0))),
+                    Operator::And,
+                    phys_in_list("tag", int64_list(&[1, 2]), false),
+                ),
+            ),
+            (
+                lit(ScalarValue::Int64(Some(1))),
+                phys_eq("tag", ScalarValue::Int64(Some(3))),
+            ),
+        ],
+        Some(bool_lit(false)),
+    );
+    predicate.add_dyn_filters(vec![dyn_handle(case)]);
+    let applier = dynamic_applier(&env, object_store, metadata, predicate, &cache);
+    let output = apply_to_file(&applier, &format, &file)
+        .await
+        .expect("the CASE union prunes the file");
+    assert_eq!(30, matched_rows(&file, output));
+    assert_eq!(1, applier.stats().translations);
+}
+
 /// A TopK filter on the time index publishes next to a join's membership. It cannot change
-/// the translation, so its updates must not rebuild it, while the reset and the handle
-/// identity checks still apply.
+/// the translation, so its updates must not rebuild it, while the handle identity checks
+/// still apply.
 #[tokio::test]
 async fn test_dynamic_index_ignores_unindexed_time_index_handle() {
     let (env, object_store, file) = single_file_env().await;
@@ -2638,8 +2203,6 @@ async fn test_dynamic_index_single_flight_and_build_failure() {
         &cache,
         None,
         None,
-        None,
-        false,
     )
     .await;
     let failed = read_file(
@@ -2648,9 +2211,7 @@ async fn test_dynamic_index_single_flight_and_build_failure() {
         &file,
         &cache,
         None,
-        None,
         Some(applier.clone()),
-        false,
     )
     .await;
     assert_eq!(baseline.rows, failed.rows);
@@ -2669,6 +2230,8 @@ async fn test_dynamic_index_single_flight_and_build_failure() {
     );
     assert_eq!(applier.stats().builds, 5);
 
+    // Clearing and publishing a new handle changes the filter vector identity, so the
+    // same applier translates the new publication on its next file.
     predicate.clear_dyn_filters();
     predicate.add_dyn_filters(vec![dyn_handle(phys_in_list(
         "tag",
@@ -2676,122 +2239,13 @@ async fn test_dynamic_index_single_flight_and_build_failure() {
         false,
     ))]);
     let results = run_concurrent(applier.clone()).await;
-    assert!(results.into_iter().all(|result| result.is_none()));
-    assert_eq!(applier.stats().builds, 5);
-    let fresh = dynamic_applier(&env, object_store, metadata, predicate, &cache);
-    let results = run_concurrent(fresh.clone()).await;
     assert!(
         results
             .into_iter()
             .all(|result| matched_rows(&file, result.unwrap()) == 10)
     );
-    assert_eq!(fresh.stats().builds, 1);
-}
-
-#[tokio::test]
-async fn test_dynamic_index_reset_stops_pruning() {
-    let (env, object_store, file) = single_file_env().await;
-    let metadata = test_metadata();
-    let cache = test_cache();
-    let format = test_read_format(&metadata);
-
-    let predicate = Predicate::new(vec![]);
-    let handle_a = dyn_handle(phys_in_list("tag", int64_list(&[1, 2]), false));
-    predicate.add_dyn_filters(vec![handle_a.clone()]);
-    let applier = dynamic_applier(
-        &env,
-        object_store.clone(),
-        metadata.clone(),
-        predicate.clone(),
-        &cache,
-    );
-
-    let output = applier
-        .apply(
-            &format,
-            &file.parquet_meta,
-            file.handle.index_id(),
-            Some(file.index_file_size),
-            None,
-        )
-        .await
-        .expect("the first file prunes");
-    assert_eq!(20, matched_rows(&file, output));
-
-    // Clear and re-add before the next observation, using a new handle at the same
-    // generation. The old execution must decline rather than reuse A's cached plan.
-    predicate.clear_dyn_filters();
-    let handle_b = dyn_handle(phys_in_list("tag", int64_list(&[3]), false));
-    assert_eq!(
-        handle_a.snapshot_generation(),
-        handle_b.snapshot_generation()
-    );
-    predicate.add_dyn_filters(vec![handle_b]);
-    assert!(
-        applier
-            .apply(
-                &format,
-                &file.parquet_meta,
-                file.handle.index_id(),
-                Some(file.index_file_size),
-                None
-            )
-            .await
-            .is_none()
-    );
-    assert_eq!(1, applier.stats().reset_disabled_files);
-    assert_eq!(1, applier.stats().declined_files);
-    assert_eq!(1, applier.stats().translations);
-
-    let static_predicate = Predicate::new(vec![
-        col("tag").gt_eq(Expr::Literal(ScalarValue::Int64(Some(5)), None)),
-    ]);
-    let static_index = static_applier(
-        &env,
-        object_store.clone(),
-        metadata.clone(),
-        static_predicate.exprs(),
-        &cache,
-    );
-    let baseline = read_file(
-        object_store.clone(),
-        metadata.clone(),
-        &file,
-        &cache,
-        static_index.clone(),
-        Some(static_predicate.clone()),
-        None,
-        false,
-    )
-    .await;
-    let after_reset = read_file(
-        object_store.clone(),
-        metadata.clone(),
-        &file,
-        &cache,
-        static_index,
-        Some(static_predicate),
-        Some(applier.clone()),
-        false,
-    )
-    .await;
-    assert_eq!(baseline.rows, after_reset.rows);
-    assert_eq!(2, applier.stats().reset_disabled_files);
-
-    // A new execution owns a fresh applier and therefore translates B.
-    let fresh = dynamic_applier(&env, object_store, metadata, predicate, &cache);
-    let output = fresh
-        .apply(
-            &format,
-            &file.parquet_meta,
-            file.handle.index_id(),
-            Some(file.index_file_size),
-            None,
-        )
-        .await
-        .expect("fresh execution uses B");
-    assert_eq!(10, matched_rows(&file, output));
-    assert_eq!(1, fresh.stats().translations);
+    assert_eq!(applier.stats().builds, 6);
+    assert_eq!(applier.stats().translations, 5);
 }
 
 #[tokio::test]
@@ -2906,320 +2360,4 @@ async fn test_dynamic_index_fail_open() {
             .await
             .is_none()
     );
-}
-
-// ---------------------------------------------------------------------------
-// Measurement
-// ---------------------------------------------------------------------------
-
-const MEASURE_ROWS: usize = 4_000;
-const MEASURE_FILES: usize = 2;
-const MEASURE_KEYS: i64 = 2_000;
-const STATIC_KEYS: i64 = 1_000;
-const MEASURE_ROW_GROUP_SIZE: usize = 512;
-const PAYLOAD: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const N_VALUES: [i64; 4] = [8, 32, 64, 642];
-
-fn measure_rows(spread: bool) -> Vec<(i64, String)> {
-    (0..MEASURE_ROWS)
-        .map(|i| {
-            let tag = if spread {
-                // Spread the stored keys over the whole key space.
-                (i as i64 * 7 + 13) % MEASURE_KEYS
-            } else {
-                (i as i64) % MEASURE_KEYS
-            };
-            (tag, PAYLOAD.to_string())
-        })
-        .collect()
-}
-
-fn static_predicate() -> Predicate {
-    Predicate::new(vec![Expr::InList(datafusion_expr::expr::InList {
-        expr: Box::new(col("tag")),
-        list: (0..STATIC_KEYS)
-            .map(|key| Expr::Literal(ScalarValue::Int64(Some(key)), None))
-            .collect(),
-        negated: false,
-    })])
-}
-
-/// Runs one measurement arm over all files of a layout.
-///
-/// `dynamic` is the producer publication: `None` measures the static arm alone.
-/// `use_index` attaches the live-handle index applier, otherwise the dynamic filter is only
-/// visible to the parquet prefilter pass (the reader drops it there when the prefilter is
-/// disabled, which is how the index arm is isolated).
-async fn run_arm(
-    env: &TestEnv,
-    object_store: object_store::ObjectStore,
-    metadata: std::sync::Arc<RegionMetadata>,
-    files: &[WrittenFile],
-    cache: &std::sync::Arc<CacheManager>,
-    dynamic: Option<Arc<dyn PhysicalExpr>>,
-    use_index: bool,
-) -> ArmResult {
-    let static_preds = static_predicate();
-    let index_applier = static_applier(
-        env,
-        object_store.clone(),
-        metadata.clone(),
-        static_preds.exprs(),
-        cache,
-    );
-    // One predicate per arm, i.e. one per scan.
-    let predicate = Predicate::new(static_preds.exprs().to_vec());
-    if let Some(expr) = &dynamic {
-        predicate.add_dyn_filters(vec![dyn_handle(expr.clone())]);
-    }
-    let applier = if use_index {
-        Some(dynamic_applier(
-            env,
-            object_store.clone(),
-            metadata.clone(),
-            predicate.clone(),
-            cache,
-        ))
-    } else {
-        None
-    };
-
-    let mut result = ArmResult {
-        rows: Vec::new(),
-        filter_metrics: Default::default(),
-        fetch: ParquetFetchMetricsData::default(),
-        elapsed_us: 0,
-        index_apply_us: 0,
-        index_blob_bytes: 0,
-    };
-    for file in files {
-        let file_result = read_file(
-            object_store.clone(),
-            metadata.clone(),
-            file,
-            cache,
-            index_applier.clone(),
-            Some(predicate.clone()),
-            applier.clone(),
-            // The index arm isolates the index path: no parquet prefilter pass.
-            !use_index,
-        )
-        .await;
-        result.rows.extend(file_result.rows);
-        result
-            .filter_metrics
-            .merge_from(&file_result.filter_metrics);
-        result.fetch.page_size_to_fetch_store += file_result.fetch.page_size_to_fetch_store;
-        result.fetch.pages_to_fetch_store += file_result.fetch.pages_to_fetch_store;
-        result.fetch.prefilter_filtered_rows += file_result.fetch.prefilter_filtered_rows;
-        result.fetch.prefilter_cost += file_result.fetch.prefilter_cost;
-        result.fetch.total_fetch_elapsed += file_result.fetch.total_fetch_elapsed;
-        result.elapsed_us += file_result.elapsed_us;
-        result.index_apply_us += file_result.index_apply_us;
-        result.index_blob_bytes += file_result.index_blob_bytes;
-    }
-    result.rows.sort_unstable();
-    result
-}
-
-/// One measured dynamic predicate shape.
-struct MeasureCase {
-    /// Label printed in the table.
-    label: String,
-    /// The dynamic filter the producer publishes.
-    expr: Arc<dyn PhysicalExpr>,
-    /// Whether the case is also measured with a cold cache. A cold run re-reads every index
-    /// blob per arm.
-    cold: bool,
-}
-
-/// Builds membership cases for one layout, including a large list.
-fn measure_cases() -> Vec<MeasureCase> {
-    let mut cases = Vec::new();
-    for n in N_VALUES {
-        cases.push(MeasureCase {
-            label: format!("IN N={n}"),
-            expr: phys_in_list("tag", int64_list(&(0..n).collect::<Vec<_>>()), false),
-            cold: true,
-        });
-    }
-    cases.push(MeasureCase {
-        label: "EQ".to_string(),
-        expr: phys_eq("tag", ScalarValue::Int64(Some(7))),
-        cold: true,
-    });
-    cases
-}
-
-#[tokio::test]
-#[allow(clippy::print_stdout)]
-async fn test_dynamic_index_measurement() {
-    let mut env = TestEnv::new().await;
-    let object_store = env.init_object_store_manager();
-    let metadata = test_metadata();
-
-    println!("\n=== live-handle dynamic inverted index measurement ===");
-    println!(
-        "rows={MEASURE_ROWS} files={MEASURE_FILES} keys={MEASURE_KEYS} static_keys={STATIC_KEYS} row_group_size={MEASURE_ROW_GROUP_SIZE}"
-    );
-    println!(
-        "note: page_size_to_fetch_store is one counter shared by the prefilter pass and the projection pass"
-    );
-    println!(
-        "note: rows_static/rows_dyn are per-step deltas of one selection and are not comparable across arms; the differential result rows are the correctness check"
-    );
-    println!(
-        "note: index-warm shares one cache; fresh-cache uses a new cache manager per mode/layout, but the baseline and arms still share it"
-    );
-
-    for spread in [false, true] {
-        let layout = if spread { "spread" } else { "contig" };
-        let rows = measure_rows(spread);
-        let per_file = MEASURE_ROWS / MEASURE_FILES;
-        let mut files = Vec::with_capacity(MEASURE_FILES);
-        for file_index in 0..MEASURE_FILES {
-            let chunk = rows[file_index * per_file..(file_index + 1) * per_file].to_vec();
-            files.push(
-                write_sst(
-                    &env,
-                    object_store.clone(),
-                    metadata.clone(),
-                    vec![new_batch((file_index * per_file) as i64, &chunk)],
-                    MEASURE_ROW_GROUP_SIZE,
-                    true,
-                )
-                .await,
-            );
-        }
-        let static_metadata = metadata.clone();
-
-        // Filter-column bytes alone: the same static selection over a tag-only projection.
-        let probe_cache = test_cache();
-        let probe_static = static_predicate();
-        let probe_applier = static_applier(
-            &env,
-            object_store.clone(),
-            static_metadata.clone(),
-            probe_static.exprs(),
-            &probe_cache,
-        );
-        let (probe_bytes, probe_pages) = probe_tag_column_bytes(
-            object_store.clone(),
-            static_metadata.clone(),
-            &files,
-            probe_applier,
-            probe_static,
-        )
-        .await;
-        println!(
-            "probe {layout}: tag-only projection with S: pages_store={probe_pages} bytes_store={probe_bytes}"
-        );
-
-        let cases = measure_cases();
-        for (mode, warm_cache) in [("index-warm", Some(test_cache())), ("fresh-cache", None)] {
-            let cache = match &warm_cache {
-                Some(cache) => cache.clone(),
-                None => test_cache(),
-            };
-            // The static arm does not depend on the dynamic predicate, so it runs once per
-            // mode and layout instead of once per case.
-            let baseline = run_arm(
-                &env,
-                object_store.clone(),
-                static_metadata.clone(),
-                &files,
-                &cache,
-                None,
-                false,
-            )
-            .await;
-
-            for case in cases
-                .iter()
-                .filter(|case| warm_cache.is_some() || case.cold)
-            {
-                // Arm 1: the same predicate, pruned by the parquet prefilter only.
-                let prefilter = run_arm(
-                    &env,
-                    object_store.clone(),
-                    static_metadata.clone(),
-                    &files,
-                    &cache,
-                    Some(case.expr.clone()),
-                    false,
-                )
-                .await;
-                // Arm 2: the same predicate, pruned by the live-handle inverted index.
-                let index = run_arm(
-                    &env,
-                    object_store.clone(),
-                    static_metadata.clone(),
-                    &files,
-                    &cache,
-                    Some(case.expr.clone()),
-                    true,
-                )
-                .await;
-
-                assert!(
-                    index
-                        .filter_metrics
-                        .dynamic_inverted_index_apply_metrics
-                        .as_ref()
-                        .is_some_and(|m| !m.is_empty()),
-                    "{} must be applied by the inverted index",
-                    case.label
-                );
-                // Correctness: the index arm returns exactly the same rows as the
-                // parquet-only arm, and the static arm is a superset.
-                assert_eq!(
-                    prefilter.rows, index.rows,
-                    "{mode}/{layout}/{}: the index path returned different rows",
-                    case.label
-                );
-                assert!(
-                    baseline.rows.len() >= prefilter.rows.len(),
-                    "{mode}/{layout}/{}: S must keep at least the S+D rows",
-                    case.label
-                );
-
-                let bytes_ratio = ratio(
-                    index.fetch.page_size_to_fetch_store,
-                    prefilter.fetch.page_size_to_fetch_store,
-                );
-                let wall_ratio = ratio(index.elapsed_us as u64, prefilter.elapsed_us as u64);
-                for (label, result, ratio_text) in [
-                    ("S", &baseline, String::from("-")),
-                    ("S+D prefilter", &prefilter, String::from("-")),
-                    (
-                        "S+D index",
-                        &index,
-                        format!("bytes x{bytes_ratio:.2} wall x{wall_ratio:.2}"),
-                    ),
-                ] {
-                    println!(
-                        "{mode:<10} {layout} {:<16} {label:<14} rows={:<7} pages={:<5} bytes={:<9} prefilter_filtered={:<6} rows_static={:<7} rows_dyn={:<7} index_us={:<7} wall_us={:<8} vs_prefilter={ratio_text} index_blob_bytes={}",
-                        case.label,
-                        result.rows.len(),
-                        result.fetch.pages_to_fetch_store,
-                        result.fetch.page_size_to_fetch_store,
-                        result.fetch.prefilter_filtered_rows,
-                        result.filter_metrics.rows_inverted_filtered,
-                        result.filter_metrics.rows_dynamic_inverted_filtered,
-                        result.index_apply_us,
-                        result.elapsed_us,
-                        result.index_blob_bytes,
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// Returns `numerator / denominator`, or `0.0` for an empty denominator.
-fn ratio(numerator: u64, denominator: u64) -> f64 {
-    if denominator == 0 {
-        return 0.0;
-    }
-    numerator as f64 / denominator as f64
 }

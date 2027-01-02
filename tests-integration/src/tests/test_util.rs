@@ -126,6 +126,7 @@ impl MockInstanceBuilder {
                     guard,
                     kv_backend,
                     procedure_manager,
+                    ddl_manager,
                     event_recorder_handle,
                     frontend,
                     datanode,
@@ -138,6 +139,7 @@ impl MockInstanceBuilder {
                     datanode,
                     mito_engine,
                     procedure_manager,
+                    ddl_manager,
                     event_recorder_handle,
                     flow_engine,
                 ));

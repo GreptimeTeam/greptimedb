@@ -14,6 +14,7 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::ready;
 use std::sync::{Arc, OnceLock, Weak};
 
 use async_stream::try_stream;
@@ -30,7 +31,7 @@ use common_meta::key::catalog_name::CatalogNameKey;
 use common_meta::key::flow::FlowMetadataManager;
 use common_meta::key::schema_name::SchemaNameKey;
 use common_meta::key::table_info::TableInfoValue;
-use common_meta::key::table_name::TableNameKey;
+use common_meta::key::table_name::{TableNameKey, TableNameManager};
 use common_meta::key::{MetadataKey, TableMetadataManagerRef};
 use common_meta::kv_backend::KvBackendRef;
 use common_procedure::ProcedureManagerRef;
@@ -58,7 +59,7 @@ use crate::information_schema::{
     InformationExtensionRef, InformationSchemaProvider, InformationSchemaTableFactoryRef,
     QueryOptionValueProviderRef,
 };
-use crate::kvbackend::TableCacheRef;
+use crate::kvbackend::{CachedKvBackend, TableCacheRef};
 use crate::process_manager::ProcessManagerRef;
 use crate::system_schema::SystemSchemaProvider;
 use crate::system_schema::numbers_table_provider::NumbersTableProvider;
@@ -68,6 +69,14 @@ use crate::system_schema::stored_table::{StoredTableReader, restrict_stored_tabl
 use crate::system_schema::visibility::{
     MetadataObject, MetadataResource, MetadataVisibilityProviderRef, RowVisibility,
 };
+
+/// System tables are bound to the caller's context. Only user tables need a KV lookup.
+#[derive(Clone)]
+enum ResolvedTableName {
+    System(TableRef),
+    User(TableId),
+    Missing,
+}
 
 /// Access all existing catalog, schema and tables.
 ///
@@ -239,6 +248,27 @@ impl KvBackendCatalogManager {
         &self.table_metadata_manager
     }
 
+    /// Reads persisted name bindings without consulting or populating the frontend
+    /// caches. Used after a failed DDL when invalidations may still be in flight.
+    pub async fn uncached_table_ids(
+        &self,
+        keys: Vec<TableNameKey<'_>>,
+    ) -> Result<Vec<Option<TableId>>> {
+        let backend = self.table_metadata_manager.kv_backend();
+        let backend = backend
+            .as_any()
+            .downcast_ref::<CachedKvBackend>()
+            .map_or(backend, CachedKvBackend::uncached_backend);
+        let values = TableNameManager::new(backend.clone())
+            .batch_get(keys)
+            .await
+            .context(TableMetadataManagerSnafu)?;
+        Ok(values
+            .into_iter()
+            .map(|value| value.map(|v| v.table_id()))
+            .collect())
+    }
+
     pub fn procedure_manager(&self) -> Option<ProcedureManagerRef> {
         self.procedure_manager.clone()
     }
@@ -272,6 +302,43 @@ impl KvBackendCatalogManager {
             ));
         }
         Ok(table)
+    }
+
+    async fn resolve_table_names(
+        &self,
+        names: Vec<TableName>,
+        query_ctx: Option<&QueryContext>,
+    ) -> Result<Vec<ResolvedTableName>> {
+        let mut results = vec![ResolvedTableName::Missing; names.len()];
+        let mut missing = Vec::new();
+        for (index, name) in names.into_iter().enumerate() {
+            if let Some(table) = self.system_catalog.table(
+                &name.catalog_name,
+                &name.schema_name,
+                &name.table_name,
+                query_ctx,
+            ) {
+                results[index] = ResolvedTableName::System(table);
+            } else {
+                missing.push(name);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(results);
+        }
+        let cache: TableNameCacheRef = self.cache_registry.get().context(CacheNotFoundSnafu {
+            name: "table_name_cache",
+        })?;
+        let ids = cache.get_many(&missing).await.context(GetTableCacheSnafu)?;
+        let pending = results
+            .iter_mut()
+            .filter(|entry| matches!(entry, ResolvedTableName::Missing));
+        for (entry, id) in pending.zip(ids) {
+            if let Some(id) = id {
+                *entry = ResolvedTableName::User(id);
+            }
+        }
+        Ok(results)
     }
 
     async fn load_tables(
@@ -460,7 +527,12 @@ impl CatalogManager for KvBackendCatalogManager {
             .table_metadata_manager
             .table_name_manager()
             .tables(catalog, schema)
-            .map_ok(|(table_name, _)| table_name)
+            .try_filter_map(|(table_name, _)| {
+                let shadowed = self
+                    .system_catalog
+                    .table_exists(schema, &table_name, query_ctx);
+                ready(Ok((!shadowed).then_some(table_name)))
+            })
             .try_collect::<Vec<_>>()
             .await
             .map_err(BoxedError::new)
@@ -589,33 +661,70 @@ impl CatalogManager for KvBackendCatalogManager {
     }
 
     async fn table_ids(&self, names: &[TableName]) -> Result<Vec<Option<TableId>>> {
-        let mut results = vec![None; names.len()];
-        let mut missing = Vec::new();
-        let mut positions = Vec::new();
-        for (index, name) in names.iter().enumerate() {
-            if let Some(table) = self.system_catalog.table(
-                &name.catalog_name,
-                &name.schema_name,
-                &name.table_name,
-                None,
-            ) {
-                results[index] = Some(table.table_info().table_id());
-            } else {
-                missing.push(name.clone());
-                positions.push(index);
-            }
+        let batches = BatchScanner::METADATA.scan(
+            futures_util::stream::iter(names.iter().cloned().map(Ok)),
+            |batch| self.resolve_table_names(batch, None),
+        );
+        let mut results = Vec::with_capacity(names.len());
+        let mut batches = std::pin::pin!(batches);
+        while let Some(batch) = batches.try_next().await? {
+            results.extend(batch.into_iter().map(|entry| match entry {
+                ResolvedTableName::System(table) => Some(table.table_info().table_id()),
+                ResolvedTableName::User(id) => Some(id),
+                ResolvedTableName::Missing => None,
+            }));
         }
-        if missing.is_empty() {
-            return Ok(results);
+        Ok(results)
+    }
+
+    async fn tables_by_names(
+        &self,
+        names: &[TableName],
+        query_ctx: Option<&QueryContext>,
+    ) -> Result<Vec<Option<TableRef>>> {
+        if let [name] = names {
+            return Ok(vec![
+                self.table(
+                    &name.catalog_name,
+                    &name.schema_name,
+                    &name.table_name,
+                    query_ctx,
+                )
+                .await?,
+            ]);
         }
-        let cache: TableNameCacheRef = self.cache_registry.get().context(CacheNotFoundSnafu {
-            name: "table_name_cache",
-        })?;
-        for (index, value) in positions
-            .into_iter()
-            .zip(cache.get_many(&missing).await.context(GetTableCacheSnafu)?)
-        {
-            results[index] = value;
+        let batches = BatchScanner::METADATA.scan(
+            futures_util::stream::iter(names.iter().cloned().map(Ok)),
+            |batch| async move {
+                let resolved = self.resolve_table_names(batch, query_ctx).await?;
+                let ids = resolved
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        ResolvedTableName::User(id) => Some(*id),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let mut tables = HashMap::new();
+                if !ids.is_empty() {
+                    let (infos, routes) = self.table_caches()?;
+                    for table in Self::load_tables(ids, &infos, &routes).await? {
+                        tables.insert(
+                            table.table_info().table_id(),
+                            self.apply_row_visibility(table),
+                        );
+                    }
+                }
+                Ok(resolved.into_iter().map(move |entry| match entry {
+                    ResolvedTableName::System(table) => Some(table),
+                    ResolvedTableName::User(id) => tables.get(&id).cloned(),
+                    ResolvedTableName::Missing => None,
+                }))
+            },
+        );
+        let mut results = Vec::with_capacity(names.len());
+        let mut batches = std::pin::pin!(batches);
+        while let Some(batch) = batches.try_next().await? {
+            results.extend(batch);
         }
         Ok(results)
     }
@@ -674,7 +783,7 @@ impl CatalogManager for KvBackendCatalogManager {
                 yield table;
             }
             let (infos, routes) = self.table_caches()?;
-            let ids = self.user_table_ids(catalog, schema);
+            let ids = self.user_table_ids(catalog, schema, query_ctx);
             let batches =
                 BatchScanner::METADATA.scan(ids, |ids| Self::load_tables(ids, &infos, &routes));
             let mut batches = std::pin::pin!(batches);
@@ -705,15 +814,21 @@ impl KvBackendCatalogManager {
         &'a self,
         catalog: &'a str,
         schema: &'a str,
+        query_ctx: Option<&'a QueryContext>,
     ) -> impl Stream<Item = Result<TableId>> + 'a {
         self.table_metadata_manager
             .table_name_manager()
             .tables(catalog, schema)
             .map(move |entry| {
                 entry
-                    .map(|(_, value)| value.table_id())
                     .map_err(BoxedError::new)
                     .context(ListTablesSnafu { catalog, schema })
+            })
+            .try_filter_map(move |(table_name, value)| {
+                let shadowed = self
+                    .system_catalog
+                    .table_exists(schema, &table_name, query_ctx);
+                ready(Ok((!shadowed).then(|| value.table_id())))
             })
     }
 
@@ -738,7 +853,7 @@ impl KvBackendCatalogManager {
             yield Either::Left(self.system_tables(catalog, schema, None));
 
             let (infos, routes) = self.table_caches()?;
-            let mut batches = self.user_table_ids(catalog, schema).ready_chunks(BATCH_SIZE);
+            let mut batches = self.user_table_ids(catalog, schema, None).ready_chunks(BATCH_SIZE);
             while let Some(batch) = batches.next().await {
                 let ids = batch.into_iter().collect::<Result<Vec<_>>>()?;
                 let tables = Self::load_tables(ids, &infos, &routes).await?;
@@ -799,8 +914,8 @@ impl SystemCatalog {
                 self.pg_catalog_provider.table_names()
             }
             DEFAULT_SCHEMA_NAME => self.numbers_table_provider.table_names(),
-            // Computed entity-graph tables overlay the physical tables of
-            // `greptime_private` (the caller appends these to the physical list).
+            // Computed entity-graph tables shadow same-named physical tables in
+            // `greptime_private`.
             DEFAULT_PRIVATE_SCHEMA_NAME => SemanticGraphTableProvider::table_names(),
             _ => vec![],
         }
@@ -946,6 +1061,18 @@ mod tests {
             .table_id(DEFAULT_CATALOG_NAME, schema, name, ctx.as_ref())
             .await
             .unwrap();
+        let target = TableName::new(DEFAULT_CATALOG_NAME, schema, name);
+        let batch = manager
+            .tables_by_names(&[target.clone(), target], ctx.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            batch
+                .into_iter()
+                .map(|t| t.map(|t| t.table_info().table_id()))
+                .collect::<Vec<_>>(),
+            [id, id]
+        );
         assert_eq!(
             id,
             table.map(|table| {
@@ -999,6 +1126,44 @@ mod tests {
         let system = pg_lookup(&manager, PG_CATALOG_NAME, "pg_tables", pg).await;
         assert_eq!(local, Some(1024));
         assert_ne!(system.unwrap(), 1024);
+    }
+
+    #[tokio::test]
+    async fn test_uncached_table_ids_after_recreate() {
+        use common_meta::key::MetadataValue;
+        use common_meta::key::table_name::TableNameValue;
+        use common_meta::kv_backend::KvBackend;
+        use common_meta::rpc::store::PutRequest;
+
+        let backend = Arc::new(MemoryKvBackend::default());
+        let cached =
+            Arc::new(crate::kvbackend::CachedKvBackendBuilder::new(backend.clone()).build());
+        let registry = cache::build_datanode_layered_cache_registry(cached.clone());
+        let manager = batch_lookup_manager(cached, Arc::new(registry));
+        let key = |name| TableNameKey::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, name);
+        let put = |id| {
+            PutRequest::new()
+                .with_key(key("cpu").to_bytes())
+                .with_value(TableNameValue::new(id).try_as_raw_value().unwrap())
+        };
+        backend.put(put(1024)).await.unwrap();
+        let names = manager.table_metadata_manager.table_name_manager();
+        assert_eq!(
+            names.get(key("cpu")).await.unwrap().unwrap().table_id(),
+            1024
+        );
+        backend.put(put(1025)).await.unwrap();
+        assert_eq!(
+            manager
+                .uncached_table_ids(vec![key("missing"), key("cpu")])
+                .await
+                .unwrap(),
+            [None, Some(1025)]
+        );
+        assert_eq!(
+            names.get(key("cpu")).await.unwrap().unwrap().table_id(),
+            1024
+        );
     }
 
     #[tokio::test]
@@ -1078,6 +1243,12 @@ mod tests {
                 Some(1027)
             ]
         );
+        let tables = manager.tables_by_names(&names, None).await.unwrap();
+        let ids = tables
+            .into_iter()
+            .map(|table| table.map(|table| table.table_info().table_id()))
+            .collect::<Vec<_>>();
+        assert_eq!(ids, manager.table_ids(&names).await.unwrap());
         let infos = manager
             .table_infos_by_ids(&[1026, 4040, 1024, 1025, 1026])
             .await
@@ -1474,6 +1645,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_tables_by_names_inherit_physical_metadata() {
+        let manager = table_listing_manager().await;
+        let targets = ["logical_metric", "missing", "physical_metric"]
+            .map(|name| TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, name));
+        let tables = manager.tables_by_names(&targets, None).await.unwrap();
+        for (name, table) in targets.iter().zip(tables) {
+            let single = manager
+                .table(
+                    &name.catalog_name,
+                    &name.schema_name,
+                    &name.table_name,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                table.map(|t| t.table_info()),
+                single.map(|t| t.table_info())
+            );
+        }
+    }
+
+    fn build_scan_manager(backend: KvBackendRef) -> Arc<KvBackendCatalogManager> {
+        let registry = cache::with_default_composite_cache_registry(
+            LayeredCacheRegistryBuilder::default()
+                .add_cache_registry(cache::build_fundamental_cache_registry(backend.clone())),
+        )
+        .unwrap()
+        .build();
+        batch_lookup_manager(backend, Arc::new(registry))
+    }
+
+    fn mock_unavailable_metadata() -> common_meta::error::Error {
+        use common_error::ext::RetryHint;
+        use common_error::mock::MockError;
+        use common_error::status_code::StatusCode;
+        use snafu::IntoError;
+
+        let source =
+            MockError::new(StatusCode::StorageUnavailable).with_retry_hint(RetryHint::Retryable);
+        common_meta::error::ExternalSnafu.into_error(BoxedError::new(source))
+    }
+
+    async fn assert_retryable_scan(backend: KvBackendRef, names: &[&str]) {
+        use common_error::ext::{ErrorExt, RetryHint};
+        use common_error::status_code::StatusCode;
+
+        let manager = build_scan_manager(backend);
+        let ctx = QueryContext::arc();
+        for name in names {
+            let table = manager
+                .table(
+                    DEFAULT_CATALOG_NAME,
+                    INFORMATION_SCHEMA_NAME,
+                    name,
+                    Some(&ctx),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let stream = table.scan_to_stream(Default::default()).await.unwrap();
+            let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
+            assert_eq!(
+                error.status_code(),
+                StatusCode::StorageUnavailable,
+                "{name}"
+            );
+            assert_eq!(error.retry_hint(), RetryHint::Retryable, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_information_schema_range_error() {
+        use crate::information_schema::{
+            COLUMNS, KEY_COLUMN_USAGE, PARTITIONS, REGION_PEERS, SCHEMATA, STATISTICS,
+            TABLE_CONSTRAINTS, TABLE_SEMANTICS, TABLES, VIEWS,
+        };
+        use common_meta::kv_backend::test_util::MockKvBackendBuilder;
+
+        let backend = MockKvBackendBuilder::default()
+            .range_fn(Arc::new(|_| Err(mock_unavailable_metadata())))
+            .build()
+            .unwrap();
+        assert_retryable_scan(
+            Arc::new(backend),
+            &[
+                SCHEMATA,
+                TABLES,
+                VIEWS,
+                COLUMNS,
+                STATISTICS,
+                KEY_COLUMN_USAGE,
+                TABLE_CONSTRAINTS,
+                PARTITIONS,
+                REGION_PEERS,
+                TABLE_SEMANTICS,
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_information_schema_batch_get_error() {
+        use crate::information_schema::TABLES;
+        use common_meta::key::MetadataValue;
+        use common_meta::key::table_info::TableInfoKey;
+        use common_meta::key::table_name::TableNameValue;
+        use common_meta::kv_backend::test_util::MockKvBackendBuilder;
+        use common_meta::rpc::KeyValue;
+        use common_meta::rpc::store::RangeResponse;
+
+        let keys = [
+            KeyValue {
+                key: SchemaNameKey::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME).to_bytes(),
+                value: b"null".to_vec(),
+            },
+            KeyValue {
+                key: TableNameKey::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "demo")
+                    .to_bytes(),
+                value: TableNameValue::new(1024).try_as_raw_value().unwrap(),
+            },
+        ];
+        let backend = MockKvBackendBuilder::default()
+            .range_fn(Arc::new(move |req| {
+                Ok(RangeResponse {
+                    kvs: keys
+                        .iter()
+                        .filter(|kv| kv.key.starts_with(&req.key))
+                        .cloned()
+                        .collect(),
+                    more: false,
+                })
+            }))
+            .batch_get_fn(Arc::new(|req| {
+                assert_eq!(req.keys, [TableInfoKey::new(1024).to_bytes()]);
+                Err(mock_unavailable_metadata())
+            }))
+            .max_txn_ops(128)
+            .build()
+            .unwrap();
+        assert_retryable_scan(Arc::new(backend), &[TABLES]).await;
+    }
+
+    #[tokio::test]
     async fn test_tables_reuse_batch_loaded_metadata() {
         use std::collections::HashMap;
         use std::sync::Mutex;
@@ -1499,6 +1814,8 @@ mod tests {
                 TableInfoValue::new(info).try_as_raw_value().unwrap(),
             );
         }
+        let name_keys = names.iter().map(|kv| kv.key.clone()).collect::<Vec<_>>();
+        infos.extend(names.iter().map(|kv| (kv.key.clone(), kv.value.clone())));
         let reads = Arc::new(Mutex::new(Vec::new()));
         let observed = reads.clone();
         let backend = MockKvBackendBuilder::default()
@@ -1552,19 +1869,330 @@ mod tests {
                 .unwrap();
             assert_eq!(ids_read, ids);
         }
-        assert_eq!(*reads.lock().unwrap(), vec![keys]);
+        assert_eq!(std::mem::take(&mut *reads.lock().unwrap()), vec![keys]);
+        let targets =
+            ids.map(|id| TableName::new(DEFAULT_CATALOG_NAME, "scan_test", format!("table_{id}")));
+        for _ in 0..2 {
+            let tables = manager.tables_by_names(&targets, None).await.unwrap();
+            let resolved = tables
+                .into_iter()
+                .map(|table| table.unwrap().table_info().table_id())
+                .collect::<Vec<_>>();
+            assert_eq!(resolved, ids);
+        }
+        // The scan warmed the info cache. Only the first name lookup reaches KV.
+        assert_eq!(*reads.lock().unwrap(), vec![name_keys]);
+    }
+
+    #[tokio::test]
+    async fn test_shadowed_physical_tables_hidden_from_listings() {
+        use common_catalog::consts::{
+            SEMANTIC_ENTITIES_TABLE_ID, SEMANTIC_ENTITIES_TABLE_NAME,
+            SEMANTIC_RELATIONSHIPS_TABLE_ID, SEMANTIC_RELATIONSHIPS_TABLE_NAME,
+        };
+        use common_meta::rpc::router::{Region, RegionRoute};
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use datatypes::arrow_array::string_array_value_at_index;
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::Schema;
+        use store_api::storage::RegionId;
+        use table::metadata::TableType;
+        use table::requests::SEMANTIC_SIGNAL_TYPE;
+        use table::table::adapter::DfTableProviderAdapter;
+
+        let backend = Arc::new(MemoryKvBackend::default());
+        let manager = build_scan_manager(backend);
+        let metadata = manager.table_metadata_manager_ref();
+        let catalog = DEFAULT_CATALOG_NAME;
+        let public = DEFAULT_SCHEMA_NAME;
+        let private = DEFAULT_PRIVATE_SCHEMA_NAME;
+        let overlays = [
+            (public, NUMBERS_TABLE_NAME, NUMBERS_TABLE_ID),
+            (
+                private,
+                SEMANTIC_ENTITIES_TABLE_NAME,
+                SEMANTIC_ENTITIES_TABLE_ID,
+            ),
+            (
+                private,
+                SEMANTIC_RELATIONSHIPS_TABLE_NAME,
+                SEMANTIC_RELATIONSHIPS_TABLE_ID,
+            ),
+        ];
+        for schema in [public, private] {
+            metadata
+                .schema_manager()
+                .create(SchemaNameKey::new(catalog, schema), None, true)
+                .await
+                .unwrap();
+        }
+        for (schema, name, id, value_column, signal) in [
+            (public, NUMBERS_TABLE_NAME, 1040, "numbers_value", "log"),
+            (
+                private,
+                SEMANTIC_ENTITIES_TABLE_NAME,
+                1041,
+                "entities_value",
+                "trace",
+            ),
+            (public, "user_table", 1043, "user_value", "log"),
+            (
+                private,
+                "private_user_table",
+                1044,
+                "private_value",
+                "trace",
+            ),
+        ] {
+            let mut info = test_create_table_task(name, id).table_info;
+            info.schema_name = schema.into();
+            let mut columns = info.meta.schema.column_schemas().to_vec();
+            columns[2].name = value_column.into();
+            columns[2].data_type = ConcreteDataType::int32_datatype();
+            columns[2].set_inverted_index(true);
+            info.meta.schema = Arc::new(Schema::new(columns));
+            info.meta
+                .options
+                .extra_options
+                .insert(SEMANTIC_SIGNAL_TYPE.into(), signal.into());
+            metadata
+                .create_table_metadata(
+                    info,
+                    TableRouteValue::physical(vec![RegionRoute {
+                        region: Region::new_test(RegionId::new(id, 1)),
+                        ..Default::default()
+                    }]),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+        }
+        let mut view = test_create_table_task(SEMANTIC_RELATIONSHIPS_TABLE_NAME, 1042).table_info;
+        view.schema_name = private.into();
+        view.table_type = TableType::View;
+        metadata
+            .create_view_metadata(
+                view,
+                vec![],
+                Default::default(),
+                vec![],
+                vec![],
+                "SELECT 1".into(),
+            )
+            .await
+            .unwrap();
+
+        let query_ctx = Arc::new(QueryContext::with(catalog, public));
+        for (schema, control, control_id) in [
+            (public, "user_table", 1043),
+            (private, "private_user_table", 1044),
+        ] {
+            let mut expected = vec![(control.to_string(), control_id, TableType::Base)];
+            for (_, name, id) in overlays.iter().filter(|(s, _, _)| *s == schema) {
+                let table = manager
+                    .table(catalog, schema, name, Some(&query_ctx))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(table.table_info().table_id(), *id);
+                assert_eq!(table.table_type(), TableType::Temporary);
+                expected.push((name.to_string(), *id, TableType::Temporary));
+            }
+            expected.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let mut names = manager
+                .table_names(catalog, schema, Some(&query_ctx))
+                .await
+                .unwrap();
+            names.sort_unstable();
+            assert_eq!(
+                names.iter().collect::<Vec<_>>(),
+                expected.iter().map(|(name, _, _)| name).collect::<Vec<_>>()
+            );
+
+            let tables: Vec<_> = manager
+                .tables(catalog, schema, Some(&query_ctx))
+                .try_collect()
+                .await
+                .unwrap();
+            let batches: Vec<_> = manager
+                .sequential_table_batches(catalog, schema)
+                .try_collect()
+                .await
+                .unwrap();
+            for tables in [tables, batches.into_iter().flatten().collect()] {
+                let mut actual: Vec<_> = tables
+                    .iter()
+                    .map(|table| {
+                        let info = table.table_info();
+                        (info.name.clone(), info.table_id(), table.table_type())
+                    })
+                    .collect();
+                actual.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                assert_eq!(actual, expected);
+            }
+        }
+
+        let mut config = SessionConfig::new();
+        config.set_extension(query_ctx.clone());
+        let session = SessionContext::new_with_config(config);
+        for name in [
+            "tables",
+            "columns",
+            "statistics",
+            "key_column_usage",
+            "table_constraints",
+            "table_semantics",
+            "partitions",
+            "views",
+        ] {
+            let table = manager
+                .table(catalog, INFORMATION_SCHEMA_NAME, name, Some(&query_ctx))
+                .await
+                .unwrap()
+                .unwrap();
+            session
+                .register_table(
+                    format!("listing_{name}"),
+                    Arc::new(DfTableProviderAdapter::new(table)),
+                )
+                .unwrap();
+        }
+        let read = async |sql: &str| {
+            let batches = session.sql(sql).await.unwrap().collect().await.unwrap();
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows()).map(|i| {
+                        string_array_value_at_index(batch.column(0), i)
+                            .unwrap()
+                            .to_owned()
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let listing = async |name: &str, projection: &str, schema: &str, table: &str| {
+            read(&format!("SELECT {projection} FROM listing_{name} WHERE table_schema = '{schema}' AND table_name = '{table}'"))
+                .await
+        };
+        for (schema, name, id) in overlays {
+            assert_eq!(
+                listing(
+                    "tables",
+                    "concat(table_type, ':', CAST(table_id AS VARCHAR))",
+                    schema,
+                    name
+                )
+                .await,
+                [format!("LOCAL TEMPORARY:{id}")]
+            );
+        }
+        for (schema, name, expected) in [
+            (public, NUMBERS_TABLE_NAME, &["number:1"][..]),
+            (
+                private,
+                SEMANTIC_ENTITIES_TABLE_NAME,
+                &[
+                    "observed_at:1",
+                    "window_start:2",
+                    "window_end:3",
+                    "fresh_until:4",
+                    "entity_type:5",
+                    "entity_id:6",
+                    "entity_id_attrs:7",
+                    "scope:8",
+                    "descriptive:9",
+                    "source_tables:10",
+                ][..],
+            ),
+        ] {
+            let columns = listing(
+                "columns",
+                "concat(column_name, ':', CAST(ordinal_position AS VARCHAR))",
+                schema,
+                name,
+            )
+            .await;
+            // The listing preserves column names and ordinals regardless of row order.
+            assert_eq!(columns.len(), expected.len());
+            assert!(
+                expected
+                    .iter()
+                    .all(|column| columns.iter().any(|value| value == column))
+            );
+        }
+        for (name, projection, numbers, entities) in [
+            (
+                "statistics",
+                "concat(index_name, ':', column_name)",
+                "PRIMARY:number",
+                "TIME INDEX:observed_at",
+            ),
+            (
+                "key_column_usage",
+                "concat(constraint_name, ':', column_name)",
+                "PRIMARY:number",
+                "TIME INDEX:observed_at",
+            ),
+            (
+                "table_constraints",
+                "constraint_type",
+                "PRIMARY KEY",
+                "TIME INDEX",
+            ),
+        ] {
+            assert_eq!(
+                listing(name, projection, public, NUMBERS_TABLE_NAME).await,
+                [numbers],
+                "{name}"
+            );
+            assert_eq!(
+                listing(name, projection, private, SEMANTIC_ENTITIES_TABLE_NAME).await,
+                [entities],
+                "{name}"
+            );
+        }
+        for (schema, name, _) in &overlays[..2] {
+            for listing_name in ["table_semantics", "partitions"] {
+                assert!(
+                    listing(listing_name, "table_name", schema, name)
+                        .await
+                        .is_empty(),
+                    "{listing_name}: {name}"
+                );
+            }
+        }
+        let mut partitions =
+            read("SELECT concat(table_schema, '.', table_name) FROM listing_partitions").await;
+        partitions.sort_unstable();
+        assert_eq!(
+            partitions,
+            ["greptime_private.private_user_table", "public.user_table"]
+        );
+        assert!(
+            listing(
+                "views",
+                "table_name",
+                private,
+                SEMANTIC_RELATIONSHIPS_TABLE_NAME
+            )
+            .await
+            .is_empty()
+        );
+
+        let (infos, routes) = manager.table_caches().unwrap();
+        for id in [1040, 1041, 1042] {
+            assert!(!infos.contains_key(&id), "loaded shadowed table info {id}");
+            assert!(
+                !routes.contains_key(&id),
+                "loaded shadowed table route {id}"
+            );
+        }
     }
 
     #[tokio::test]
     async fn test_views_scan_yields_incremental_batches() {
         let backend = Arc::new(MemoryKvBackend::default());
-        let registry = cache::with_default_composite_cache_registry(
-            LayeredCacheRegistryBuilder::default()
-                .add_cache_registry(cache::build_fundamental_cache_registry(backend.clone())),
-        )
-        .unwrap()
-        .build();
-        let manager = batch_lookup_manager(backend, Arc::new(registry));
+        let manager = build_scan_manager(backend);
         let views = manager
             .table(DEFAULT_CATALOG_NAME, INFORMATION_SCHEMA_NAME, "views", None)
             .await

@@ -24,7 +24,7 @@ use api::v1::{ColumnDataType, ColumnOptions, ColumnSchema, Row, Rows, SemanticTy
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
-use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
+use common_catalog::consts::is_metrics_exemplar_table_name;
 use common_error::ext::BoxedError;
 use common_query::prelude::{
     EXEMPLAR_METRIC_COLUMN, greptime_exemplar_labels, greptime_timestamp, greptime_value,
@@ -92,7 +92,7 @@ impl ExemplarBatch {
 
         for exemplar in &exemplars {
             ensure!(
-                !exemplar.metric.is_empty() && exemplar.metric.as_ref() != METRICS_EXEMPLARS_TABLE,
+                !exemplar.metric.is_empty() && !is_metrics_exemplar_table_name(&exemplar.metric),
                 InvalidInsertRequestSnafu {
                     reason: "invalid or reserved exemplar source metric name",
                 }
@@ -184,7 +184,31 @@ impl ExemplarBatch {
         dropped
     }
 
-    /// Builds the 0-row request schema used for schema reconciliation on `greptime_metrics_exemplars`.
+    /// Split by physical destination, retaining the validated batch on the common single-table path.
+    pub(crate) fn partition_by_destination<'a>(
+        self,
+        destination: impl Fn(&str) -> &'a str,
+    ) -> Result<BTreeMap<String, Self>> {
+        let mut names = self.sources.iter().map(|name| destination(name));
+        if let Some(first) = names.next()
+            && names.all(|name| name == first)
+        {
+            return Ok(BTreeMap::from([(first.to_owned(), self)]));
+        }
+        let mut groups = BTreeMap::<&str, Vec<Exemplar>>::new();
+        for exemplar in self.exemplars {
+            groups
+                .entry(destination(&exemplar.metric))
+                .or_default()
+                .push(exemplar);
+        }
+        groups
+            .into_iter()
+            .map(|(name, rows)| Ok((name.to_owned(), Self::try_new(rows)?)))
+            .collect()
+    }
+
+    /// Builds the zero-row schema for one `<phy>_metrics_exemplar` destination.
     pub(crate) fn request_schema(&self) -> Result<Vec<ColumnSchema>> {
         let mut schema = Vec::with_capacity(self.distinct_tags.len() + 6);
         schema.push(tag_column_schema(
