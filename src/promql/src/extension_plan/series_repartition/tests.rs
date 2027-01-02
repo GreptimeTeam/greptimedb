@@ -2526,6 +2526,144 @@ async fn merge_inputs_waits_for_gated_input_before_publishing_identity() {
     assert_eq!(metric, first.0.metric);
 }
 
+/// Two separately closed chains of one evaluated identity, plus a gated empty input.
+fn repeated_evaluated_identity_child(
+    metric: SeriesLabels,
+    second_position: usize,
+    other: &Arc<Switch>,
+) -> Arc<dyn ExecutionPlan> {
+    gated(
+        vec![
+            GatedPartition::open(vec![
+                Step::chunk(chunk(metric.clone(), 0, 1, true)),
+                Step::chunk(chunk(metric, second_position, 1, true)),
+            ]),
+            GatedPartition::open(Vec::new()),
+        ],
+        Arc::clone(other),
+        Arc::new(AtomicUsize::new(0)),
+    )
+}
+
+async fn assert_first_identity_error(plan: &SeriesRepartitionExec, expected: &str) {
+    let mut stream = series_execution_plan(plan)
+        .unwrap()
+        .execute_series(0, SessionContext::default().task_ctx())
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("the repeated chain reaches the owner");
+    let Some(Err(error)) = first else {
+        panic!("expected {expected} before publishing any series");
+    };
+    assert!(error.to_string().contains(expected), "{error}");
+}
+
+#[tokio::test]
+async fn merge_inputs_rejects_repeated_exact_identity_before_other_input_eof() {
+    let gate = Arc::new(Switch::default());
+    let child = repeated_evaluated_identity_child(labels("repeated-identity"), 1, &gate);
+    assert_first_identity_error(&node(child, 1), "input repeated an exact series identity").await;
+    assert!(!gate.is_open());
+}
+
+/// Repeated identities with disjoint points become one series after every input ends.
+#[tokio::test]
+async fn merge_until_eof_merges_disjoint_repeated_evaluated_identity() {
+    let metric = labels("repeated-disjoint");
+    let gate = Arc::new(Switch::default());
+    let child = repeated_evaluated_identity_child(metric.clone(), 1, &gate);
+    let plan = Arc::new(SeriesRepartitionExec::try_new_merge_until_eof(child).unwrap());
+    let context = SessionContext::default().task_ctx();
+    let stream = output(&plan, 0, &context);
+    gate.open();
+    let chunks = tokio::time::timeout(Duration::from_secs(10), stream.try_collect::<Vec<_>>())
+        .await
+        .expect("both inputs reach EOF")
+        .expect("disjoint repeated identities merge");
+    assert_output_contract(&chunks, &[(metric, vec![0, 1])]);
+    let values = chunks
+        .iter()
+        .flat_map(|(series, _)| series.fields.get(0).unwrap().iter())
+        .map(|sample| match sample {
+            datatypes::series::samples::SampleRef::Float(value) => value,
+            _ => panic!("expected float samples"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(vec![0.0, 1.0], values);
+}
+
+#[tokio::test]
+async fn merge_until_eof_rejects_overlapping_repeated_evaluated_identity() {
+    let gate = Arc::new(Switch::default());
+    let child = repeated_evaluated_identity_child(labels("repeated-overlap"), 0, &gate);
+    gate.open();
+    let plan = SeriesRepartitionExec::try_new_merge_until_eof(child).unwrap();
+    assert_first_identity_error(
+        &plan,
+        "vector cannot contain metrics with the same labelset",
+    )
+    .await;
+}
+
+/// EOF on one input cannot finalize an identity while the other can still append a chain.
+#[tokio::test]
+async fn merge_until_eof_waits_for_repeating_input_after_other_input_eof() {
+    let metric = labels("repeated-after-eof");
+    let resume = Arc::new(Switch::default());
+    let ended = Arc::new(Switch::default());
+    ended.open();
+    let child = gated(
+        vec![
+            GatedPartition {
+                before: vec![Step::chunk(chunk(metric.clone(), 0, 1, true))],
+                after: vec![Step::chunk(chunk(metric.clone(), 1, 1, true))],
+                switch: Some(Arc::clone(&resume)),
+            },
+            GatedPartition::open(Vec::new()),
+        ],
+        ended,
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let plan = Arc::new(SeriesRepartitionExec::try_new_merge_until_eof(child).unwrap());
+    let context = SessionContext::default().task_ctx();
+    let (receiver, lease) = plan
+        .claim_output(0, &context, InputRead::Frames)
+        .expect("the output is claimed");
+    let mut stream = plan.partition_stream(receiver, lease, &context);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::poll_fn(|cx| match Pin::new(&mut stream).poll_next(cx) {
+            Poll::Pending if stream.groups.len() == 1 && stream.eof.get(1) == Some(&true) => {
+                Poll::Ready(())
+            }
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(_))) => panic!("the first chain must not be published yet"),
+            Poll::Ready(Some(Err(error))) => panic!("the first chain failed: {error}"),
+            Poll::Ready(None) => panic!("the output ended before the repeating input"),
+        }),
+    )
+    .await
+    .expect("the first chain and the other input's EOF reach the owner");
+    assert!(!resume.is_open(), "the repeating input has not reached EOF");
+
+    resume.open();
+    let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("the repeating input reaches EOF")
+        .expect("the merged identity is published")
+        .expect("the merged identity succeeds");
+    let chunk = evaluated(first);
+    assert_output_contract(&[chunk], &[(metric, vec![0, 1])]);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the output ends")
+            .is_none(),
+        "the identity is published only once"
+    );
+}
+
 /// CompleteDisjoint publishes and releases each identity without retaining history.
 #[tokio::test]
 async fn complete_disjoint_memory_does_not_grow_with_published_identity_history() {

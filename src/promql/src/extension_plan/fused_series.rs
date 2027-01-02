@@ -104,7 +104,7 @@ use crate::extension_plan::series_execution::{
     HandedSeriesChunk, SendableSeriesStream, SeriesCharge, SeriesChunk, SeriesExecutionPlan,
     checked_series_stream, series_execution_plan,
 };
-use crate::extension_plan::series_repartition::SeriesRepartitionExec;
+use crate::extension_plan::series_repartition::{IdentityCompletion, SeriesRepartitionExec};
 use crate::extension_plan::{RawSeriesSourceExec, SeriesRouting};
 use crate::grid_series::METADATA_LABELS;
 use crate::histogram_eval::HISTOGRAM_ROUTING_EXCLUDED_LABELS;
@@ -112,8 +112,8 @@ use crate::native::execute::{InputId, NativeExecutionState, NativeExecutor, Sour
 use crate::native::metrics::NodeMetricsSnapshot;
 use crate::native::plan::{
     AggregateStage, AggregateStateSchema, BoundInput, BoundMap, Grouping, InstantValue, MapOp,
-    NativeExpr, NativeNode, NativeTree, NativeType, isolated_candidate_ranking,
-    reads_across_series,
+    NativeExpr, NativeNode, NativeTree, NativeType, duplicates_canonical_labels,
+    isolated_candidate_ranking, reads_across_series,
 };
 use crate::native::state::{StateChunk, state_row_from_frame_row};
 use crate::raw_time::RawTimeUnit;
@@ -1025,6 +1025,15 @@ impl FusedSeries {
                 })
             })
             .collect::<DataFusionResult<Vec<_>>>()?;
+        let bound_identities_may_fold = self.format == FusedOutputFormat::SeriesFrame
+            && !self.canonical_producer
+            && inputs.len() == 1
+            && matches!(&self.tree.root().output, NativeType::Samples(schema) if schema.eval_grid.is_some())
+            && duplicates_canonical_labels(
+                self.tree.root(),
+                std::slice::from_ref(&self.binding.tags),
+                std::slice::from_ref(&self.binding.metric_name),
+            );
         let exec: Arc<dyn ExecutionPlan> = Arc::new(FusedSeriesExec::build(
             Arc::clone(&self.promql),
             inputs,
@@ -1035,6 +1044,7 @@ impl FusedSeries {
             self.binding.metric_name.clone(),
             self.format,
             self.canonical_producer,
+            bound_identities_may_fold,
             isolated_candidate,
         )?);
         self.with_canonical_router(exec)
@@ -2222,6 +2232,8 @@ pub struct FusedSeriesExec {
     /// or this cache must gain invalidation; otherwise the membership regression test will fail.
     own_metrics: MetricsSet,
     format: FusedOutputFormat,
+    /// Whether this evaluated frame tree can fold its bound input labels.
+    bound_identities_may_fold: bool,
     /// Whether this node is a partition-local canonical producer.
     canonical_producer: bool,
     /// Whether this node is the isolated regional candidate of a paired global ranking, as decided
@@ -2492,7 +2504,45 @@ fn complete_series_input(plan: &dyn ExecutionPlan) -> Option<InputProof> {
         .map(|_| InputProof::Confined)
 }
 
+/// Whether a name-restoring source is immediately below `plan`, through cooperative wrappers.
+fn bound_name_source(plan: &dyn ExecutionPlan, require_per_series_scan: bool) -> bool {
+    if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
+        return bound_name_source(cooperative.input().as_ref(), require_per_series_scan);
+    }
+    plan.downcast_ref::<RawSeriesSourceExec>()
+        .is_some_and(|source| {
+            source.restores_bound_names()
+                && (!require_per_series_scan || source.is_per_series_scan())
+        })
+}
+
+/// Whether a multi-binding source provides complete raw series, directly or via a key router.
+fn complete_bound_name_input(plan: &dyn ExecutionPlan) -> bool {
+    if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
+        return complete_bound_name_input(cooperative.input().as_ref());
+    }
+    if let Some(router) = plan.downcast_ref::<SeriesRepartitionExec>() {
+        return router.routing_policy() == &SeriesRouting::RawPrimaryKey
+            && router.identity_completion() == IdentityCompletion::MergeInputs
+            && router
+                .children()
+                .first()
+                .is_some_and(|child| bound_name_source(child.as_ref(), false));
+    }
+    bound_name_source(plan, true)
+}
+
 impl FusedSeriesExec {
+    /// Whether this evaluated frame may publish multiple closed chains of one canonical identity.
+    ///
+    /// Only a single name-restoring per-series source, or one reconstructed by a raw-primary-key
+    /// router, is recognized. Unknown inputs and canonical producers return `false`.
+    pub fn may_repeat_bound_identities(&self) -> bool {
+        self.bound_identities_may_fold
+            && self.inputs.len() == 1
+            && complete_bound_name_input(self.inputs[0].0.as_ref())
+    }
+
     /// Returns whether each output series identity is confined to one input partition.
     ///
     /// This is true only for a single per-series scan whose bound tags cover its primary key, a raw
@@ -2543,6 +2593,7 @@ impl FusedSeriesExec {
         metric_name: Option<Arc<str>>,
         format: FusedOutputFormat,
         canonical_producer: bool,
+        bound_identities_may_fold: bool,
         isolated_candidate: bool,
     ) -> DataFusionResult<Self> {
         if isolated_candidate && !candidate_scan_proof(tree.root(), &inputs) {
@@ -2750,6 +2801,7 @@ impl FusedSeriesExec {
             properties,
             format,
             canonical_producer,
+            bound_identities_may_fold,
             isolated_candidate,
         })
     }
@@ -2888,6 +2940,7 @@ impl ExecutionPlan for FusedSeriesExec {
             self.metric_name.clone(),
             self.format,
             self.canonical_producer,
+            self.bound_identities_may_fold,
             self.isolated_candidate,
         )?))
     }

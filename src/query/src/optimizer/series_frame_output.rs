@@ -79,16 +79,19 @@ impl PhysicalOptimizerRule for SeriesFrameOutput {
             ));
         }
 
-        let completion = plan
+        let fused = plan.downcast_ref::<promql::extension_plan::FusedSeriesExec>();
+        if plan
             .downcast_ref::<RawSeriesSourceExec>()
             .is_some_and(RawSeriesSourceExec::is_per_series_scan)
             || plan.downcast_ref::<SeriesRepartitionExec>().is_some()
-            || plan
-                .downcast_ref::<promql::extension_plan::FusedSeriesExec>()
-                .is_some_and(|fused| fused.has_partition_disjoint_identities());
-        if completion {
+            || fused.is_some_and(|root| root.has_partition_disjoint_identities())
+        {
             Ok(Arc::new(SeriesRepartitionExec::try_new_complete_disjoint(
                 plan, 1,
+            )?))
+        } else if fused.is_some_and(|root| root.may_repeat_bound_identities()) {
+            Ok(Arc::new(SeriesRepartitionExec::try_new_merge_until_eof(
+                plan,
             )?))
         } else {
             Ok(Arc::new(SeriesRepartitionExec::try_new(plan, 1)?))
@@ -130,8 +133,10 @@ mod tests {
         FusedOutputFormat, FusedSeries, FusedSeriesBinding, RawSeriesSource, SeriesRouting,
     };
     use promql::native::plan::{
-        BoundInput, BoundInstant, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
+        BoundInput, BoundInstant, BoundWindow, InstantValue, NativeExpr, NativeNode, NativeTree,
+        NativeType,
     };
+    use promql::range_eval::{RangeFunction, RangeWindow};
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
     use store_api::region_engine::{
         BoundTag, PrepareRequest, QueryScanContext, RawLabelSource, RegionScanner,
@@ -331,10 +336,11 @@ mod tests {
         .expect("the child is a raw frame of these fields")
     }
 
-    /// A fused root running one sample selection over `input`, as bound by `labels`.
+    /// A sample selection over a named metric, or a name-dropping window over a shared source.
     ///
     /// The input must be a contiguous raw frame, which both [`series_scan`] and [`raw_plan`] are.
     fn fused_root_over(
+        shared: Option<&RawSeriesSource>,
         input: Arc<dyn ExecutionPlan>,
         labels: RawLabelSource,
     ) -> Arc<dyn ExecutionPlan> {
@@ -347,25 +353,54 @@ mod tests {
             fields: series_schema().fields.clone(),
             eval_grid: Some(Arc::clone(&grid)),
         }));
-        let tree = NativeTree::try_new(NativeNode {
-            expr: NativeExpr::Instant {
-                input: Box::new(NativeNode {
-                    expr: NativeExpr::Input(BoundInput {
-                        source_index: 0,
-                        output: raw.clone(),
-                        ordering: SeriesOrdering::Contiguous,
-                        time_unit: Default::default(),
-                    }),
-                    output: raw,
-                }),
-                op: BoundInstant {
-                    lookback_ms: 0,
-                    offset_ms: 0,
-                    at_ms: None,
-                    value: InstantValue::Sample,
-                    output_grid: Arc::clone(&grid),
+        let input_node = Box::new(NativeNode {
+            expr: NativeExpr::Input(BoundInput {
+                source_index: 0,
+                output: raw.clone(),
+                ordering: SeriesOrdering::Contiguous,
+                time_unit: Default::default(),
+            }),
+            output: raw,
+        });
+        let (expr, promql, metric_name, tags) = if let Some(source) = shared {
+            (
+                NativeExpr::Window {
+                    input: input_node,
+                    op: BoundWindow {
+                        function: RangeFunction::Rate,
+                        window: RangeWindow {
+                            range_ms: 5_000,
+                            offset_ms: 0,
+                            anchor_ms: None,
+                            modifier: None,
+                        },
+                        input_grid: None,
+                        output_grid: Arc::clone(&grid),
+                    },
                 },
-            },
+                r#"rate({__name__=~"alpha|gamma"}[5s])"#,
+                None,
+                source.tags().to_vec(),
+            )
+        } else {
+            (
+                NativeExpr::Instant {
+                    input: input_node,
+                    op: BoundInstant {
+                        lookback_ms: 0,
+                        offset_ms: 0,
+                        at_ms: None,
+                        value: InstantValue::Sample,
+                        output_grid: Arc::clone(&grid),
+                    },
+                },
+                "cpu",
+                Some(Arc::from("cpu")),
+                vec!["host".to_string()],
+            )
+        };
+        let tree = NativeTree::try_new(NativeNode {
+            expr,
             output: evaluated,
         })
         .expect("the tree is legal");
@@ -376,13 +411,13 @@ mod tests {
             .expect("the frame is a legal schema"),
         );
         let fused = FusedSeries::try_new_with_format(
-            Arc::from("cpu"),
+            Arc::from(promql),
             tree,
             FusedSeriesBinding {
                 grid,
-                metric_name: Some(Arc::from("cpu")),
+                metric_name,
                 time_index: "time".to_string(),
-                tags: vec!["host".to_string()],
+                tags,
             },
             vec![LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row: false,
@@ -401,7 +436,7 @@ mod tests {
 
     /// A fused root running one sample selection over one per-series scan.
     fn fused_root(partitions: usize) -> Arc<dyn ExecutionPlan> {
-        fused_root_over(series_scan(partitions), per_series_labels())
+        fused_root_over(None, series_scan(partitions), per_series_labels())
     }
 
     #[test]
@@ -544,8 +579,41 @@ mod tests {
     }
 
     #[test]
+    fn a_fused_rate_root_over_a_shared_source_selects_merge_until_eof_router() {
+        let source = RawSeriesSource::try_new_with_bindings(
+            vec![(1, Arc::from("alpha")), (2, Arc::from("gamma"))],
+            vec!["__name__".to_string(), "host".to_string()],
+            vec!["value".to_string()],
+            LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(DFSchema::try_from(raw_frame_schema()).unwrap()),
+            }),
+        )
+        .unwrap();
+        assert_eq!(2, source.bindings().len());
+        let scan = source.to_per_series_execution_plan(series_scan(2)).unwrap();
+        assert!(
+            scan.downcast_ref::<RawSeriesSourceExec>()
+                .unwrap()
+                .is_per_series_scan()
+        );
+        let root = fused_root_over(Some(&source), scan, RawLabelSource::Explicit);
+        let root = EnsureCooperative::new()
+            .optimize(root, &ConfigOptions::default())
+            .unwrap();
+        assert_eq!(2, root.properties().output_partitioning().partition_count());
+
+        let exec = optimized(root).unwrap();
+        let router = exec.downcast_ref::<SeriesRepartitionExec>().unwrap();
+        assert_eq!(
+            promql::extension_plan::IdentityCompletion::MergeUntilEof,
+            router.identity_completion()
+        );
+    }
+
+    #[test]
     fn a_fused_root_without_disjoint_identities_selects_merge_inputs_router() {
-        let root = fused_root_over(raw_plan(2), RawLabelSource::Explicit);
+        let root = fused_root_over(None, raw_plan(2), RawLabelSource::Explicit);
         assert!(
             !root
                 .downcast_ref::<promql::extension_plan::FusedSeriesExec>()

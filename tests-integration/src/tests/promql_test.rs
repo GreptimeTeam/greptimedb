@@ -8091,15 +8091,133 @@ async fn distributed_native_promql_metric_discovery_reconciles_mixed_ordering() 
     }
 }
 
-/// A discovered-metric aggregate over one physical table exports one metric-bound `Partial` per
-/// metric from both datanodes' regions and folds every group in the single frontend `Final`.
+/// A discovered-metric aggregate folds one shared scan's regional `Partial` states in one
+/// frontend `Final`.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_discovered_metrics_fold_partial_states_into_one_final() {
+    use datafusion::logical_expr::LogicalPlan;
+    use promql::extension_plan::{RawSeriesSource, RawSeriesSourceExec};
+    use servers::interceptor::{SqlQueryInterceptor, SqlQueryInterceptorRef};
+    use session::context::QueryContextRef;
+    use store_api::storage::RegionId;
+
+    #[derive(Default)]
+    struct LogicalPlanObserver(Mutex<Option<LogicalPlan>>);
+
+    impl SqlQueryInterceptor for LogicalPlanObserver {
+        type Error = frontend::error::Error;
+
+        fn pre_execute(
+            &self,
+            _statement: Option<&SqlStatement>,
+            plan: Option<&LogicalPlan>,
+            _query_ctx: QueryContextRef,
+        ) -> frontend::error::Result<()> {
+            *self.0.lock().unwrap() = plan.cloned();
+            Ok(())
+        }
+    }
+
+    async fn assert_shared_source(
+        instance: &Arc<Instance>,
+        observer: &LogicalPlanObserver,
+        metrics: &[&str],
+        context: &str,
+    ) {
+        let logical = observer
+            .0
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the executed TQL plan was captured");
+        let mut plans = vec![&logical];
+        let mut sources = Vec::new();
+        while let Some(plan) = plans.pop() {
+            if let LogicalPlan::Extension(extension) = plan
+                && let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>()
+            {
+                sources.push(source);
+            }
+            plans.extend(plan.inputs());
+        }
+        let [source] = sources.as_slice() else {
+            panic!(
+                "{context}: expected one shared logical source, found {}: {logical}",
+                sources.len()
+            );
+        };
+
+        let mut expected = BTreeMap::new();
+        for name in metrics {
+            let table = instance
+                .catalog_manager()
+                .table(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, name, None)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{context}: missing logical table {name}"));
+            expected.insert(table.table_info().table_id(), (*name).to_string());
+        }
+        let actual = source
+            .bindings()
+            .iter()
+            .map(|(id, name)| (*id, name.to_string()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(metrics.len(), actual.len(), "{context}: {logical}");
+        assert_eq!(
+            expected, actual,
+            "{context}: shared source bindings: {logical}"
+        );
+        let (physical, ids) = source.scanned_tables().unwrap();
+        assert_eq!("disc_state_phy", physical.table(), "{context}: {logical}");
+        assert_eq!(
+            expected.keys().copied().collect::<Vec<_>>(),
+            ids,
+            "{context}: the physical scan filters on exactly the bound table IDs: {logical}"
+        );
+    }
+
+    fn shared_scan_region(node: &Arc<dyn ExecutionPlan>, context: &str) -> RegionId {
+        let nodes = native_plan_nodes(node);
+        let sources = nodes
+            .iter()
+            .filter(|node| node.downcast_ref::<RawSeriesSourceExec>().is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(1, sources.len(), "{context}: {}", display_plan_tree(node));
+        assert!(
+            sources[0]
+                .downcast_ref::<RawSeriesSourceExec>()
+                .unwrap()
+                .is_per_series_scan(),
+            "{context}"
+        );
+        let scans = nodes
+            .iter()
+            .filter_map(|node| node.downcast_ref::<SeriesScanExec>())
+            .collect::<Vec<_>>();
+        assert_eq!(1, scans.len(), "{context}: {}", display_plan_tree(node));
+        let source_scans = native_plan_nodes(sources[0])
+            .into_iter()
+            .filter(|node| node.downcast_ref::<SeriesScanExec>().is_some())
+            .count();
+        assert_eq!(1, source_scans, "{context}: {}", display_plan_tree(node));
+        // A shared scan binds a placeholder metric name; the source's table-ID bindings name it.
+        let RawLabelSource::PrimaryKey {
+            physical_metadata, ..
+        } = scans[0].scan_binding()
+        else {
+            panic!("{context}: the shared scan must bind its physical key");
+        };
+        physical_metadata.region_id
+    }
+
     common_telemetry::init_default_ut_logging();
     let observer = Arc::new(NativePlanObserver::default());
+    let logical_observer = Arc::new(LogicalPlanObserver::default());
     let frontend_plugins = Plugins::new();
     let wrapper: PhysicalPlanWrapperRef = observer.clone();
     frontend_plugins.insert(wrapper);
+    let interceptor: SqlQueryInterceptorRef<frontend::error::Error> = logical_observer.clone();
+    frontend_plugins.insert(interceptor);
     let datanode_observer = Arc::clone(&observer);
     let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_discovered_states")
         .await
@@ -8199,19 +8317,13 @@ async fn distributed_native_promql_discovered_metrics_fold_partial_states_into_o
             .one_line()
             .to_string()
     }
-    fn scan_metric_names(node: &Arc<dyn ExecutionPlan>) -> std::collections::BTreeSet<String> {
-        let mut names = std::collections::BTreeSet::new();
-        let mut stack = vec![Arc::clone(node)];
-        while let Some(node) = stack.pop() {
-            if let Some(scan) = node.downcast_ref::<SeriesScanExec>()
-                && let RawLabelSource::PrimaryKey { metric_name, .. } = scan.scan_binding()
-            {
-                names.insert(metric_name.to_string());
-            }
-            stack.extend(node.children().into_iter().cloned());
-        }
-        names
-    }
+    assert_shared_source(
+        &instance,
+        &logical_observer,
+        &["disc_state_alpha", "disc_state_beta"],
+        expression,
+    )
+    .await;
 
     let fused = observed_physical_nodes(&observer)
         .into_iter()
@@ -8240,9 +8352,10 @@ async fn distributed_native_promql_discovered_metrics_fold_partial_states_into_o
         "one global Final folds the discovered states: {}",
         rendered()
     );
-    assert!(
-        partials.len() >= 2,
-        "each discovered metric exports region Partial state: {}",
+    assert_eq!(
+        2,
+        partials.len(),
+        "each region exports shared Partial state: {}",
         rendered()
     );
 
@@ -8268,67 +8381,59 @@ async fn distributed_native_promql_discovered_metrics_fold_partial_states_into_o
     );
     assert!(!final_tree.contains("Input: raw samples"), "{final_tree}");
 
+    let mut partial_regions = std::collections::BTreeSet::new();
     for partial in &partials {
         let tree = fused_own_tree(partial);
         assert!(tree.contains("Aggregate: avg by [job] partial"), "{tree}");
         assert!(tree.contains("Input: raw samples"), "{tree}");
-        let metrics = scan_metric_names(partial);
+        partial_regions.insert(shared_scan_region(partial, expression));
+        let declaration = SeriesFrameDeclaration::parse(partial.schema().as_ref())
+            .unwrap_or_else(|error| panic!("invalid Partial frame declaration: {error}:\n{tree}"));
         assert_eq!(
-            1,
-            metrics.len(),
-            "a region Partial is bound to one discovered metric: {metrics:?}\n{tree}"
-        );
-        let declaration =
-            datatypes::series::frame::SeriesFrameDeclaration::parse(partial.schema().as_ref())
-                .unwrap_or_else(|error| {
-                    panic!("invalid Partial frame declaration: {error}:\n{tree}")
-                });
-        assert_eq!(
-            datatypes::series::frame::FrameContent::AggregateState,
+            FrameContent::AggregateState,
             declaration.content(),
             "a region Partial exports aggregate state: {tree}"
         );
+        let values = output_values_per_partition(partial)
+            .unwrap_or_else(|| panic!("{expression}: Partial reports no output values: {tree}"));
+        assert!(
+            values.iter().sum::<u64>() > 0,
+            "{expression}: each region must publish Partial state: {values:?}\n{tree}"
+        );
     }
-    let partial_metrics = partials
-        .iter()
-        .flat_map(scan_metric_names)
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(
-        std::collections::BTreeSet::from([
-            "disc_state_alpha".to_string(),
-            "disc_state_beta".to_string(),
-        ]),
-        partial_metrics,
-        "both discovered metrics export metric-bound region states"
-    );
 
     let merge_scans = native_plan_nodes(&plan)
         .into_iter()
-        .filter_map(|node| {
-            node.downcast_ref::<MergeScanExec>()
-                .map(|scan| scan.regions().to_vec())
-        })
+        .filter(|node| node.downcast_ref::<MergeScanExec>().is_some())
         .collect::<Vec<_>>();
     assert_eq!(
-        partial_metrics.len(),
+        1,
         merge_scans.len(),
-        "one frontend region read per discovered metric: {}",
+        "one shared frontend region read: {}",
         display_plan_tree(&plan)
     );
-    for regions in &merge_scans {
-        assert_eq!(
-            2,
-            regions.len(),
-            "each discovered metric reads both regions: {}",
-            display_plan_tree(&plan)
-        );
-    }
-    let regions = merge_scans
+    let merge = merge_scans[0].downcast_ref::<MergeScanExec>().unwrap();
+    assert_eq!(
+        2,
+        merge.regions().len(),
+        "{expression}: both regions are selected"
+    );
+    let declaration = SeriesFrameDeclaration::parse(merge.schema().as_ref()).unwrap();
+    assert_eq!(
+        FrameContent::AggregateState,
+        declaration.content(),
+        "{expression}: the shared merge transports Partial state"
+    );
+    let regions = merge
+        .regions()
         .iter()
-        .flatten()
         .copied()
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(2, regions.len(), "the fixture spans two regions");
+    assert_eq!(
+        regions, partial_regions,
+        "{expression}: both regions ran the Partial"
+    );
 
     let mut owners = BTreeMap::new();
     for (datanode_id, datanode) in &cluster.datanode_instances {
@@ -8428,7 +8533,8 @@ async fn distributed_native_promql_discovered_metrics_fold_partial_states_into_o
 
     let assert_rate_plan = |plan: &Arc<dyn ExecutionPlan>,
                             observer: &Arc<NativePlanObserver>,
-                            context: &str| {
+                            context: &str,
+                            fully_drained: bool| {
         let canonical = native_plan_nodes(plan)
             .into_iter()
             .filter(|node| {
@@ -8481,63 +8587,75 @@ async fn distributed_native_promql_discovered_metrics_fold_partial_states_into_o
                 display_plan_tree(&region)
             );
         }
-        let mut region_windows = BTreeMap::new();
-        for region in observer.region_plans() {
-            for node in fused_nodes_in_root(&region) {
-                let tree = fused_own_tree(&node);
-                if !tree.contains("Window: rate ") {
-                    continue;
-                }
-                assert!(
-                    !tree.contains("Aggregate") && tree.contains("Input: raw samples source=0"),
-                    "{context}: a regional window producer evaluates its metric's rate: {tree}"
-                );
-                let declaration = SeriesFrameDeclaration::parse(node.schema().as_ref())
-                    .unwrap_or_else(|error| panic!("{context}: window frame: {error}"));
-                assert_eq!(
-                    FrameContent::Evaluated,
-                    declaration.content(),
-                    "{context}: the regional window exports evaluated frames: {tree}"
-                );
-                let metrics = scan_metric_names(&node);
-                assert_eq!(
-                    1,
-                    metrics.len(),
-                    "{context}: a regional window producer reads one metric: {metrics:?}\n{tree}"
-                );
-                region_windows.insert(metrics.into_iter().next().expect("one metric"), tree);
-            }
+        let windows = observed_physical_nodes(observer)
+            .into_iter()
+            .filter(|node| {
+                node.name() == "FusedSeriesExec" && fused_own_tree(node).contains("Window: rate ")
+            })
+            .collect::<Vec<_>>();
+        let mut window_regions = std::collections::BTreeSet::new();
+        for node in &windows {
+            let tree = fused_own_tree(node);
+            assert!(
+                !tree.contains("Aggregate") && tree.contains("Input: raw samples source=0"),
+                "{context}: a regional window producer evaluates the shared scan: {tree}"
+            );
+            let declaration = SeriesFrameDeclaration::parse(node.schema().as_ref())
+                .unwrap_or_else(|error| panic!("{context}: window frame: {error}"));
+            assert_eq!(
+                FrameContent::Evaluated,
+                declaration.content(),
+                "{context}: the regional window exports evaluated frames: {tree}"
+            );
+            let region = shared_scan_region(node, context);
+            assert!(
+                window_regions.insert(region),
+                "{context}: multiple window producers in region {region:?}: {tree}"
+            );
         }
-        assert_eq!(
-            std::collections::BTreeSet::from([
-                "disc_state_alpha".to_string(),
-                "disc_state_gamma".to_string(),
-            ]),
-            region_windows
-                .keys()
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>(),
-            "{context}: each discovered metric evaluates its window in the regions: \
-             {region_windows:?}"
+        assert!(
+            !windows.is_empty(),
+            "{context}: regions run the shared window: {}",
+            display_plan_tree(plan)
         );
         let merge_scans = native_plan_nodes(plan)
             .into_iter()
             .filter(|node| node.downcast_ref::<MergeScanExec>().is_some())
             .collect::<Vec<_>>();
         assert_eq!(
-            2,
+            1,
             merge_scans.len(),
-            "{context}: one region read per discovered metric: {}",
+            "{context}: one shared region read: {}",
             display_plan_tree(plan)
         );
-        for scan in &merge_scans {
-            let scan = scan.downcast_ref::<MergeScanExec>().expect("merge scan");
-            let declaration = SeriesFrameDeclaration::parse(scan.schema().as_ref())
-                .unwrap_or_else(|error| panic!("{context}: merge scan frame: {error}"));
+        let scan = merge_scans[0].downcast_ref::<MergeScanExec>().unwrap();
+        assert_eq!(
+            2,
+            scan.regions().len(),
+            "{context}: both regions are selected"
+        );
+        let declaration = SeriesFrameDeclaration::parse(scan.schema().as_ref())
+            .unwrap_or_else(|error| panic!("{context}: merge scan frame: {error}"));
+        assert_eq!(
+            (FrameContent::Evaluated, FrameLabelMode::Explicit),
+            (declaration.content(), declaration.labels()),
+            "{context}: the regions ship evaluated window frames, not aggregate states"
+        );
+        let regions = scan
+            .regions()
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(2, regions.len(), "{context}: the fixture spans two regions");
+        if fully_drained {
             assert_eq!(
-                (FrameContent::Evaluated, FrameLabelMode::Explicit),
-                (declaration.content(), declaration.labels()),
-                "{context}: the regions ship evaluated window frames, not aggregate states"
+                regions, window_regions,
+                "{context}: both regions ran the window"
+            );
+        } else {
+            assert!(
+                window_regions.is_subset(&regions),
+                "{context}: observed window scans must target selected regions"
             );
         }
     };
@@ -8585,7 +8703,14 @@ async fn distributed_native_promql_discovered_metrics_fold_partial_states_into_o
             "{expression}: {actual:?} != {expected:?}"
         );
     }
-    assert_rate_plan(&plan, &observer, expression);
+    assert_shared_source(
+        &instance,
+        &logical_observer,
+        &["disc_state_alpha", "disc_state_gamma"],
+        expression,
+    )
+    .await;
+    assert_rate_plan(&plan, &observer, expression, true);
 
     let overlap = r#"rate({__name__=~"disc_state_alpha|disc_state_gamma", job="clash"}[2m])"#;
     let sql = format!("TQL EVAL (120, 120, '60s') {overlap}");
@@ -8605,7 +8730,14 @@ async fn distributed_native_promql_discovered_metrics_fold_partial_states_into_o
         error.contains("host=\"a\"") && error.contains("job=\"clash\""),
         "{overlap}: the duplicate is the ordinary label set both metrics map to: {error}"
     );
-    assert_rate_plan(&plan, &observer, overlap);
+    assert_shared_source(
+        &instance,
+        &logical_observer,
+        &["disc_state_alpha", "disc_state_gamma"],
+        overlap,
+    )
+    .await;
+    assert_rate_plan(&plan, &observer, overlap, false);
 }
 
 /// A discovered selector over two metrics whose value fields are named differently re-declares
@@ -12265,14 +12397,19 @@ async fn distributed_native_promql_discovery_restores_shared_metric_names() {
     )
     .await;
 
-    for (query, expected) in [
+    // The time-split table proves neither series whole, so its shared fold stays on the frontend;
+    // partitioning on the `pod` tag keeps every series in one region, which is the route the
+    // regions' shared `Partial` runs on.
+    for (query, expected, partial_on_regions) in [
         (
             r#"sum by (__name__) ({__name__=~"shared_time_.+", job="api"})"#,
             [("shared_time_alpha", 2.0), ("shared_time_beta", 3.0)],
+            false,
         ),
         (
             r#"sum by (__name__) ({__name__=~"shared_tag_.+", job="web", pod!="excluded"})"#,
             [("shared_tag_alpha", 5.0), ("shared_tag_beta", 7.0)],
+            true,
         ),
     ] {
         cluster.reset_network_do_get_peak();
@@ -12288,14 +12425,30 @@ async fn distributed_native_promql_discovery_restores_shared_metric_names() {
             [2],
             "{query}: one shared scan: {plan:?}"
         );
-        // Region plans omit the name bindings. Only the frontend can restore them.
-        assert!(
-            native_plan_nodes(plan).iter().any(|node| {
-                node.name() == "RawSeriesSourceExec"
-                    && find_plan_node(node, "MergeScanExec").is_some()
-            }),
-            "{query}: missing name restoration above MergeScan: {plan:?}"
-        );
+        if partial_on_regions {
+            // The regions run the shared fold and restore the names themselves, so the frontend
+            // keeps the one merge scan and no raw source above it.
+            let nodes = native_plan_nodes(plan);
+            assert!(
+                nodes.iter().any(|node| node.is::<MergeScanExec>()),
+                "{query}: one shared scan: {plan:?}"
+            );
+            assert!(
+                nodes
+                    .iter()
+                    .all(|node| node.name() != "RawSeriesSourceExec"),
+                "{query}: no name restoration above the merge: {plan:?}"
+            );
+        } else {
+            // Region plans omit the name bindings. Only the frontend can restore them.
+            assert!(
+                native_plan_nodes(plan).iter().any(|node| {
+                    node.name() == "RawSeriesSourceExec"
+                        && find_plan_node(node, "MergeScanExec").is_some()
+                }),
+                "{query}: missing name restoration above MergeScan: {plan:?}"
+            );
+        }
         let (_, rows) = native_labelled_rows(output).await;
         assert!(cluster.network_do_get_peak_active() > 0, "{query}");
         assert_labelled_rows(
@@ -12304,6 +12457,217 @@ async fn distributed_native_promql_discovery_restores_shared_metric_names() {
             query,
         );
     }
+}
+
+/// The `TQL ANALYZE FORMAT JSON` plan of each stage it ran: stage 0 is the plan the frontend runs,
+/// and stage 1 holds one tree per region that ran the stage pushed down to it.
+async fn analyze_stage_plans(output: Output) -> BTreeMap<u32, Vec<serde_json::Value>> {
+    use datatypes::arrow::array::UInt32Array;
+
+    let batches = match output.data {
+        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
+        OutputData::RecordBatches(batches) => batches,
+        _ => unreachable!("ANALYZE returns record batches"),
+    };
+    let mut stages = BTreeMap::<u32, Vec<serde_json::Value>>::new();
+    for batch in batches.iter() {
+        let batch = batch.df_record_batch();
+        let stage = batch
+            .column_by_name("stage")
+            .expect("ANALYZE reports the stage of every row")
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        let plan = batch
+            .column_by_name("plan")
+            .expect("ANALYZE reports the plan of every row")
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            // The summary row counts rows and names no stage.
+            if stage.is_null(row) {
+                continue;
+            }
+            stages.entry(stage.value(row)).or_default().push(
+                serde_json::from_str(plan.value(row))
+                    .expect("`ANALYZE FORMAT JSON` reports one plan tree per row"),
+            );
+        }
+    }
+    stages
+}
+
+/// Every `(node, what it computes)` pair of a parsed `ANALYZE` tree, the root included.
+fn analyze_plan_nodes(plan: &serde_json::Value, out: &mut Vec<(String, String)>) {
+    out.push((
+        plan["name"].as_str().unwrap_or_default().to_string(),
+        plan["param"].as_str().unwrap_or_default().to_string(),
+    ));
+    for child in plan["children"].as_array().into_iter().flatten() {
+        analyze_plan_nodes(child, out);
+    }
+}
+
+/// A whole-series route runs a discovered selector's shared scan in the regions: each region names
+/// its own chunks after the logical tables they were read under, evaluates `Instant` and exports
+/// `Partial` state, so one group per metric name reaches the `Final` above the merge.
+///
+/// Both metrics are written with the same labels and differ only in name and value, so a fold that
+/// keyed its state by the source's placeholder name would answer one group instead of two.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_shared_scan_folds_each_metric_name_in_the_regions() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("dist_native_shared_scan_pushdown")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"
+        CREATE TABLE pushdown_tag_phy (job STRING, pod STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job, pod))
+            PARTITION ON COLUMNS (pod) (pod < 'm', pod >= 'm')
+            ENGINE=metric WITH ("physical_metric_table" = "true");
+        CREATE TABLE pushdown_alpha (job STRING, pod STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job, pod))
+            ENGINE=metric WITH ("on_physical_table" = "pushdown_tag_phy");
+        CREATE TABLE pushdown_beta (job STRING, pod STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job, pod))
+            ENGINE=metric WITH ("on_physical_table" = "pushdown_tag_phy");
+        INSERT INTO pushdown_alpha (job, pod, ts, val) VALUES ('web', 'west', 0, 5), ('web', 'east', 0, 1);
+        INSERT INTO pushdown_beta (job, pod, ts, val) VALUES ('web', 'west', 0, 3), ('web', 'east', 0, 2);
+        "#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    let query = r#"sum by (__name__) ({__name__=~"pushdown_(alpha|beta)", job="web"})"#;
+    cluster.reset_network_do_get_peak();
+    let output = discovery_query(&instance, query).await;
+    let plan = output.meta.plan.as_ref().expect("frontend physical plan");
+    let shape = native_plan_shape(plan);
+    assert!(
+        shape.fused > 0,
+        "{query}: expected native execution: {plan:?}"
+    );
+    assert_eq!(
+        shape.regions_per_scan,
+        [2],
+        "{query}: one shared scan over both regions: {plan:?}"
+    );
+    let (_, rows) = native_labelled_rows(output).await;
+    assert!(cluster.network_do_get_peak_active() > 0, "{query}");
+    assert_labelled_rows(
+        &rows,
+        &[
+            (0, labelled(&[("__name__", "pushdown_alpha")]), 6.0),
+            (0, labelled(&[("__name__", "pushdown_beta")]), 5.0),
+        ],
+        query,
+    );
+
+    // Two series per metric: one group per name, each counted over both regions' states.
+    let counted = r#"count by (__name__) ({__name__=~"pushdown_(alpha|beta)", job="web"})"#;
+    let output = discovery_query(&instance, counted).await;
+    assert!(
+        native_plan_shape(output.meta.plan.as_ref().expect("frontend physical plan")).fused > 0,
+        "{counted}: expected native execution"
+    );
+    let (_, counts) = native_labelled_rows(output).await;
+    assert_labelled_rows(
+        &counts,
+        &[
+            (0, labelled(&[("__name__", "pushdown_alpha")]), 2.0),
+            (0, labelled(&[("__name__", "pushdown_beta")]), 2.0),
+        ],
+        counted,
+    );
+
+    // The stages `TQL ANALYZE` reports separate the one plan from the regions that ran it: a single
+    // logical shared scan in stage 0, and one stage-1 entry per region instance of that scan, never
+    // one plan per region.
+    cluster.reset_network_do_get_peak();
+    let analyze = native_tql_output(
+        &instance,
+        &format!("TQL ANALYZE FORMAT JSON (0, 0, '1s') {query}"),
+        true,
+    )
+    .await;
+    let stages = analyze_stage_plans(analyze).await;
+    assert_eq!(
+        vec![0, 1],
+        stages.keys().copied().collect::<Vec<_>>(),
+        "{query}: ANALYZE ran two stages"
+    );
+    let named = |nodes: &[(String, String)], name: &str| {
+        nodes.iter().filter(|(node, _)| node == name).count()
+    };
+    // Stage 0 is one plan: one logical shared scan, its Final over the regions' state, and no name
+    // restoration of its own.
+    assert_eq!(
+        1,
+        stages[&0u32].len(),
+        "{query}: the frontend runs one plan: {:?}",
+        stages[&0u32]
+    );
+    let mut frontend = Vec::new();
+    analyze_plan_nodes(&stages[&0u32][0], &mut frontend);
+    assert_eq!(
+        1,
+        named(&frontend, "MergeScanExec"),
+        "{query}: one logical shared scan: {frontend:?}"
+    );
+    assert_eq!(
+        0,
+        named(&frontend, "RawSeriesSourceExec"),
+        "{query}: the frontend restores no names: {frontend:?}"
+    );
+    assert!(
+        frontend
+            .iter()
+            .any(|(node, what)| node == "Aggregate" && what.contains("final")),
+        "{query}: the frontend folds the Final: {frontend:?}"
+    );
+    assert!(
+        frontend
+            .iter()
+            .any(|(node, what)| node == "Input" && what.contains("aggregate state")),
+        "{query}: the frontend reads the regions' state: {frontend:?}"
+    );
+    // Each region evaluates the Instant stage and exports Partial state from its one series scan.
+    let regions = &stages[&1u32];
+    assert_eq!(
+        2,
+        regions.len(),
+        "{query}: the one scan has one instance per region: {regions:?}"
+    );
+    for region in regions {
+        let mut nodes = Vec::new();
+        analyze_plan_nodes(region, &mut nodes);
+        for name in ["SeriesScanExec", "Instant", "Aggregate"] {
+            assert_eq!(
+                1,
+                named(&nodes, name),
+                "{query}: each region runs one {name}: {nodes:?}"
+            );
+        }
+        assert!(
+            nodes
+                .iter()
+                .any(|(node, what)| node == "Aggregate" && what.contains("partial")),
+            "{query}: each region exports Partial state: {nodes:?}"
+        );
+    }
+    assert!(
+        cluster.network_do_get_peak_active() > 0,
+        "{query}: ANALYZE read the regions"
+    );
 }
 
 /// Covers `metric_count` logical metrics on one explicit Narthex physical table: every logical
