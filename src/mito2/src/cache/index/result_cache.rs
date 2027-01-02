@@ -216,13 +216,15 @@ impl IndexResultCache {
         key: Arc<TermRowsKey>,
         rows: Option<RoaringBitmap>,
     ) -> Option<Arc<RoaringBitmap>> {
-        // An in-place difference leaves spare capacity in array containers;
-        // the clone drops it so the serialized size bounds what the entry holds.
+        // An in-place difference leaves spare capacity in array containers,
+        // which the weight estimate can't see. The clone drops it.
         let rows = rows.map(|rows| Arc::new(rows.clone()));
         let retained = ENTRY_OVERHEAD
             .saturating_add(key.mem_usage())
             .saturating_add(rows.as_ref().map_or(0, |rows| rows.serialized_size()));
-        if let Ok(weight) = u32::try_from(retained) {
+        if let Ok(weight) = u32::try_from(retained)
+            && u64::from(weight) <= self.cache.capacity()
+        {
             let key = IndexResultKey::TermRows(key);
             let entry =
                 IndexResultEntry::new(&key, IndexResultValue::TermRows(rows.clone()), weight);
