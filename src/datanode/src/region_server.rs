@@ -5424,7 +5424,8 @@ mod tests {
             return;
         }
 
-        query::query_cpu::init();
+        query::query_cpu::init(true);
+        assert!(common_pprof::unredacted_plan_enabled());
         fn execute() -> Output {
             let region = Token::current();
             assert_ne!(region, Token(0));

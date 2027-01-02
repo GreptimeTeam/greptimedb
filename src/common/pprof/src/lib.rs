@@ -17,19 +17,39 @@ pub mod nix;
 
 pub mod token;
 
-static QUERY_ATTRIBUTION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+enum Attribution {
+    Disabled,
+    Redacted,
+    Unredacted,
+}
+
+static QUERY_ATTRIBUTION: std::sync::OnceLock<Attribution> = std::sync::OnceLock::new();
 
 /// Initialize once when a query engine installs its process-wide task tracer.
-pub fn init_query_attribution(install: impl FnOnce() -> bool) {
-    // Only enable the signal callback with native, preallocated executable TLS.
-    // For example, Darwin can allocate on first TLS access inside SIGPROF.
-    QUERY_ATTRIBUTION
-        .get_or_init(|| cfg!(all(target_os = "linux", feature = "pprof")) && install());
+pub fn init_query_attribution(unredacted: bool, install: impl FnOnce() -> bool) {
+    QUERY_ATTRIBUTION.get_or_init(|| {
+        // Darwin can allocate on first TLS access inside SIGPROF.
+        if !cfg!(all(target_os = "linux", feature = "pprof")) || !install() {
+            Attribution::Disabled
+        } else if unredacted {
+            Attribution::Unredacted
+        } else {
+            Attribution::Redacted
+        }
+    });
 }
 
 /// Whether the SQL task tracer is installed in this process.
 pub fn query_attribution_enabled() -> bool {
-    QUERY_ATTRIBUTION.get().copied().unwrap_or(false)
+    matches!(
+        QUERY_ATTRIBUTION.get(),
+        Some(Attribution::Redacted | Attribution::Unredacted)
+    )
+}
+
+/// Whether this process explicitly opted in to exposing unredacted plans.
+pub fn unredacted_plan_enabled() -> bool {
+    matches!(QUERY_ATTRIBUTION.get(), Some(Attribution::Unredacted))
 }
 
 #[cfg(feature = "pprof")]

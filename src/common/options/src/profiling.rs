@@ -15,21 +15,11 @@
 use serde::{Deserialize, Serialize};
 
 /// The profiling options.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ProfilingOptions {
-    /// Whether to enable experimental query attribution for CPU profiles.
-    ///
-    /// When enabled on Linux, `/debug/prof/cpu` labels samples from HTTP SQL
-    /// and PromQL queries with their query ID, statement number, and local
-    /// physical plan. Requires a restart. Default is true.
+    /// Label CPU samples with query IDs, statement numbers and literal-redacted plans on Linux.
     pub experimental_enable_query_attribution: bool,
-}
-
-impl Default for ProfilingOptions {
-    fn default() -> Self {
-        Self {
-            experimental_enable_query_attribution: true,
-        }
-    }
+    /// Include unredacted physical plans. Requires query attribution.
+    pub experimental_enable_unredacted_plan: bool,
 }

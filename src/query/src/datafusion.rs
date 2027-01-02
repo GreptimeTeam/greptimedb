@@ -1968,11 +1968,7 @@ impl QueryExecutor for DatafusionQueryEngine {
         plan: &Arc<dyn ExecutionPlan>,
     ) -> Result<SendableRecordBatchStream> {
         let query_ctx = ctx.query_ctx();
-        common_pprof::token::Token::current().record_plan(plan, |plan| {
-            datafusion::physical_plan::displayable(plan)
-                .indent(false)
-                .to_string()
-        });
+        common_pprof::token::Token::current().record_plan(plan, crate::query_cpu::display_plan);
         let explain_verbose = query_ctx.explain_verbose();
         let should_collect_region_watermark =
             should_collect_region_watermark_from_query_ctx(&query_ctx)?;

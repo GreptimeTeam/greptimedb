@@ -1683,7 +1683,7 @@ fn test_query_attribution_startup_options() {
     let mut file = create_named_temp_file();
     writeln!(
         file,
-        "[profiling]\nexperimental_enable_query_attribution = false"
+        "[profiling]\nexperimental_enable_query_attribution = true\nexperimental_enable_unredacted_plan = true"
     )
     .unwrap();
     let global = strict_options();
@@ -1707,7 +1707,8 @@ fn test_query_attribution_startup_options() {
         standalone.component.datanode_options().profiling,
         standalone.component.profiling,
     ] {
-        assert!(!opts.experimental_enable_query_attribution);
+        assert!(opts.experimental_enable_query_attribution);
+        assert!(opts.experimental_enable_unredacted_plan);
     }
 }
 
@@ -1720,17 +1721,20 @@ fn test_query_attribution_env_and_file_precedence() {
             .unwrap()
             .component
             .profiling
-            .experimental_enable_query_attribution
     };
-    assert!(load(None));
+    let defaults = load(None);
+    assert!(!defaults.experimental_enable_query_attribution);
+    assert!(!defaults.experimental_enable_unredacted_plan);
     let mut file = create_named_temp_file();
     writeln!(
         file,
-        "[profiling]\nexperimental_enable_query_attribution = true"
+        "[profiling]\nexperimental_enable_query_attribution = false"
     )
     .unwrap();
-    temp_env::with_var(key, Some("false"), || {
-        assert!(!load(None));
-        assert!(load(file.path().to_str()));
+    temp_env::with_var(key, Some("true"), || {
+        let redacted = load(None);
+        assert!(redacted.experimental_enable_query_attribution);
+        assert!(!redacted.experimental_enable_unredacted_plan);
+        assert_eq!(load(file.path().to_str()), defaults);
     });
 }

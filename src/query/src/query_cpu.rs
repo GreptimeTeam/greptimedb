@@ -26,11 +26,161 @@ use common_recordbatch::adapter::RecordBatchMetrics;
 use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, SendableRecordBatchStream};
 use common_telemetry::warn;
 use datafusion::common::runtime::{JoinSetTracer, set_join_set_tracer};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanVisitor, visit_execution_plan};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_physical_expr::PhysicalExpr;
 use datatypes::schema::SchemaRef;
 use futures::Stream;
 use futures::future::BoxFuture;
 use session::context::QueryContextRef;
 use session::hints::{PROFILE_QUERY_ID, PROFILE_STATEMENT_NUMBER};
+
+/// Format only capture snapshots. Never hand a modified expression to execution.
+pub(crate) fn display_plan(plan: &dyn ExecutionPlan) -> String {
+    if common_pprof::unredacted_plan_enabled() {
+        return datafusion::physical_plan::displayable(plan)
+            .indent(false)
+            .to_string();
+    }
+    let mut visitor = RedactedPlan::default();
+    if visit_execution_plan(plan, &mut visitor).is_err() {
+        // A custom expression may reject the replacement children. Never fall
+        // back to the unredacted formatter on error.
+        return plan.name().to_string();
+    }
+    visitor.text
+}
+
+// DisplayAs may print aliases derived from literals or private scanner state
+// that apply_expressions cannot rewrite. Render the execution tree from its
+// expression roots instead, including the logical predicates pushed into Mito.
+#[derive(Default)]
+struct RedactedPlan {
+    text: String,
+    depth: usize,
+}
+
+impl ExecutionPlanVisitor for RedactedPlan {
+    type Error = datafusion_common::DataFusionError;
+
+    fn pre_visit(&mut self, plan: &dyn ExecutionPlan) -> Result<bool, Self::Error> {
+        use datafusion::physical_plan::aggregates::AggregateExec;
+        use table::table::scan::RegionScanExec;
+
+        let mut details = Vec::new();
+        if let Some(scan) = plan.downcast_ref::<RegionScanExec>() {
+            details.push(format!(
+                "projection=[{}]",
+                plan.schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            for filter in &scan.request().filters {
+                details.push(redact_filter(filter.clone())?);
+            }
+        } else if let Some(scan) = plan.downcast_ref::<crate::dist_plan::MergeScanExec>() {
+            details.push(format!(
+                "table={}, regions={}",
+                scan.table(),
+                scan.region_count()
+            ));
+        } else if let Some(agg) = plan.downcast_ref::<AggregateExec>() {
+            details.push(format!("mode={:?}", agg.mode()));
+            for (expr, _) in agg.group_expr().expr() {
+                details.push(format!("group={}", redact_expr(expr)?));
+            }
+            for expr in agg.aggr_expr() {
+                let args = expr
+                    .expressions()
+                    .iter()
+                    .map(redact_expr)
+                    .collect::<datafusion_common::Result<Vec<_>>>()?;
+                let distinct = if expr.is_distinct() { "DISTINCT " } else { "" };
+                details.push(format!(
+                    "{}({distinct}{})",
+                    expr.fun().name(),
+                    args.join(", ")
+                ));
+                for sort in expr.order_bys() {
+                    details.push(format!("order_by={}", redact_expr(&sort.expr)?));
+                }
+            }
+            for expr in agg.filter_expr().iter().flatten() {
+                details.push(format!("filter={}", redact_expr(expr)?));
+            }
+        } else {
+            plan.apply_expressions(&mut |expr| {
+                details.push(redact_expr(expr)?);
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        self.text.push_str(&"  ".repeat(self.depth));
+        self.text.push_str(plan.name());
+        if !details.is_empty() {
+            self.text.push_str(": ");
+            self.text.push_str(&details.join(", "));
+        }
+        self.text.push('\n');
+        self.depth += 1;
+        Ok(true)
+    }
+
+    fn post_visit(&mut self, _: &dyn ExecutionPlan) -> Result<bool, Self::Error> {
+        self.depth -= 1;
+        Ok(true)
+    }
+}
+
+fn redact_filter(filter: datafusion_expr::Expr) -> datafusion_common::Result<String> {
+    use datafusion_expr::{Expr, placeholder};
+    let masked = filter.transform_down(|expr| match expr {
+        Expr::Literal(..) => Ok(Transformed::yes(placeholder("?"))),
+        Expr::Like(mut like) if like.escape_char.is_some() => {
+            like.escape_char = Some('?');
+            Ok(Transformed::yes(Expr::Like(like)))
+        }
+        Expr::SimilarTo(mut like) if like.escape_char.is_some() => {
+            like.escape_char = Some('?');
+            Ok(Transformed::yes(Expr::SimilarTo(like)))
+        }
+        _ => Ok(Transformed::no(expr)),
+    })?;
+    Ok(masked.data.to_string())
+}
+
+fn redact_expr(expr: &Arc<dyn PhysicalExpr>) -> datafusion_common::Result<String> {
+    use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, Literal, lit};
+
+    let masked = expr.clone().transform_down(|node| {
+        if node.is::<crate::optimizer::constant_term::PreCompiledMatchesTermExpr>() {
+            // The compiled term and its probes are not expression children.
+            let text = redact_expr(node.children()[0])?;
+            return Ok(Transformed::yes(lit(format!(
+                "MatchesConstTerm({text}, ?)"
+            ))));
+        }
+        if node.is::<datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr>() {
+            return Ok(Transformed::yes(lit("scalar_subquery(?)")));
+        }
+        if node.is::<Literal>() || node.is::<DynamicFilterPhysicalExpr>() {
+            return Ok(Transformed::yes(lit("?")));
+        }
+        // Derived column names can contain an entire expression, including
+        // its original literals, even after constant folding.
+        if let Some(col) = node.downcast_ref::<Column>()
+            && col.name().contains(['(', '[', '\'', '"'])
+        {
+            return Ok(Transformed::yes(
+                Arc::new(Column::new("?", col.index())) as Arc<dyn PhysicalExpr>
+            ));
+        }
+        Ok(Transformed::no(node))
+    })?;
+    Ok(masked.data.to_string())
+}
 
 // DataFusion may poll a partition on a different worker after the parent
 // returned Pending. Capture at spawn; never leave the token on that worker.
@@ -60,8 +210,8 @@ impl JoinSetTracer for PartitionTracer {
     }
 }
 
-pub fn init() {
-    common_pprof::init_query_attribution(|| {
+pub fn init(unredacted: bool) {
+    common_pprof::init_query_attribution(unredacted, || {
         if let Err(err) = set_join_set_tracer(&PartitionTracer) {
             warn!("Query token disabled: {err}");
             return false;
@@ -174,6 +324,66 @@ mod tests {
     use datatypes::schema::Schema;
     use std::task::Waker;
 
+    #[test]
+    fn redacts_expression_and_derived_alias_without_changing_plan() {
+        use datafusion::arrow::datatypes::Schema as ArrowSchema;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::projection::ProjectionExec;
+        use datafusion_physical_expr::expressions::lit;
+
+        let input = Arc::new(EmptyExec::new(Arc::new(ArrowSchema::empty())));
+        let plan = ProjectionExec::try_new(
+            [
+                (lit("secret"), "Utf8(\"secret\")".to_string()),
+                (lit(12345i64), "n".to_string()),
+            ],
+            input,
+        )
+        .unwrap();
+        let text = display_plan(&plan);
+        assert_eq!(text, "ProjectionExec: ?, ?\n  EmptyExec\n");
+        let original = datafusion::physical_plan::displayable(&plan)
+            .indent(false)
+            .to_string();
+        assert!(original.contains("secret") && original.contains("12345"));
+    }
+
+    #[test]
+    fn redacts_derived_column_references() {
+        use datafusion_physical_expr::expressions::Column;
+        for name in ["payload[secret]", "sum(Int64(12345))"] {
+            let expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(name, 0));
+            assert_eq!(redact_expr(&expr).unwrap(), "?@0");
+        }
+    }
+
+    #[test]
+    fn redacts_materialized_scalar_subquery() {
+        use datafusion::arrow::datatypes::DataType;
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::physical_planning_context::{ScalarSubqueryResults, SubqueryIndex};
+        use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
+
+        let results = ScalarSubqueryResults::new(1);
+        let index = SubqueryIndex::new(0);
+        results.set(index, ScalarValue::Int32(Some(12345))).unwrap();
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarSubqueryExpr::new(
+            DataType::Int32,
+            false,
+            index,
+            results,
+        ));
+        assert_eq!(redact_expr(&expr).unwrap(), "scalar_subquery(?)");
+        assert_eq!(expr.to_string(), "scalar_subquery(12345)");
+    }
+
+    #[test]
+    fn redacts_pushed_filters_but_keeps_column_names() {
+        use datafusion_expr::{col, lit};
+        let filter = col("host").eq(lit("secret")).and(col("cpu").gt(lit(12345)));
+        assert_eq!(redact_filter(filter).unwrap(), "host = ? AND cpu > ?");
+    }
+
     // The runtime flag and the DataFusion hook are both process-global. Run
     // the enabled path in a fresh test process without mutating other tests.
     #[cfg(target_os = "linux")]
@@ -194,7 +404,8 @@ mod tests {
             );
             return;
         }
-        init();
+        init(false);
+        assert!(!common_pprof::unredacted_plan_enabled());
         let request = session::context::QueryContext::arc();
         let query_id = request.remote_query_id_value().unwrap();
         let mut tokens = Vec::new();

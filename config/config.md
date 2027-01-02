@@ -297,7 +297,8 @@
 | `memory` | -- | -- | The memory options. |
 | `memory.enable_heap_profiling` | Bool | `true` | Whether to enable heap profiling activation during startup.<br/>When enabled, heap profiling will be activated if the `MALLOC_CONF` environment variable<br/>is set to "prof:true,prof_active:false". The official image adds this env variable.<br/>Default is true. |
 | `profiling` | -- | -- | The profiling options. |
-| `profiling.experimental_enable_query_attribution` | Bool | `true` | Whether to enable experimental query attribution for CPU profiles.<br/>When enabled on Linux, `/debug/prof/cpu` labels samples from HTTP SQL and<br/>PromQL queries with their query ID, statement number, and local physical plan.<br/>Plans are formatted only for CPU captures and may contain unredacted literals.<br/>Requires a restart. Default is true. |
+| `profiling.experimental_enable_query_attribution` | Bool | `false` | Label Linux CPU profiles with HTTP SQL and PromQL query IDs, statement numbers,<br/>and local physical plans with literals masked. Schema names remain visible.<br/>Requires a restart. Default is false. |
+| `profiling.experimental_enable_unredacted_plan` | Bool | `false` | Include unredacted local physical plans in CPU profiles. Requires query attribution.<br/>Anyone with access to the profiler may see literals from other users' queries.<br/>Requires a restart. Default is false. |
 | `promql_rollup_cache` | -- | -- | The frontend-local cache of PromQL range-query results. It is disabled by default; enabling it does not change instant queries or expressions outside the window allowlist. |
 | `promql_rollup_cache.enable` | Bool | `false` | Whether range queries may be served from the cache. |
 | `promql_rollup_cache.max_bytes` | String | Auto | The total memory budget for the cached spans.<br/>Defaults to 1/128 of the host or pod memory limit, with a minimum of 32MiB and a maximum of 8GiB.<br/>Uses 32MiB if memory detection is unavailable. |
@@ -467,7 +468,8 @@
 | `memory` | -- | -- | The memory options. |
 | `memory.enable_heap_profiling` | Bool | `true` | Whether to enable heap profiling activation during startup.<br/>When enabled, heap profiling will be activated if the `MALLOC_CONF` environment variable<br/>is set to "prof:true,prof_active:false". The official image adds this env variable.<br/>Default is true. |
 | `profiling` | -- | -- | The profiling options. |
-| `profiling.experimental_enable_query_attribution` | Bool | `true` | Whether to enable experimental query attribution for CPU profiles.<br/>When enabled on Linux, `/debug/prof/cpu` labels samples from HTTP SQL and<br/>PromQL queries with their query ID, statement number, and local physical plan.<br/>Plans are formatted only for CPU captures and may contain unredacted literals.<br/>Requires a restart. Default is true. |
+| `profiling.experimental_enable_query_attribution` | Bool | `false` | Label Linux CPU profiles with HTTP SQL and PromQL query IDs, statement numbers,<br/>and local physical plans with literals masked. Schema names remain visible.<br/>Requires a restart. Default is false. |
+| `profiling.experimental_enable_unredacted_plan` | Bool | `false` | Include unredacted local physical plans in CPU profiles. Requires query attribution.<br/>Anyone with access to the profiler may see literals from other users' queries.<br/>Requires a restart. Default is false. |
 | `pipeline` | -- | -- | The pipeline options. |
 | `pipeline.cache_ttl` | String | `10s` | Time to live of the frontend-local pipeline cache. A pipeline created or deleted on<br/>another frontend takes effect on this one after at most this duration. |
 | `pipeline.allow_vrl_host_access` | Bool | `false` | Allow VRL to access the server environment, filesystem, hostname, local timezone,<br/>network, and logs. Default is false. Enable only for trusted pipeline authors.<br/>Applies to pipeline creation, execution, and dry-runs. Requires a restart. |
@@ -820,7 +822,8 @@
 | `memory` | -- | -- | The memory options. |
 | `memory.enable_heap_profiling` | Bool | `true` | Whether to enable heap profiling activation during startup.<br/>When enabled, heap profiling will be activated if the `MALLOC_CONF` environment variable<br/>is set to "prof:true,prof_active:false". The official image adds this env variable.<br/>Default is true. |
 | `profiling` | -- | -- | The profiling options. |
-| `profiling.experimental_enable_query_attribution` | Bool | `true` | Whether to enable experimental query attribution for CPU profiles.<br/>When enabled on Linux, `/debug/prof/cpu` labels samples from HTTP SQL and<br/>PromQL queries with their query ID, statement number, and local physical plan.<br/>Plans are formatted only for CPU captures and may contain unredacted literals.<br/>Requires a restart. Default is true. |
+| `profiling.experimental_enable_query_attribution` | Bool | `false` | Label Linux CPU profiles with HTTP SQL and PromQL query IDs, statement numbers,<br/>and local physical plans with literals masked. Schema names remain visible.<br/>Requires a restart. Default is false. |
+| `profiling.experimental_enable_unredacted_plan` | Bool | `false` | Include unredacted local physical plans in CPU profiles. Requires query attribution.<br/>Anyone with access to the profiler may see literals from other users' queries.<br/>Requires a restart. Default is false. |
 
 
 ### Flownode

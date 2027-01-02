@@ -230,6 +230,6 @@ pub fn maybe_activate_heap_profile(memory_options: &common_options::memory::Memo
 
 fn maybe_init_query_attribution(profiling_options: &ProfilingOptions) {
     if profiling_options.experimental_enable_query_attribution {
-        query::query_cpu::init();
+        query::query_cpu::init(profiling_options.experimental_enable_unredacted_plan);
     }
 }

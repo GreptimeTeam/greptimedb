@@ -1027,9 +1027,12 @@ enable_heap_profiling = true
 
 ## The profiling options.
 [profiling]
-## Whether to enable experimental query attribution for CPU profiles.
-## When enabled on Linux, `/debug/prof/cpu` labels samples from HTTP SQL and
-## PromQL queries with their query ID, statement number, and local physical plan.
-## Plans are formatted only for CPU captures and may contain unredacted literals.
-## Requires a restart. Default is true.
-experimental_enable_query_attribution = true
+## Label Linux CPU profiles with HTTP SQL and PromQL query IDs, statement numbers,
+## and local physical plans with literals masked. Schema names remain visible.
+## Requires a restart. Default is false.
+experimental_enable_query_attribution = false
+
+## Include unredacted local physical plans in CPU profiles. Requires query attribution.
+## Anyone with access to the profiler may see literals from other users' queries.
+## Requires a restart. Default is false.
+experimental_enable_unredacted_plan = false

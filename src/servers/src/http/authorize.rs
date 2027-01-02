@@ -133,10 +133,18 @@ pub async fn inner_auth<B>(
     // 3. authenticate credentials only; schema admission happens in Stage 2.
     //    A Bearer header selects token authentication via
     //    [`UserProvider::authenticate_bearer_token`], with no password fallback.
+    let profiling = is_namespace(req.uri().path(), "/debug/prof");
     let (authenticated, failure_message) = if let Some(token) = extract_bearer_token(&req) {
+        // A process-wide profile has no database target. A request selector
+        // must not choose the catalog used to authenticate an administrator.
+        let auth_catalog = if profiling {
+            DEFAULT_CATALOG_NAME
+        } else {
+            &catalog
+        };
         (
             user_provider
-                .authenticate_bearer_token(token, &catalog)
+                .authenticate_bearer_token(token, auth_catalog)
                 .await,
             "bearer token authentication failed",
         )
@@ -171,6 +179,13 @@ pub async fn inner_auth<B>(
     };
     match authenticated {
         Ok(userinfo) => {
+            if profiling && !userinfo.is_admin() {
+                return Err(ErrorResponse::from_error_message(
+                    common_error::status_code::StatusCode::PermissionDenied,
+                    "Process profiling requires administrator privileges".to_string(),
+                )
+                .into_response());
+            }
             query_ctx.set_current_user(userinfo);
             req.extensions_mut().insert(user_provider);
             let _ = req.extensions_mut().insert(query_ctx);
@@ -929,6 +944,82 @@ pub(crate) mod tests {
                 }
                 .fail()
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn process_profiling_requires_admin_when_authenticated() {
+        use std::sync::Arc;
+
+        use crate::http::test_helpers::TestClient;
+        use crate::http::{HttpOptions, HttpServerBuilder};
+
+        #[derive(Debug)]
+        struct Admin;
+        impl auth::UserInfo for Admin {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn username(&self) -> &str {
+                "operator"
+            }
+            fn is_admin(&self) -> bool {
+                true
+            }
+        }
+
+        let provider =
+            auth::static_user_provider_from_option("static_user_provider:cmd:user:rw=password")
+                .unwrap();
+        let server = HttpServerBuilder::new(HttpOptions::default())
+            .with_user_provider(Arc::new(provider))
+            .build();
+        let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+        let cpu = "/debug/prof/cpu?seconds=invalid&db=other-schema";
+        assert_eq!(
+            client.post(cpu).send().await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for request in [
+            client.post(cpu),
+            client.get("/debug/prof/mem/status"),
+            client.post("/debug/prof/mem/activate"),
+        ] {
+            let response = request
+                .header("Authorization", "Basic dXNlcjpwYXNzd29yZA==")
+                .send()
+                .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+
+        // An authorized request reaches parameter validation, without starting SIGPROF.
+        for authenticated in [true, false] {
+            let mut builder = HttpServerBuilder::new(HttpOptions::default());
+            if authenticated {
+                builder = builder.with_user_provider(Arc::new(AdminTokenProvider {
+                    user: Arc::new(Admin),
+                }));
+            }
+            let server = builder.build();
+            let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+            if !authenticated {
+                let invalid = client
+                    .get("/debug/prof/mem/status?db=greptime-")
+                    .send()
+                    .await;
+                assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+            }
+            let mut request = client.post(cpu);
+            if authenticated {
+                request = request.header("Authorization", "Bearer valid");
+            }
+            let response = request.send().await;
+            let expected = if cfg!(feature = "pprof") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::NOT_IMPLEMENTED
+            };
+            assert_eq!(response.status(), expected);
         }
     }
 

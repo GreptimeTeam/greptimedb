@@ -5802,7 +5802,8 @@ allow_server_credentials = true
 enable_heap_profiling = true
 
 [profiling]
-experimental_enable_query_attribution = true
+experimental_enable_query_attribution = false
+experimental_enable_unredacted_plan = false
 
 [pipeline]
 cache_ttl = "10s"

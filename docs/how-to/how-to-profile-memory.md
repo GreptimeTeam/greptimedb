@@ -60,7 +60,13 @@ To disable memory profiling, set `enable_heap_profiling` to `false`.
 
 ### Authentication
 
-When the server is started with a user provider, the `/debug` endpoints require HTTP Basic authentication. Add `-u <username>:<password>` to the `curl` commands in this guide.
+With a user provider configured, `/debug/prof/*` requires an administrator
+identity (`UserInfo::is_admin()`). Database read/write privileges are not
+sufficient. The built-in static user provider has no administrator role, so
+its users cannot access these endpoints. For an administrator using HTTP
+Basic authentication, add `-u <username>:<password>` to the commands below.
+Without a user provider, these endpoints remain unauthenticated. Restrict
+network access to the diagnostic listener.
 
 `dump.sh` reads credentials from the curl config file set in `GREPTIME_CURL_CONFIG`. Create the file with mode `600` and the following content:
 
