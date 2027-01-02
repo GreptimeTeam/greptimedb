@@ -50,31 +50,24 @@ use crate::function_registry::FunctionRegistry;
 /// 4. For CJK-containing terms, contiguous substring match is sufficient
 ///
 /// # Examples
-/// ```
-/// -- SQL examples --
-/// -- Match phrase with space --
-/// SELECT matches_term(column, 'hello world') FROM table;
-/// -- Text: "warning:hello world!" => true
-/// -- Text: "hello-world"          => false (hyphen instead of space)
-/// -- Text: "hello world2023"      => false (ending with numbers)
+/// ```sql
+/// -- Phrases and word boundaries
+/// SELECT matches_term('warning:hello world!', 'hello world'); -- true
+/// SELECT matches_term('hello-world', 'hello world'); -- false
+/// SELECT matches_term('hello world2023', 'hello world'); -- false
+/// SELECT matches_term('ERROR:critical error!', 'critical error'); -- true
+/// SELECT matches_term('critical_errors', 'critical error'); -- false
 ///
-/// -- Match multiple words with boundaries --
-/// SELECT matches_term(column, 'critical error') FROM logs;
-/// -- Match in: "ERROR:critical error!"
-/// -- No match: "critical_errors"
-/// -- Chinese substring examples --
-/// SELECT matches_term(column, '手机') FROM table;
-/// -- Text: "登录手机号18888888888的动态key" => true
+/// -- Han characters match within a word
+/// SELECT matches_term('登录手机号18888888888的动态key', '手机'); -- true
 ///
-/// -- Empty string handling --
-/// SELECT matches_term(column, '') FROM table;
-/// -- Text: "" => true
-/// -- Text: "any" => false
+/// -- An empty term only matches empty text
+/// SELECT matches_term('', ''); -- true
+/// SELECT matches_term('any', ''); -- false
 ///
-/// -- Case sensitivity --
-/// SELECT matches_term(column, 'Cat') FROM table;
-/// -- Text: "Cat" => true
-/// -- Text: "cat" => false
+/// -- Matching is case-sensitive
+/// SELECT matches_term('Cat', 'Cat'); -- true
+/// SELECT matches_term('cat', 'Cat'); -- false
 /// ```
 pub struct MatchesTermFunction {
     signature: Signature,
@@ -215,6 +208,8 @@ impl Function for MatchesTermFunction {
 ///
 /// # Examples
 /// ```
+/// use common_function::scalars::matches_term::MatchesTermFinder;
+///
 /// let finder = MatchesTermFinder::new("cat");
 /// assert!(finder.find("cat!"));      // Term at end with punctuation
 /// assert!(finder.find("dog,cat"));   // Term preceded by comma

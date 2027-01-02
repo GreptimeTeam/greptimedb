@@ -30,14 +30,16 @@ use roaring::RoaringBitmap;
 ///
 /// Creating a new Roaring bitmap:
 /// ```
-/// use bitmap::Bitmap;
+/// use index::bitmap::Bitmap;
+///
 /// let bitmap = Bitmap::new_roaring();
 /// assert!(bitmap.is_empty());
 /// ```
 ///
 /// Creating a full BitVec bitmap:
 /// ```
-/// use bitmap::Bitmap;
+/// use index::bitmap::Bitmap;
+///
 /// let bitmap = Bitmap::full_bitvec(10);
 /// assert_eq!(bitmap.count_ones(), 10);
 /// ```

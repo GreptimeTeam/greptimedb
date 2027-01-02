@@ -22,7 +22,9 @@ pub use common_base::hash::{FixedRandomState, partition_expr_version};
 /// # Examples
 ///
 /// ```rust
-/// let escaped = escape_pattern("100%_some\\path");
+/// use common_function::utils::escape_like_pattern;
+///
+/// let escaped = escape_like_pattern("100%_some\\path");
 /// assert_eq!(escaped, "100\\%\\_some\\\\path");
 /// ```
 pub fn escape_like_pattern(pattern: &str) -> String {
