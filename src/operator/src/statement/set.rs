@@ -424,6 +424,15 @@ pub fn set_query_timeout(exprs: Vec<Expr>, ctx: QueryContextRef) -> Result<()> {
             })
         ) =>
         {
+            if let Expr::Value(ValueWithSpan {
+                value: Value::Number(timeout, _),
+                ..
+            }) = expr.as_ref()
+                && timeout.parse::<u64>() == Ok(0)
+            {
+                ctx.set_query_timeout(Duration::ZERO);
+                return Ok(());
+            }
             Err(invalid_config_value(
                 query_timeout_param_name(&ctx),
                 timeout_expr.to_string(),
@@ -636,6 +645,8 @@ mod test {
 
     #[test]
     fn test_invalid_set_values_return_invalid_arguments() {
+        use std::time::Duration;
+
         use common_error::ext::ErrorExt;
         use common_error::status_code::StatusCode;
 
@@ -717,7 +728,7 @@ mod test {
             "{}",
             mysql_neg.output_msg()
         );
-        let pg_neg = set_query_timeout(vec![neg_expr], pg_ctx).unwrap_err();
+        let pg_neg = set_query_timeout(vec![neg_expr], pg_ctx.clone()).unwrap_err();
         assert!(
             matches!(pg_neg, Error::InvalidConfigValue { .. }),
             "{pg_neg:?}"
@@ -728,6 +739,16 @@ mod test {
             "{}",
             pg_neg.output_msg()
         );
+        let neg_zero_expr = Expr::UnaryOp {
+            op: sqlparser::ast::UnaryOperator::Minus,
+            expr: Box::new(Expr::Value(Value::Number("0".into(), false).into())),
+        };
+        mysql_ctx.set_query_timeout(Duration::from_secs(5));
+        set_query_timeout(vec![neg_zero_expr.clone()], mysql_ctx.clone()).unwrap();
+        assert_eq!(mysql_ctx.query_timeout(), Some(Duration::ZERO));
+        pg_ctx.set_query_timeout(Duration::from_secs(5));
+        set_query_timeout(vec![neg_zero_expr], pg_ctx.clone()).unwrap();
+        assert_eq!(pg_ctx.query_timeout(), Some(Duration::ZERO));
         let neg_ident = Expr::UnaryOp {
             op: sqlparser::ast::UnaryOperator::Minus,
             expr: Box::new(Expr::Identifier(Ident::new("timeout_var"))),
