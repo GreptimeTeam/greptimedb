@@ -16,6 +16,7 @@
 //! scanning SST rows.
 
 pub mod overlap;
+mod row_group;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -43,14 +44,16 @@ use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadata};
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::region_engine::{ExactColumnStats, ExactValueStat, MetadataAggrStats};
-use store_api::storage::{ColumnId, ColumnStatFlags, FileId, MetadataAggrHint, ScanRequest};
+use store_api::storage::{
+    ColumnId, ColumnStatFlags, FileId, MetadataAggrHint, ScanReadPolicy, ScanRequest,
+};
 use tokio::sync::OnceCell;
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::{CacheStrategy, CachedSstMeta};
 use crate::read::scan_region::aggr::overlap::{Extent, find_overlaps};
 use crate::read::scan_region::{ScanInput, TermSelectionPlan, request_preserves_rows};
-use crate::sst::file::{FileHandle, IndexType};
+use crate::sst::file::{FileHandle, IndexType, RegionFileId};
 use crate::sst::index::fulltext_index::FULLTEXT_NATIVE_VERSION;
 use crate::sst::index::fulltext_index::applier::{FulltextIndexApplierRef, is_native_token};
 use crate::sst::parquet::metadata::{
@@ -67,21 +70,32 @@ const MAX_COLD_FOOTER_READS: usize = 128;
 pub(crate) enum MetadataAggr {
     /// The whole scan's statistics are proven without reading SST rows.
     Exact(MetadataAggrStats),
-    /// Some files are exact; the rest of the sources must still be scanned.
+    /// Part of the answer is exact. The remaining rows must still be scanned.
     Split(StatisticsSplitPlan),
     /// No statistics. Indexes into `ScanInput::files` of the files whose
     /// postings failed to count the term filters.
     Uncounted(Vec<usize>),
 }
 
+/// A partial file count and the residual scan weights from the same proof.
+pub(crate) struct CountedFileGroups {
+    /// Total physical rows already counted from the file.
+    pub(crate) num_rows: usize,
+    /// Physical rows left per group. Zero marks a group included in the count.
+    pub(crate) remaining_rows: Arc<[usize]>,
+}
+
+pub(crate) type CountedGroups = HashMap<RegionFileId, CountedFileGroups>;
+
 /// Disjoint source sets for an exact part and a residual scan of one read view.
 pub(crate) struct StatisticsSplitPlan {
-    /// Proven metadata statistics of the files whose rows are all yielded
-    /// exactly once, without other sources.
+    /// Proven statistics of the rows excluded from the residual.
     pub(crate) stats: MetadataAggrStats,
     /// Indexes into `ScanInput::files` of the other files intersecting the query
     /// time range. Memtable ranges always stay in the residual scan.
     pub(crate) remaining_file_indices: Vec<usize>,
+    /// Groups already counted inside the remaining files.
+    pub(crate) counted_groups: Option<Box<CountedGroups>>,
     /// Indexes of the remaining files whose postings failed to count the term
     /// filters. The residual scan reads them without trying the postings again.
     pub(crate) uncounted_file_indices: Vec<usize>,
@@ -123,9 +137,7 @@ async fn prepare_with_cold_footer_budget(
     if !allow_partial && !classification.remaining.is_empty() {
         return None;
     }
-    if classification.exact.is_empty()
-        && (!classification.remaining.is_empty() || !input.memtables.is_empty())
-    {
+    if classification.exact.is_empty() && !input.memtables.is_empty() {
         return None;
     }
     if input.append_mode && request.filters.is_empty() && time_flags.is_none() {
@@ -134,6 +146,61 @@ async fn prepare_with_cold_footer_budget(
     let mut classification = classification;
     let check_overlap =
         !input.append_mode && classification.exact.len() + classification.remaining.len() > 1;
+    // Without a candidate there is no file-level proof to validate. In particular,
+    // leave compact footers alone when considering a row-group-only split.
+    if !classification.exact.is_empty() {
+        verify_candidates(
+            input,
+            &mut classification,
+            check_overlap,
+            allow_partial,
+            max_cold_footer_reads,
+        )
+        .await?;
+    }
+
+    // A failed refinement keeps the original file-level count and residual.
+    if allow_partial
+        && !classification.remaining.is_empty()
+        && !classification.key_filter
+        && classification.terms.is_none()
+        && request.read_policy == ScanReadPolicy::Default
+        && hint == &MetadataAggrHint::row_count()
+        && let Some(split) = row_group::refine(
+            input,
+            classification.time_window,
+            &classification.remaining,
+            classification.exact_rows,
+        )
+        .await
+    {
+        return Some(MetadataAggr::Split(split));
+    }
+
+    let terms = classification.terms.take();
+    if !classification.exact.is_empty()
+        && let Some(terms) = &terms
+    {
+        count_term_rows(input, &mut classification, terms).await?;
+    }
+    resolve(
+        input,
+        classification,
+        time_flags,
+        allow_partial,
+        terms.is_some(),
+    )
+}
+
+/// Verifies the file-level proof before any further counting. Inconsistent
+/// bounds can invalidate the classification itself, including its residual.
+async fn verify_candidates(
+    input: &ScanInput,
+    classification: &mut Classification,
+    check_overlap: bool,
+    allow_partial: bool,
+    max_cold_footer_reads: usize,
+) -> Option<()> {
     if check_overlap {
         verify_residual_bounds(input, &classification.remaining).await?;
     }
@@ -185,17 +252,7 @@ async fn prepare_with_cold_footer_budget(
         }
     }
     classification.retain_exact(input, &proven);
-    let terms = classification.terms.take();
-    if let Some(terms) = &terms {
-        count_term_rows(input, &mut classification, terms).await?;
-    }
-    resolve(
-        input,
-        classification,
-        time_flags,
-        allow_partial,
-        terms.is_some(),
-    )
+    Some(())
 }
 
 /// Replaces the manifest row counts of the exact files with the rows their
@@ -541,11 +598,15 @@ pub(crate) enum FileRows {
     /// Reads, of the files a time-index Top-K narrows, only the rows it may
     /// keep.
     TimeTopK(Arc<TimeTopKRows>),
+    /// The residual of a metadata count excludes groups counted from the footer.
+    CountResidual(Box<CountedGroups>),
 }
 
 /// How a scan reads one file.
 pub(crate) enum FileSelection {
     Skip,
+    /// After ordinary pruning, exclude groups with zero remaining rows.
+    RemainingRowsByGroup(Arc<[usize]>),
     Read {
         /// The rows to read, or `None` for all of them.
         rows: Option<ProvenRows>,
@@ -581,6 +642,12 @@ impl FileRows {
                 }
             },
             FileRows::TimeTopK(topk) => topk.select(file, metrics).await,
+            FileRows::CountResidual(groups) => match groups.get(&file.file_id()) {
+                Some(counted) => {
+                    FileSelection::RemainingRowsByGroup(counted.remaining_rows.clone())
+                }
+                None => FileSelection::Read { rows: None },
+            },
         }
     }
 }
@@ -706,6 +773,7 @@ fn resolve(
     Some(MetadataAggr::Split(StatisticsSplitPlan {
         stats,
         remaining_file_indices: classification.remaining,
+        counted_groups: None,
         term_count: split_only.then_some(TermFileMetrics {
             files_proven: classification.exact.len(),
             rows_proven: classification.exact_rows,
@@ -905,6 +973,8 @@ struct Classification {
     remaining: Vec<usize>,
     /// Sum of the manifest row counts of `exact`.
     exact_rows: usize,
+    /// Exact time constraints, independent of the pruning range.
+    time_window: DiscreteTimeWindow,
     /// Whether the filter proof depends on key bounds.
     key_filter: bool,
     /// Term filters whose rows the exact files must count from postings.
@@ -1017,6 +1087,7 @@ fn classify(
         exact: Vec::new(),
         remaining: Vec::new(),
         exact_rows: 0,
+        time_window: filters.time_window,
         key_filter: filters.codec.is_some(),
         terms: filters.terms,
         uncounted: Vec::new(),
@@ -1365,8 +1436,7 @@ impl AggrFilters {
         let mut contradictory = false;
         let mut terms = TermFormula::default();
         for expr in conjuncts {
-            if time_filter(expr, &time_index.name, &time_type) {
-                let _ = time_window.apply_conjunct(expr, &time_index.name, &time_type);
+            if time_window.apply_conjunct(expr, &time_index.name, &time_type) {
                 continue;
             }
             if let Some(clause) = term_clause(expr) {
@@ -1726,28 +1796,6 @@ pub(crate) fn eq_literal<'a>(
         return None;
     }
     (!value.is_null() && &value.data_type() == data_type).then_some(value)
-}
-
-fn time_filter(expr: &Expr, name: &str, data_type: &datatypes::arrow::datatypes::DataType) -> bool {
-    let Expr::BinaryExpr(binary) = expr else {
-        return false;
-    };
-    if binary.op == Operator::And {
-        return time_filter(&binary.left, name, data_type)
-            && time_filter(&binary.right, name, data_type);
-    }
-    if !matches!(
-        binary.op,
-        Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
-    ) {
-        return false;
-    }
-    let (column, value) = match (binary.left.as_ref(), binary.right.as_ref()) {
-        (Expr::Column(column), Expr::Literal(value, _))
-        | (Expr::Literal(value, _), Expr::Column(column)) => (column, value),
-        _ => return false,
-    };
-    column.name == name && !value.is_null() && &value.data_type() == data_type
 }
 
 #[cfg(test)]

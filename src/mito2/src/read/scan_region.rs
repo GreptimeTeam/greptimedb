@@ -1432,6 +1432,9 @@ pub(crate) fn take_split(
                 None => residual.term_count = plan.term_count,
             }
             residual.split = term_selection.map(ScanSplitPlan::TermRows);
+            // Narrow only the consumed part. FileRows also disables cache reuse
+            // and time-range fingerprints for this masked read.
+            residual.file_rows = plan.counted_groups.map(aggr::FileRows::CountResidual);
             Some(ScanSplit::Statistics(StatisticsSplit {
                 stats: plan.stats,
                 residual: part(residual),
@@ -2292,14 +2295,15 @@ impl ScanInput {
         predicate: Option<Predicate>,
         reader_metrics: &mut ReaderMetrics,
     ) -> Result<FileRangeBuilder> {
-        let proven_rows = match &self.file_rows {
-            None => None,
+        let (proven_rows, remaining_rows) = match &self.file_rows {
+            None => (None, None),
             Some(file_rows) => match file_rows
                 .select(file, &mut reader_metrics.filter_metrics.term_files)
                 .await
             {
                 aggr::FileSelection::Skip => return Ok(FileRangeBuilder::default()),
-                aggr::FileSelection::Read { rows } => rows,
+                aggr::FileSelection::Read { rows } => (rows, None),
+                aggr::FileSelection::RemainingRowsByGroup(rows) => (None, Some(rows)),
             },
         };
         let may_build_selective_row_selection = predicate.is_some() || proven_rows.is_some();
@@ -2347,9 +2351,19 @@ impl ScanInput {
             }
         };
 
-        let Some((mut file_range_ctx, selection)) = read_input else {
+        let Some((mut file_range_ctx, mut selection)) = read_input else {
             return Ok(FileRangeBuilder::default());
         };
+        if let Some(rows) = remaining_rows {
+            for (group, &remaining) in rows.iter().enumerate() {
+                if remaining == 0 {
+                    selection.remove_row_group(group);
+                }
+            }
+            if selection.is_empty() {
+                return Ok(FileRangeBuilder::default());
+            }
+        }
 
         let need_compat = !compat::has_same_columns_and_pk_encoding(
             &self.mapper,
@@ -3096,7 +3110,33 @@ impl StreamContext {
         let ranges = self
             .ranges
             .iter()
-            .filter_map(|range| range.remap_sources(&mapping, &part))
+            .filter_map(|range| {
+                let mut range = range.remap_sources(&mapping, &part)?;
+                if let Some(aggr::FileRows::CountResidual(counted)) = &part.file_rows {
+                    // Only single-source ranges have explicit group ordinals.
+                    // Keep overlapping sources together and adjust their cost only.
+                    for &index in &range.row_group_indices {
+                        let file = part.file_from_index(index);
+                        let Some(groups) = counted.get(&file.file_id()) else {
+                            continue;
+                        };
+                        if index.row_group_index < 0 {
+                            range.num_rows = range.num_rows.saturating_sub(groups.num_rows);
+                        } else if range.row_group_indices.len() == 1
+                            && let Some(&rows) =
+                                groups.remaining_rows.get(index.row_group_index as usize)
+                        {
+                            if rows == 0 {
+                                return None;
+                            }
+                            // The original split spreads the file weight evenly,
+                            // but a short tail changes the weights of retained groups.
+                            range.num_rows = rows;
+                        }
+                    }
+                }
+                Some(range)
+            })
             .collect();
         Self::with_ranges(part, ranges, self.query_start)
     }

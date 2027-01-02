@@ -1377,6 +1377,230 @@ async fn test_metadata_aggr_replacement_with_stale_bounds_falls_back(
     engine.stop().await.unwrap();
 }
 
+async fn create_row_group_count_region(
+    env: &mut TestEnv,
+    region_id: RegionId,
+) -> (MitoEngine, Vec<api::v1::ColumnSchema>) {
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let create = CreateRequestBuilder::new()
+        .insert_option("max_row_group_row_count", "4")
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .insert_option("compaction.twcs.active_window.trigger_file_num", "10")
+        .build();
+    let schema = test_util::rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    (engine, schema)
+}
+
+// One series spans four groups of four rows and a one-row tail. A write at
+// the start of group 1 keeps just that group and the new SST in the merge.
+#[rstest::rstest]
+#[case::overwrite(false, 4)]
+#[case::delete(true, 3)]
+#[tokio::test]
+async fn test_metadata_aggr_row_group_count_with_history(
+    #[case] delete: bool,
+    #[case] residual_rows: usize,
+) {
+    let mut env = TestEnv::new().await;
+    let region_id = RegionId::new(1, 1);
+    let (engine, schema) = create_row_group_count_region(&mut env, region_id).await;
+    put_and_flush(&engine, region_id, &schema, 100..117).await;
+    if delete {
+        delete_and_flush(&engine, region_id, &schema, 104..105).await;
+    } else {
+        put_and_flush(&engine, region_id, &schema, 104..105).await;
+    }
+    let request = ScanRequest {
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    let region = engine.get_region(region_id).unwrap();
+    for history in [0, 5] {
+        if history > 0 {
+            put_and_flush(&engine, region_id, &schema, 0..history).await;
+        }
+        let manifest = region.region_ctx.manifest().await;
+        wait_for_sst_meta_prewarm(&engine, &manifest).await;
+
+        let exact = 13 + history;
+        let visible = plain_rows(&engine, region_id, request.clone()).await;
+        assert_eq!(visible, exact + residual_rows);
+        let mut scanner = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(scanner.properties().exact_num_rows(), None);
+        let mut split = scanner.take_statistics_split().unwrap();
+        assert_eq!(split.exact_rows(), Some(exact));
+        assert!(scanner.take_statistics_split().is_none());
+        assert_eq!(split.residual.properties().exact_num_rows(), None);
+        // Four base rows and one overlapping update share one deduplication range.
+        let ranges = &split.residual.properties().partitions[0];
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].num_rows, 5);
+        assert!(split.residual.take_statistics_split().is_none());
+        let whole = (
+            Timestamp::new_millisecond(0),
+            Timestamp::new_millisecond(117_000),
+        );
+        assert_eq!(
+            split.residual.time_range_fingerprints(&[whole]),
+            vec![TimeRangeRows::Unknown]
+        );
+        assert_eq!(
+            scanned_rows(split.residual, request.clone()).await,
+            residual_rows
+        );
+
+        // A caller that ignores the split must still see all rows.
+        let full = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(scanned_rows(full, request.clone()).await, visible);
+        let (plan, count) = sql_count(&engine, region_id, request.clone()).await;
+        assert!(
+            plan.contains(&format!("PartialStatAggrExec: exact_rows={exact}")),
+            "{plan}"
+        );
+        assert_eq!(count, visible as i64);
+    }
+
+    // A new file spanning all groups prevents any refinement. The five
+    // historical rows still count, and the full overwrite restores the delete.
+    put_and_flush(&engine, region_id, &schema, 100..117).await;
+    let manifest = region.region_ctx.manifest().await;
+    wait_for_sst_meta_prewarm(&engine, &manifest).await;
+    assert_eq!(split_rows(&engine, region_id, request).await, Some((5, 17)));
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_metadata_aggr_row_group_count_late_put_and_backfill() {
+    let mut env = TestEnv::new().await;
+    let region_id = RegionId::new(1, 1);
+    let (engine, schema) = create_row_group_count_region(&mut env, region_id).await;
+    put_and_flush(&engine, region_id, &schema, 0..5).await;
+    // The base file has a gap at 108 between two groups and a one-row tail at 113.
+    let mut rows = test_util::build_rows_for_key("a", 100, 108, 0);
+    rows.extend(test_util::build_rows_for_key("a", 109, 114, 0));
+    put_and_flush_rows(
+        &engine,
+        region_id,
+        api::v1::Rows {
+            schema: schema.clone(),
+            rows,
+        },
+    )
+    .await;
+    let region = engine.get_region(region_id).unwrap();
+    let request = ScanRequest {
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    for (delete, times, exact, weight, visible) in [
+        // A late insert in the gap lets all base groups count.
+        (false, 108..109, 18, 1, 19),
+        // The backfill touches both group edges and overwrites the late insert.
+        (false, 107..110, 10, 12, 19),
+        (true, 113..114, 9, 14, 18),
+        (false, 113..114, 9, 15, 19),
+    ] {
+        if delete {
+            delete_and_flush(&engine, region_id, &schema, times).await;
+        } else {
+            put_and_flush(&engine, region_id, &schema, times).await;
+        }
+        let manifest = region.region_ctx.manifest().await;
+        wait_for_sst_meta_prewarm(&engine, &manifest).await;
+        assert_eq!(
+            plain_rows(&engine, region_id, request.clone()).await,
+            visible
+        );
+        let mut scanner = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        let split = scanner.take_statistics_split().unwrap();
+        assert_eq!(split.exact_rows(), Some(exact));
+        let ranges = &split.residual.properties().partitions[0];
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].num_rows, weight);
+        assert_eq!(
+            scanned_rows(split.residual, request.clone()).await,
+            visible - exact
+        );
+    }
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_metadata_aggr_row_group_count_with_time_and_key_bounds() {
+    let mut env = TestEnv::new().await;
+    let region_id = RegionId::new(1, 1);
+    let (engine, schema) = create_row_group_count_region(&mut env, region_id).await;
+    let rows = ["a", "b", "c"]
+        .into_iter()
+        .flat_map(|key| test_util::build_rows_for_key(key, 0, 8, 0))
+        .chain(test_util::build_rows_for_key("d", 3, 4, 0))
+        .collect();
+    put_and_flush_rows(
+        &engine,
+        region_id,
+        api::v1::Rows {
+            schema: schema.clone(),
+            rows,
+        },
+    )
+    .await;
+    // Keys a..c have groups [0, 3] and [4, 7] seconds. Key d adds a
+    // one-row tail. The delete at a@4 blocks only a's second group.
+    let request = ScanRequest {
+        filters: vec![col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(3_000), None)))],
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    // The single SST has an explicit range per group. The overlapping
+    // pair uses a wildcard range and must retain both versions of a@4.
+    let region = engine.get_region(region_id).unwrap();
+    for (deleted, exact, residual) in [(false, 13, 3), (true, 9, 6)] {
+        if deleted {
+            delete_and_flush(&engine, region_id, &schema, 4..5).await;
+        }
+        let manifest = region.region_ctx.manifest().await;
+        wait_for_sst_meta_prewarm(&engine, &manifest).await;
+        assert_eq!(
+            plain_rows(&engine, region_id, request.clone()).await,
+            exact + residual
+        );
+        let mut scanner = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        let split = scanner.take_statistics_split().unwrap();
+        assert_eq!(split.exact_rows(), Some(exact));
+        let ranges = &split.residual.properties().partitions[0];
+        let weights = ranges.iter().map(|r| r.num_rows).collect::<Vec<_>>();
+        assert_eq!(weights, if deleted { vec![17] } else { vec![4, 4, 4] });
+        assert_eq!(
+            scanned_rows(split.residual, request.clone()).await,
+            residual
+        );
+    }
+    engine.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn test_metadata_aggr_cold_residual_footer_falls_back_without_reads() {
     let reads = Arc::new(AtomicUsize::new(0));
@@ -3922,6 +4146,10 @@ async fn test_metadata_aggr_counts_term_postings() {
     )
     .await;
     assert!(plan.contains("PartialStatAggrExec: exact_rows=5"), "{plan}");
+    assert!(
+        plan.contains(r#""term_count":{"files_proven":2, "rows_proven":5, "files_undecided":0}"#),
+        "{plan}"
+    );
     assert_eq!(rows, 6);
 
     let (plan, rows) = count(
@@ -4063,15 +4291,20 @@ async fn test_metadata_aggr_counts_term_postings() {
     assert_eq!(proven_rows, 6);
     // The proven part has no predicate left, and its rows skip pages only
     // with the offset index.
+    let mut metrics = ReaderMetrics::default();
+    let file = &decision.files()[0];
     let range = selection
         .proven
-        .prune_file(
-            &decision.files()[0],
-            PreFilterMode::All,
-            &mut ReaderMetrics::default(),
-        )
+        .prune_file(file, PreFilterMode::All, &mut metrics)
         .await
         .unwrap();
+    let terms = metrics.filter_metrics.term_files;
+    assert_eq!(terms.files_proven, 1);
+    assert_eq!(
+        terms.rows_proven as u64,
+        decision.rows(file).await.unwrap().len()
+    );
+    assert_eq!(terms.files_undecided, 0);
     let context = range.context().unwrap();
     assert!(
         context
