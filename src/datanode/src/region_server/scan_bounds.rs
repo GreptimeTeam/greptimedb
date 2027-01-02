@@ -224,7 +224,7 @@ mod tests {
         let mito = env.create_engine(MitoConfig::default()).await;
 
         let mut server = RegionServer::with_table_provider(
-            Arc::new(MockQueryEngine),
+            Arc::new(MockQueryEngine::default()),
             Runtime::builder().build().unwrap(),
             Box::new(NoopRegionServerEventListener),
             Arc::new(DummyTableProviderFactory),

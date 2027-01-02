@@ -81,6 +81,7 @@ tracing.workspace = true
 [dev-dependencies]
 cache.workspace = true
 common-meta = { workspace = true, features = ["testing"] }
+common-pprof.workspace = true
 common-query.workspace = true
 common-test-util.workspace = true
 datafusion-common.workspace = true

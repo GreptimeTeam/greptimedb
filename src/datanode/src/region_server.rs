@@ -5403,4 +5403,70 @@ mod tests {
             assert!(region_map.get(&region_id).is_none(), "{region_id}");
         }
     }
+
+    #[cfg(all(feature = "query-token", target_os = "linux"))]
+    #[tokio::test]
+    async fn handle_read_drains_stream_under_region_token() {
+        use common_pprof::token::Token;
+        use common_query::Output;
+        use common_recordbatch::RecordBatchStreamWrapper;
+        use common_runtime::runtime::{BuilderBuild, RuntimeTrait};
+        use datafusion_expr::LogicalPlanBuilder;
+
+        use crate::event_listener::NoopRegionServerEventListener;
+        use crate::tests::MockQueryEngine;
+
+        // Isolate the process-wide DataFusion tracer and runtime flag.
+        const CHILD: &str = "GREPTIME_REGION_READ_ATTRIBUTION_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = std::thread::current().name().unwrap().to_owned();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env(CHILD, "1")
+                .env("GREPTIME_EXPERIMENTAL_QUERY_TOKEN", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+
+        fn execute() -> Output {
+            let region = Token::current();
+            assert_ne!(region, Token(0));
+            let mut inner = single_value_stream();
+            let schema = inner.schema();
+            // A separate spawn_query task drives this stream after execute returns.
+            let stream = futures_util::stream::poll_fn(move |cx| {
+                assert_eq!(Token::current(), region);
+                inner.as_mut().poll_next(cx)
+            });
+            Output::new_with_stream(Box::pin(RecordBatchStreamWrapper::new(schema, stream)))
+        }
+
+        let server = RegionServer::new(
+            Arc::new(MockQueryEngine {
+                execute: Some(execute),
+            }),
+            Runtime::builder().build().unwrap(),
+            Box::new(NoopRegionServerEventListener),
+            FlightCompression::default(),
+        );
+        let request = QueryRequest {
+            header: Some(api::v1::region::RegionRequestHeader {
+                query_context: Some(QueryContext::arc().as_ref().into()),
+                ..Default::default()
+            }),
+            region_id: RegionId::new(1, 1),
+            plan: LogicalPlanBuilder::empty(true).build().unwrap(),
+            prepared_plan: None,
+        };
+        let mut stream = server.handle_read(request).await.unwrap();
+        assert_eq!(Token::current(), Token(0));
+        assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 1);
+        assert!(stream.next().await.is_none());
+    }
 }

@@ -4356,6 +4356,7 @@ dependencies = [
  "common-macro",
  "common-meta",
  "common-options",
+ "common-pprof",
  "common-procedure",
  "common-query",
  "common-recordbatch",

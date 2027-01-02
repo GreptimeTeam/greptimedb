@@ -26,11 +26,15 @@ curl -X POST -s '0:4000/debug/prof/cpu?seconds=10&frequency=49&output=text' > /t
 ## Attribute CPU samples to HTTP SQL and PromQL queries (experimental)
 
 The SIGPROF query-label callback currently runs on Linux only. Build `greptime`
-with `--features query-token` and start
-standalone or each node to be profiled with `GREPTIME_EXPERIMENTAL_QUERY_TOKEN=1`. The `x-greptime-query-id`
-response header, `query_id` log field and CPU sample label use the same
-GreptimeDB Query ID (UUID). Statements in one request share this ID;
-`statement_number` in the log and protobuf starts at one.
+with `--features query-token` and set `GREPTIME_EXPERIMENTAL_QUERY_TOKEN=1`
+when starting standalone or each node you want to profile.
+
+Save the `x-greptime-query-id` response header. Its UUID matches the `query_id`
+in the execution log and the CPU profile. Statements in one request share the
+UUID; `statement_number` starts at one. If the HTTP timeout layer returns a 408
+without the header, look for `HTTP query execution` in the Frontend log. It
+records the UUID, statement number and trace context when available, not the
+SQL text.
 
 `physical_plan` contains DataFusion's default indented display of the optimized
 physical plan. It is **not redacted**. Plans can contain literals, identifiers,
@@ -79,9 +83,10 @@ Use `group_by=physical_plan` for physical plan → Query ID → thread → stack
 Queries without a plan still appear by ID. `query_id=<uuid>` filters
 the SVG to samples for that request in the **new** capture (404 if none).
 Grouping and filtering require `output=flamegraph` and return 501 when
-attribution is disabled. There is no
-server-side history. The server tracks up to 65,536 active and 65,536
-completed statements per capture; overflow can leave samples unlabeled.
+attribution is disabled. There is no server-side history. The server tracks up
+to 65,536 active executions and retains up to 65,536 completed executions per
+capture. These limits count executions, not bytes of plan text. Overflow can
+leave samples unlabeled.
 Short queries may not be sampled. Widths reflect sample
 counts, not exact CPU accounting; signal delivery can bias thread shares.
 

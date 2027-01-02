@@ -47,7 +47,10 @@ use crate::error::{Error, NotYetImplementedSnafu};
 use crate::event_listener::NoopRegionServerEventListener;
 use crate::region_server::RegionServer;
 
-pub struct MockQueryEngine;
+#[derive(Default)]
+pub struct MockQueryEngine {
+    pub execute: Option<fn() -> Output>,
+}
 
 #[async_trait]
 impl QueryEngine for MockQueryEngine {
@@ -76,7 +79,7 @@ impl QueryEngine for MockQueryEngine {
         _plan: LogicalPlan,
         _query_ctx: QueryContextRef,
     ) -> query::error::Result<Output> {
-        unimplemented!()
+        Ok(self.execute.expect("unexpected query execution")())
     }
 
     fn register_aggregate_function(&self, _func: AggregateUDF) {}
@@ -105,7 +108,7 @@ impl QueryEngine for MockQueryEngine {
 /// Create a region server without any engine
 pub fn mock_region_server() -> RegionServer {
     RegionServer::new(
-        Arc::new(MockQueryEngine),
+        Arc::new(MockQueryEngine::default()),
         Runtime::builder().build().unwrap(),
         Box::new(NoopRegionServerEventListener),
         FlightCompression::default(),
