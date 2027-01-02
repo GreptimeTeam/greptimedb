@@ -15,7 +15,7 @@
 //! Per-thread execution token observed by SIGPROF. Zero means unbound.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use uuid::Uuid;
 
@@ -47,7 +47,7 @@ impl Token {
             return;
         }
         let mut registry = self.registry();
-        let capturing = registry.finished.is_some();
+        let budget = registry.window.as_ref().map(|w| w.plan_budget.clone());
         let Some(meta) = registry
             .active
             .get_mut(self.index())
@@ -74,11 +74,11 @@ impl Token {
             display: Box::new(move || weak.upgrade().map(|p| display(&p))),
             snapshot: None,
         };
-        let pending = capturing.then(|| lazy.prepare());
+        let pending = budget.map(|budget| lazy.prepare(budget));
         meta.plan = Some(lazy);
         drop(registry);
-        if let Some((format, snapshot)) = pending {
-            snapshot.get_or_init(format);
+        if let Some(pending) = pending {
+            pending.run();
         }
     }
 
@@ -114,7 +114,32 @@ impl<F: Fn() -> Option<String> + Clone + Send + Sync + 'static> FormatPlan for F
 }
 
 type Formatter = Box<dyn FormatPlan>;
-type Snapshot = Arc<OnceLock<Option<String>>>;
+type Snapshot = Arc<OnceLock<Option<Box<str>>>>;
+
+// A formatter can outlive its capture. Keep the budget with the same window
+// as the snapshot rather than charging a later capture through a global counter.
+struct PendingPlan {
+    format: Formatter,
+    snapshot: Snapshot,
+    budget: Arc<AtomicUsize>,
+}
+
+impl PendingPlan {
+    fn run(self) {
+        self.snapshot.get_or_init(|| {
+            if self.budget.load(Ordering::Relaxed) == 0 {
+                return None;
+            }
+            let text = (self.format)()?;
+            self.budget
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(text.len())
+                })
+                .ok()?;
+            Some(text.into_boxed_str())
+        });
+    }
+}
 
 struct Plan {
     address: usize,
@@ -125,10 +150,14 @@ struct Plan {
 impl Plan {
     // Each capture gets a new cell. A late formatter cannot write into a
     // later window, nor does it need to re-enter the registry.
-    fn prepare(&mut self) -> (Formatter, Snapshot) {
+    fn prepare(&mut self, budget: Arc<AtomicUsize>) -> PendingPlan {
         let snapshot = Snapshot::default();
         self.snapshot = Some(snapshot.clone());
-        (self.display.clone_box(), snapshot)
+        PendingPlan {
+            format: self.display.clone_box(),
+            snapshot,
+            budget,
+        }
     }
 }
 
@@ -140,7 +169,10 @@ struct Metadata {
     plan: Option<Plan>,
     conflicting: bool,
 }
-type Statements = HashMap<u64, Metadata>;
+struct Window {
+    finished: HashMap<u64, Metadata>,
+    plan_budget: Arc<AtomicUsize>,
+}
 
 // Tokens encode a generation and a slot. Only the first and last owner
 // touch a shard for lifecycle management. Its children share one atomic, not a registry lock.
@@ -158,7 +190,7 @@ const COUNT_MASK: u64 = (1 << COUNT_BITS) - 1;
 struct Registry {
     free: Vec<usize>,
     active: Vec<Option<Metadata>>,
-    finished: Option<Statements>,
+    window: Option<Window>,
 }
 
 #[repr(align(64))]
@@ -275,10 +307,10 @@ impl Drop for Registration {
             registry.free.push(slot);
         }
         if let Some(labels) = registry.active[token.index()].take()
-            && let Some(finished) = registry.finished.as_mut()
-            && finished.len() < PER_SHARD
+            && let Some(window) = registry.window.as_mut()
+            && window.finished.len() < PER_SHARD
         {
-            finished.insert(token.0, labels);
+            window.finished.insert(token.0, labels);
         }
     }
 }
@@ -290,30 +322,41 @@ pub(crate) mod capture {
     pub(crate) struct Capture(());
     impl Capture {
         pub(crate) fn begin() -> pprof::Result<Self> {
+            Self::with_plan_budget(64 * 1024 * 1024)
+        }
+
+        fn with_plan_budget(bytes: usize) -> pprof::Result<Self> {
             if CAPTURING.swap(true, Ordering::Acquire) {
                 return Err(pprof::Error::Running);
             }
             let guard = Self(());
+            let budget = Arc::new(AtomicUsize::new(bytes));
             // Finish installing all windows before starting the sampler.
             for shard in REGISTRY.iter() {
                 let pending = {
                     let mut registry = shard.0.lock().unwrap();
-                    registry.finished = Some(HashMap::new());
+                    registry.window = Some(Window {
+                        finished: HashMap::new(),
+                        plan_budget: budget.clone(),
+                    });
                     registry
                         .active
                         .iter_mut()
                         .flatten()
-                        .filter_map(|meta| meta.plan.as_mut().map(Plan::prepare))
+                        .filter_map(|meta| {
+                            meta.plan.as_mut().map(|plan| plan.prepare(budget.clone()))
+                        })
                         .collect::<Vec<_>>()
                 };
-                for (format, snapshot) in pending {
-                    snapshot.get_or_init(format);
+                for plan in pending {
+                    plan.run();
                 }
             }
             // No samples exist yet. A busy shard may have filled its entire
             // retention budget while other shards were formatting plans.
             for shard in REGISTRY.iter() {
-                let expired = shard.0.lock().unwrap().finished.replace(HashMap::new());
+                let expired =
+                    std::mem::take(&mut shard.0.lock().unwrap().window.as_mut().unwrap().finished);
                 drop(expired);
             }
             Ok(guard)
@@ -336,7 +379,7 @@ pub(crate) mod capture {
                             .get(Token(id).index())
                             .and_then(Option::as_ref)
                             .filter(|m| m.token.0 == id)
-                            .or_else(|| registry.finished.as_ref()?.get(&id))?;
+                            .or_else(|| registry.window.as_ref()?.finished.get(&id))?;
                         (
                             meta.query_id,
                             meta.statement_number,
@@ -352,7 +395,7 @@ pub(crate) mod capture {
                         .and_then(|s| s.get())
                         .and_then(Option::as_ref)
                     {
-                        fields.push(("physical_plan", plan.clone()));
+                        fields.push(("physical_plan", plan.to_string()));
                     }
                     Some((id, fields))
                 })
@@ -364,7 +407,7 @@ pub(crate) mod capture {
         fn drop(&mut self) {
             for shard in REGISTRY.iter() {
                 let mut registry = shard.0.lock().unwrap();
-                let finished = registry.finished.take();
+                let window = registry.window.take();
                 for plan in registry
                     .active
                     .iter_mut()
@@ -374,7 +417,7 @@ pub(crate) mod capture {
                     plan.snapshot = None;
                 }
                 drop(registry);
-                drop(finished);
+                drop(window);
             }
             CAPTURING.store(false, Ordering::Release);
         }
@@ -412,6 +455,29 @@ pub(crate) mod capture {
             .get(&token.0)?
             .iter()
             .find_map(|(key, value)| (*key == "physical_plan").then(|| value.clone()))
+    }
+
+    #[test]
+    fn plan_budget_is_shared_by_active_and_finished_across_shards() {
+        let _test = TEST_REGISTRY.lock().unwrap();
+        let active = Registration::new(Uuid::default(), 1);
+        let plan = Arc::new(123);
+        active.token().record_plan(&plan, ToString::to_string);
+        let capture = Capture::with_plan_budget(4).unwrap();
+        let finished = Registration::new(Uuid::default(), 2);
+        let token = finished.token();
+        token.record_plan(&plan, ToString::to_string);
+        drop(finished);
+        let mut report = sample_report(&[active.token(), token]);
+        capture.resolve(&mut report);
+        assert_eq!(
+            physical_plan(&report, active.token()).as_deref(),
+            Some("123")
+        );
+        assert_eq!(physical_plan(&report, token), None);
+        let fields = &report.context_labels.unwrap()[&token.0];
+        assert_eq!(fields[0], ("query_id", Uuid::default().to_string()));
+        assert_eq!(fields[1], ("statement_number", "2".into()));
     }
 
     #[test]

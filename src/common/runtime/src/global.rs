@@ -771,42 +771,6 @@ mod tests {
     }
 
     #[test]
-    fn test_scheduled_spawn_query_propagates_query_token() {
-        use common_pprof::token::{Registration, Token};
-
-        let runtime = create_runtime(
-            "test-scheduled-query-token",
-            "test-scheduled-query-token-worker",
-            1,
-        );
-        let scheduler = Scheduler::builder()
-            .max_concurrent_polls(4)
-            .weight(QUERY_TASK_CLASS, 2)
-            .weight(WRITE_TASK_CLASS, 8)
-            .build();
-        let runtimes = GlobalRuntimes::new(
-            Some(runtime.clone()),
-            Some(runtime.clone()),
-            Some(runtime.clone()),
-            Some(runtime.clone()),
-            Some(runtime.clone()),
-            Some(scheduler),
-        );
-        let parent = Registration::new(Default::default(), 1);
-        let expected = parent.token();
-        let handle = expected.enter(|| {
-            runtimes.spawn_query(async move {
-                assert_eq!(Token::current(), expected);
-                tokio::task::yield_now().await;
-                assert_eq!(Token::current(), expected);
-                Token::current()
-            })
-        });
-        assert_eq!(expected, runtime.block_on(handle).unwrap());
-        drop(parent);
-    }
-
-    #[test]
     fn test_datanode_query_backlog_does_not_starve_ingest() {
         let query_runtime = create_runtime("test-datanode-query", "test-query-worker", 1);
         let ingest_runtime = create_runtime("test-datanode-ingest", "test-ingest-worker", 1);

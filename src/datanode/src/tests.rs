@@ -50,6 +50,7 @@ use crate::region_server::RegionServer;
 #[derive(Default)]
 pub struct MockQueryEngine {
     pub execute: Option<fn() -> Output>,
+    pub engine_context: Option<fn(QueryContextRef) -> QueryEngineContext>,
 }
 
 #[async_trait]
@@ -96,9 +97,12 @@ impl QueryEngine for MockQueryEngine {
 
     fn engine_context(
         &self,
-        _query_ctx: QueryContextRef,
+        query_ctx: QueryContextRef,
     ) -> query::error::Result<QueryEngineContext> {
-        unimplemented!()
+        match self.engine_context {
+            Some(build) => Ok(build(query_ctx)),
+            None => unimplemented!(),
+        }
     }
     fn engine_state(&self) -> &QueryEngineState {
         unimplemented!()

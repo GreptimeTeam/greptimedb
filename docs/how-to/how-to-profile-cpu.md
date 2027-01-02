@@ -61,9 +61,11 @@ The label describes the local execution, not the operator running at that instan
 In distributed mode, capture `/debug/prof/cpu` on the node doing the work.
 A Frontend profile can show `MergeScanExec`; it does not contain the plans
 executed on Datanodes. Filter a Datanode profile by the same UUID to see its
-local region plans and stacks. Each node samples independently. If the caller
-did not forward a statement number, the Datanode omits that label. In standalone,
-a single capture can contain both kinds of plans under one UUID.
+local region plans and stacks. Each node samples independently. Enable attribution
+on both the Frontend and Datanode. If an older or disabled Frontend does not
+forward the statement number, the Datanode does not attribute the region read,
+even if the request carries a query ID. In standalone, a single capture can
+contain both kinds of plans under one UUID.
 
 The profiler keeps query metadata until the statement, result stream and
 traced child tasks finish. During a capture, completed entries remain available
@@ -98,8 +100,11 @@ the SVG to samples for that request in the **new** capture (404 if none).
 Grouping and filtering require `output=flamegraph` and return 501 when
 attribution is disabled. There is no server-side history. The server tracks up
 to 65,536 active executions and retains up to 65,536 completed executions per
-capture (1,024 per shard across 64 shards). These limits count executions,
-not bytes of plan text. Overflow can leave samples unlabeled.
+capture (1,024 per shard across 64 shards). Exceeding these execution limits can
+leave samples unlabeled. Each capture has a separate 64 MiB budget for retained
+plan text, shared across active and completed executions. Plans that do not fit
+are omitted, not truncated; the query ID and statement number are still available.
+The budget does not bound temporary formatting or report generation memory.
 Short queries may not be sampled. Widths reflect sample
 counts, not exact CPU accounting; signal delivery can bias thread shares.
 

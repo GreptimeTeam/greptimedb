@@ -107,7 +107,7 @@ impl Profiling {
     ) -> Result<Vec<u8>> {
         let mut body: Vec<u8> = Vec::new();
 
-        let mut report = self.report().await?;
+        let mut report = self.capture(by_query || query_id.is_some()).await?;
         if let Some(labels) = &mut report.context_labels {
             if let Some(id) = query_id {
                 report.data.retain(|k, _| {

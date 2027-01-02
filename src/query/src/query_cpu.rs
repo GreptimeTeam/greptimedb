@@ -70,8 +70,9 @@ pub fn init() {
     });
 }
 
-/// Register each region independently, even when running inside the frontend.
-/// Both spawn_query calls inherit this scope, including the stream producer.
+/// Register each region read independently, even when running inside the frontend.
+/// Local and remote entry points call this once per request, before Substrait
+/// decoding or plan rewriting, and both spawn_query calls inherit the scope.
 pub async fn profile_region<T, F: Future<Output = T>>(
     ctx: QueryContextRef,
     execute: impl FnOnce(QueryContextRef) -> F,
@@ -87,17 +88,16 @@ pub async fn profile_region<T, F: Future<Output = T>>(
     poll_fn(|cx| registration.token().enter(|| future.as_mut().poll(cx))).await
 }
 
+/// Only a context explicitly marked by [`profile`] is attributed. A generated
+/// `remote_query_id` alone is present on every protocol's context.
 fn region_identity(
     ctx: &session::context::QueryContext,
 ) -> Option<(session::query_id::QueryId, usize)> {
+    let number = ctx.extension(PROFILE_STATEMENT_NUMBER)?.parse().ok()?;
     let id = ctx
         .extension(PROFILE_QUERY_ID)
         .and_then(|id| id.parse().ok())
         .or_else(|| ctx.remote_query_id_value())?;
-    let number = ctx
-        .extension(PROFILE_STATEMENT_NUMBER)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_default();
     Some((id, number))
 }
 
@@ -251,7 +251,20 @@ mod tests {
             assert_eq!(Token::current(), Token(0));
         }
         assert_ne!(tokens[0], tokens[1]);
+        assert!(request.extension(PROFILE_QUERY_ID).is_none());
         assert!(request.extension(PROFILE_STATEMENT_NUMBER).is_none());
+
+        // A generated remote ID is not sufficient for region attribution.
+        let mysql = Arc::new(
+            session::context::QueryContextBuilder::default()
+                .channel(session::context::Channel::Mysql)
+                .build(),
+        );
+        assert!(mysql.remote_query_id_value().is_some());
+        profile_region(mysql, |_| async {
+            assert_eq!(Token::current(), Token(0));
+        })
+        .await;
     }
 
     #[test]

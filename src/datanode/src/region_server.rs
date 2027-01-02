@@ -364,7 +364,8 @@ impl RegionServer {
         request: api::v1::region::QueryRequest,
         query_ctx: QueryContextRef,
     ) -> Result<SendableRecordBatchStream> {
-        self.handle_remote_read_inner(request, query_ctx).await
+        let execute = |ctx| self.handle_remote_read_inner(request, ctx);
+        query::query_cpu::profile_region(query_ctx, execute).await
     }
 
     async fn handle_remote_read_inner(
@@ -433,16 +434,6 @@ impl RegionServer {
 
     #[tracing::instrument(skip_all)]
     pub async fn handle_read(&self, request: QueryRequest) -> Result<SendableRecordBatchStream> {
-        self.handle_read_inner(request).await
-    }
-
-    async fn handle_read_inner(&self, request: QueryRequest) -> Result<SendableRecordBatchStream> {
-        let permit = if let Some(p) = &self.inner.parallelism {
-            Some(p.acquire().await?)
-        } else {
-            None
-        };
-
         let ctx = request
             .header
             .as_ref()
@@ -455,6 +446,20 @@ impl RegionServer {
                 .build()
             })?;
         let query_ctx = Arc::new(ctx.unwrap_or_else(|| QueryContextBuilder::default().build()));
+        let execute = |ctx| self.handle_read_inner(request, ctx);
+        query::query_cpu::profile_region(query_ctx, execute).await
+    }
+
+    async fn handle_read_inner(
+        &self,
+        request: QueryRequest,
+        query_ctx: QueryContextRef,
+    ) -> Result<SendableRecordBatchStream> {
+        let permit = if let Some(p) = &self.inner.parallelism {
+            Some(p.acquire().await?)
+        } else {
+            None
+        };
 
         let region_id = request.region_id;
         let injector_builder = NameAwareDataSourceInjectorBuilder::from_plan(&request.plan)
@@ -2504,15 +2509,6 @@ impl RegionServerInner {
     }
 
     pub async fn handle_read(
-        self: &Arc<Self>,
-        request: QueryRequest,
-        query_ctx: QueryContextRef,
-    ) -> Result<SendableRecordBatchStream> {
-        let execute = |ctx| self.execute_region_read(request, ctx);
-        query::query_cpu::profile_region(query_ctx, execute).await
-    }
-
-    async fn execute_region_read(
         self: &Arc<Self>,
         request: QueryRequest,
         query_ctx: QueryContextRef,
@@ -5445,14 +5441,26 @@ mod tests {
         let server = RegionServer::new(
             Arc::new(MockQueryEngine {
                 execute: Some(execute),
+                engine_context: Some(|ctx| {
+                    let marked = ctx
+                        .extension(session::hints::PROFILE_STATEMENT_NUMBER)
+                        .is_some();
+                    assert_eq!(Token::current() != Token(0), marked);
+                    let state = datafusion::execution::SessionStateBuilder::new()
+                        .with_default_features()
+                        .build();
+                    query::QueryEngineContext::new(state, ctx)
+                }),
             }),
             Runtime::builder().build().unwrap(),
             Box::new(NoopRegionServerEventListener),
             FlightCompression::default(),
         );
+        let mut ctx = QueryContext::arc();
+        Arc::make_mut(&mut ctx).set_extension(session::hints::PROFILE_STATEMENT_NUMBER, "1");
         let request = QueryRequest {
             header: Some(api::v1::region::RegionRequestHeader {
-                query_context: Some(QueryContext::arc().as_ref().into()),
+                query_context: Some(ctx.as_ref().into()),
                 ..Default::default()
             }),
             region_id: RegionId::new(1, 1),
@@ -5463,5 +5471,18 @@ mod tests {
         assert_eq!(Token::current(), Token(0));
         assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 1);
         assert!(stream.next().await.is_none());
+
+        // Remote requests must already carry a token when setting up Substrait
+        // decoding, before RegionServerInner::handle_read can be reached.
+        for context in [ctx, QueryContext::arc()] {
+            let request = api::v1::region::QueryRequest {
+                region_id: RegionId::new(1, 1).as_u64(),
+                plan: vec![0xff],
+                ..Default::default()
+            };
+            let result = server.handle_remote_read(request, context).await;
+            assert_matches!(result.err(), Some(error::Error::DecodeLogicalPlan { .. }));
+            assert_eq!(Token::current(), Token(0));
+        }
     }
 }
