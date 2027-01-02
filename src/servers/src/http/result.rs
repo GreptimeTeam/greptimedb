@@ -74,6 +74,17 @@ impl HttpOutputWriter {
         }
     }
 
+    /// Scalars (including `()` for NULL) have the same JSON representation
+    /// whether converted directly or through [`Value`].
+    fn write_scalar(&mut self, value: impl Into<Value> + Into<serde_json::Value>) -> Result<()> {
+        if self.value_transformer.is_some() {
+            return self.write_value(value);
+        }
+
+        self.push(value.into());
+        Ok(())
+    }
+
     fn write_value(&mut self, value: impl Into<Value>) -> Result<()> {
         let value = value.into();
 
@@ -113,72 +124,72 @@ impl HttpOutputWriter {
                 .zip(record_batch.columns().iter())
             {
                 if array.is_null(i) {
-                    self.write_value(Value::Null)?;
+                    self.write_scalar(())?;
                     continue;
                 }
 
                 match array.data_type() {
                     DataType::Null => {
-                        self.write_value(Value::Null)?;
+                        self.write_scalar(())?;
                     }
                     DataType::Boolean => {
                         let array = array.as_boolean();
                         let v = array.value(i);
-                        self.write_value(v)?;
+                        self.write_scalar(v)?;
                     }
                     DataType::UInt8 => {
                         let array = array.as_primitive::<UInt8Type>();
                         let v = array.value(i);
-                        self.write_value(v)?;
+                        self.write_scalar(v)?;
                     }
                     DataType::UInt16 => {
                         let array = array.as_primitive::<UInt16Type>();
                         let v = array.value(i);
-                        self.write_value(v)?;
+                        self.write_scalar(v)?;
                     }
                     DataType::UInt32 => {
                         let array = array.as_primitive::<UInt32Type>();
                         let v = array.value(i);
-                        self.write_value(v)?;
+                        self.write_scalar(v)?;
                     }
                     DataType::UInt64 => {
                         let array = array.as_primitive::<UInt64Type>();
                         let v = array.value(i);
-                        self.write_value(v)?;
+                        self.write_scalar(v)?;
                     }
                     DataType::Int8 => {
                         let array = array.as_primitive::<Int8Type>();
                         let v = array.value(i);
-                        self.write_value(v)?;
+                        self.write_scalar(v)?;
                     }
                     DataType::Int16 => {
                         let array = array.as_primitive::<Int16Type>();
                         let v = array.value(i);
-                        self.write_value(v)?;
+                        self.write_scalar(v)?;
                     }
                     DataType::Int32 => {
                         let array = array.as_primitive::<Int32Type>();
                         let v = array.value(i);
-                        self.write_value(v)?;
+                        self.write_scalar(v)?;
                     }
                     DataType::Int64 => {
                         let array = array.as_primitive::<Int64Type>();
                         let v = array.value(i);
-                        self.write_value(v)?;
+                        self.write_scalar(v)?;
                     }
                     DataType::Float32 => {
                         let array = array.as_primitive::<Float32Type>();
                         let v = array.value(i);
-                        self.write_value(v)?;
+                        self.write_scalar(v)?;
                     }
                     DataType::Float64 => {
                         let array = array.as_primitive::<Float64Type>();
                         let v = array.value(i);
-                        self.write_value(v)?;
+                        self.write_scalar(v)?;
                     }
                     DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                         let v = datatypes::arrow_array::string_array_value(array, i);
-                        self.write_value(v)?;
+                        self.write_scalar(v)?;
                     }
                     DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
                         let v = datatypes::arrow_array::binary_array_value(array, i);
@@ -199,7 +210,12 @@ impl HttpOutputWriter {
                     }
                     DataType::Timestamp(_, _) => {
                         let ts = datatypes::arrow_array::timestamp_array_value(array, i);
-                        self.write_value(ts)?;
+                        // InfluxDB needs the original time unit for epoch conversion.
+                        if self.value_transformer.is_some() {
+                            self.write_value(ts)?;
+                        } else {
+                            self.push(ts.value().into());
+                        }
                     }
                     DataType::Time32(_) | DataType::Time64(_) => {
                         let v = datatypes::arrow_array::time_array_value(array, i);
@@ -253,5 +269,69 @@ impl HttpOutputWriter {
             rows.push(self.finish())
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{
+        ArrayRef, BooleanArray, Float32Array, Float64Array, Int64Array, StringArray,
+        TimestampMillisecondArray, UInt64Array,
+    };
+    use arrow::record_batch::RecordBatch as ArrowRecordBatch;
+
+    use super::*;
+
+    #[test]
+    fn test_scalar_json_matches_transformed_values() {
+        let batch = ArrowRecordBatch::try_from_iter([
+            (
+                "bool",
+                Arc::new(BooleanArray::from(vec![Some(true), None])) as ArrayRef,
+            ),
+            ("int", Arc::new(Int64Array::from(vec![i64::MIN, i64::MAX]))),
+            ("uint", Arc::new(UInt64Array::from(vec![u64::MAX, 0]))),
+            ("f32", Arc::new(Float32Array::from(vec![0.1, f32::NAN]))),
+            (
+                "f64",
+                Arc::new(Float64Array::from(vec![f64::INFINITY, -0.0])),
+            ),
+            ("str", Arc::new(StringArray::from(vec!["中文", ""]))),
+            ("ts", Arc::new(TimestampMillisecondArray::from(vec![1, -1]))),
+        ])
+        .unwrap();
+        let schema = Arc::new(batch.schema().try_into().unwrap());
+        let batch = RecordBatch::from_df_record_batch(schema, batch);
+        let write = |transformer| {
+            let mut rows = Vec::new();
+            HttpOutputWriter::new(batch.num_columns(), transformer)
+                .write(batch.clone(), &mut rows)
+                .unwrap();
+            rows
+        };
+        let direct = write(None);
+        let through_value = write(Some(Box::new(std::convert::identity)));
+        assert_eq!(
+            serde_json::to_vec(&direct).unwrap(),
+            serde_json::to_vec(&through_value).unwrap()
+        );
+
+        let transformed = write(Some(Box::new(|v| match v {
+            Value::Null => Value::from("null"),
+            Value::Timestamp(_) => Value::from("timestamp"),
+            _ => Value::from("other"),
+        })));
+        let expected = [
+            "null",
+            "other",
+            "other",
+            "other",
+            "other",
+            "other",
+            "timestamp",
+        ];
+        assert_eq!(transformed[1], expected);
     }
 }
