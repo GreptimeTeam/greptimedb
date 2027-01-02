@@ -445,11 +445,7 @@ impl DissectProcessor {
         }
     }
 
-    fn process_pattern(
-        &self,
-        chs: &[char],
-        pattern: &Pattern,
-    ) -> Result<Vec<(KeyString, VrlValue)>> {
+    fn process_pattern(&self, val: &str, pattern: &Pattern) -> Result<Vec<(KeyString, VrlValue)>> {
         let mut map = Vec::new();
         let mut pos = 0;
 
@@ -461,21 +457,20 @@ impl DissectProcessor {
             match (this_part, next_part) {
                 // if Split part, and exactly matches, then move pos split.len() forward
                 (Part::Split(split), _) => {
-                    let split_chs = split.chars().collect::<Vec<char>>();
-                    let split_len = split_chs.len();
-                    if pos + split_len > chs.len() {
+                    let split_len = split.chars().count();
+                    if pos + split_len > val.len() {
                         return DissectSplitExceedsInputSnafu { split }.fail();
                     }
 
-                    if &chs[pos..pos + split_len] != split_chs.as_slice() {
+                    if !val[pos..].starts_with(split.as_str()) {
                         return DissectSplitNotMatchInputSnafu {
                             split,
-                            input: chs[pos..pos + split_len].iter().collect::<String>(),
+                            input: val[pos..].chars().take(split_len).collect::<String>(),
                         }
                         .fail();
                     }
 
-                    pos += split_len;
+                    pos += split.len();
                 }
 
                 (Part::Name(name1), Some(Part::Name(name2))) => {
@@ -488,7 +483,7 @@ impl DissectProcessor {
 
                 // if Name part is the last part, then the rest of the input is the value
                 (Part::Name(name), None) => {
-                    let value = chs[pos..].iter().collect::<String>();
+                    let value = val[pos..].to_string();
                     Self::process_name_value(name, value, &mut appends, &mut map);
                 }
 
@@ -498,21 +493,19 @@ impl DissectProcessor {
                         s: &pattern.origin,
                         detail: "Empty split is not allowed",
                     })?; // this won't happen
-                    let mut end = pos;
-                    while end < chs.len() && chs[end] != stop {
-                        end += 1;
-                    }
+                    let mut end = val[pos..].find(stop).map_or(val.len(), |i| pos + i);
 
                     if !name.is_name_empty() {
-                        let value = chs[pos..end].iter().collect::<String>();
+                        let value = val[pos..end].to_string();
                         Self::process_name_value(name, value, &mut appends, &mut map);
                     }
 
                     if name.is_end_modifier_set() {
-                        while end < chs.len() && chs[end] == stop {
-                            end += 1;
+                        while val[end..].starts_with(stop) {
+                            end += stop.len_utf8();
                         }
-                        end -= 1; // leave the last stop character to match the next split
+                        // leave the last stop character to match the next split
+                        end -= val[..end].chars().next_back().map_or(1, char::len_utf8);
                     }
 
                     pos = end;
@@ -540,10 +533,8 @@ impl DissectProcessor {
     }
 
     fn process(&self, val: &str) -> Result<Vec<(KeyString, VrlValue)>> {
-        let chs = val.chars().collect::<Vec<char>>();
-
         for pattern in &self.patterns {
-            if let Ok(map) = self.process_pattern(&chs, pattern) {
+            if let Ok(map) = self.process_pattern(val, pattern) {
                 return Ok(map);
             }
         }
@@ -656,12 +647,11 @@ mod tests {
     use crate::etl::processor::dissect::Pattern;
 
     fn assert(pattern_str: &str, input: &str, expected: HashMap<KeyString, VrlValue>) {
-        let chs = input.chars().collect::<Vec<char>>();
         let patterns: Vec<Pattern> = vec![pattern_str.parse().unwrap()];
 
         let processor = DissectProcessor::default();
         let result: HashMap<KeyString, VrlValue> = processor
-            .process_pattern(&chs, &patterns[0])
+            .process_pattern(input, &patterns[0])
             .unwrap()
             .into_iter()
             .collect();
@@ -1044,6 +1034,41 @@ mod tests {
                 "[%{ts}]%{->}[%{level}]",
                 "[1998-08-10T17:15:42,466]            [[[[WARN]",
                 [("ts", "1998-08-10T17:15:42,466"), ("level", "WARN")],
+            ),
+        ]
+        .into_iter()
+        .map(|(pattern, input, expected)| {
+            let map = expected.into_iter().map(|(k, v)| {
+                (
+                    KeyString::from(k.to_string()),
+                    VrlValue::Bytes(Bytes::from(v.to_string())),
+                )
+            });
+            (pattern, input, map)
+        });
+
+        for (pattern_str, input, expected) in cases {
+            assert(
+                pattern_str,
+                input,
+                expected.collect::<HashMap<KeyString, VrlValue>>(),
+            );
+        }
+    }
+
+    #[test]
+    fn test_dissect_non_ascii() {
+        let cases = [
+            ("%{a}é%{b}", "αβéγδ", [("a", "αβ"), ("b", "γδ")]),
+            (
+                "%{ts->}€%{level}",
+                "日本€€€WARN",
+                [("ts", "日本"), ("level", "WARN")],
+            ),
+            (
+                "[%{a}] %{b}",
+                "[café] ürün 😀",
+                [("a", "café"), ("b", "ürün 😀")],
             ),
         ]
         .into_iter()
