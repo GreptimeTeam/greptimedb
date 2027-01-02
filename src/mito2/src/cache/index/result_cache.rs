@@ -31,7 +31,7 @@ use crate::error::{Error, Result, ScanSeriesSnafu};
 use crate::metrics::{CACHE_BYTES, CACHE_EVICTION, CACHE_HIT, CACHE_MISS, cache_loading_metrics};
 use crate::series_index::columnar::reader::{Decoded, DecodedProjection};
 use crate::sst::index::fulltext_index::applier::builder::{
-    FulltextLike, FulltextRegex, FulltextRequest, FulltextTerm, OrBranch, OrBranchLeaf, TokenPhrase,
+    FulltextLike, FulltextRegex, FulltextRequest, FulltextTerm, OrBranch, OrBranchLeaf, TokenQuery,
 };
 use crate::sst::parquet::json_leaf::JsonFilterBinding;
 use crate::sst::parquet::row_selection::RowGroupSelection;
@@ -419,13 +419,13 @@ impl FulltextIndexKey {
                     .phrases
                     .iter()
                     .map(|disjunction| {
-                        size_of::<Vec<TokenPhrase>>()
+                        size_of::<Vec<TokenQuery>>()
                             + disjunction
                                 .iter()
-                                .map(|phrase| {
-                                    size_of::<TokenPhrase>()
-                                        + phrase.tokenizer.len()
-                                        + phrase.phrase.len()
+                                .map(|call| {
+                                    size_of::<TokenQuery>()
+                                        + call.tokenizer.len()
+                                        + call.literal.len()
                                 })
                                 .sum::<usize>()
                     })

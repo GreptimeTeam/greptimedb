@@ -22,6 +22,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use common_base::term_token::has_whole_edge_tokens;
+use common_base::tokenizer::TokenFunction;
 use common_telemetry::{debug, warn};
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
@@ -277,7 +278,7 @@ async fn exact_term_rows(
     (
         index_id.version,
         column_id,
-        &terms.tokenizer,
+        &terms.function,
         &terms.clauses,
         &terms.negatives,
     )
@@ -294,7 +295,7 @@ async fn exact_term_rows(
             Some(file.meta_ref().index_file_size()),
             file.num_rows(),
             column_id,
-            terms.tokenizer.as_deref(),
+            terms.function.as_ref(),
             &terms.clauses,
             &terms.negatives,
         )
@@ -1220,13 +1221,12 @@ pub(crate) struct AggrFilters {
 
 /// `matches_term(lower(column), term)` filters on one column: the rows
 /// holding a term of every clause and none of `negatives`. At least one
-/// clause, so NULL text never matches. With a `tokenizer`, the filters are
-/// calls of its phrase function on a column indexed with that tokenizer
-/// instead.
+/// clause, so NULL text never matches. With a token `function`, the filters
+/// are its calls on a column indexed with its tokenizer instead.
 #[derive(Debug, Default, PartialEq)]
 struct TermFormula {
     column: String,
-    tokenizer: Option<String>,
+    function: Option<TokenFunction>,
     /// Each clause is a disjunction of terms.
     clauses: Vec<Vec<String>>,
     negatives: Vec<String>,
@@ -1236,8 +1236,8 @@ impl TermFormula {
     fn push(&mut self, clause: TermClause<'_>) -> Option<()> {
         if self.column.is_empty() {
             self.column = clause.column.to_string();
-            self.tokenizer = clause.tokenizer;
-        } else if self.column != clause.column || self.tokenizer != clause.tokenizer {
+            self.function = clause.function;
+        } else if self.column != clause.column || self.function != clause.function {
             return None;
         }
         let terms = clause.terms.into_iter().map(str::to_string);
@@ -1262,7 +1262,7 @@ impl TermFormula {
         (options.enable
             && options.backend != FulltextBackend::Bloom
             && !options.case_sensitive
-            && options.tokenizer == self.tokenizer
+            && options.tokenizer.as_deref() == self.function.as_ref().map(|f| f.tokenizer.as_str())
             && (options.positions || !self.has_phrase()))
         .then_some(self)
     }
@@ -1271,13 +1271,13 @@ impl TermFormula {
     /// the postings of a tokenizer may keep the rows of every token of a
     /// phrase.
     fn pruning_overreads(&self) -> bool {
-        self.tokenizer.is_some() || !self.negatives.is_empty() || self.has_phrase()
+        self.function.is_some() || !self.negatives.is_empty() || self.has_phrase()
     }
 
     /// Whether a term is a phrase that only `matches_term` postings with
     /// positions decide. The postings of a tokenizer always record positions.
     fn has_phrase(&self) -> bool {
-        self.tokenizer.is_none()
+        self.function.is_none()
             && self
                 .clauses
                 .iter()
@@ -1290,7 +1290,7 @@ impl TermFormula {
 /// A disjunction of term calls on one column, or its negation.
 struct TermClause<'a> {
     negated: bool,
-    tokenizer: Option<String>,
+    function: Option<TokenFunction>,
     column: &'a str,
     terms: Vec<&'a str>,
 }
@@ -1306,26 +1306,26 @@ fn term_clause(expr: &Expr) -> Option<TermClause<'_>> {
     };
     let calls = datafusion_expr::utils::split_binary(expr, Operator::Or);
     let mut column = None;
-    let mut tokenizer = None;
+    let mut function = None;
     let mut terms = Vec::with_capacity(calls.len());
     for (i, call) in calls.into_iter().enumerate() {
-        let (name, term, call_tokenizer) = match term_call(call) {
+        let (name, term, call_function) = match term_call(call) {
             Some((name, term)) => (name, term, None),
             None => {
-                let (name, term, tokenizer) = phrase_call(call)?;
-                (name, term, Some(tokenizer))
+                let (name, term, function) = phrase_call(call)?;
+                (name, term, Some(function))
             }
         };
-        if column.is_some_and(|column| column != name) || (i > 0 && tokenizer != call_tokenizer) {
+        if column.is_some_and(|column| column != name) || (i > 0 && function != call_function) {
             return None;
         }
         column = Some(name);
-        tokenizer = call_tokenizer;
+        function = call_function;
         terms.push(term);
     }
     Some(TermClause {
         negated,
-        tokenizer,
+        function,
         column: column?,
         terms,
     })
@@ -1366,11 +1366,11 @@ fn term_call(expr: &Expr) -> Option<(&str, &str)> {
     .then_some((column.name.as_str(), term.as_str()))
 }
 
-/// Parses a call `phrase_function(column, 'phrase')` of a registered phrase
-/// function (`common_base::tokenizer`), returning the column, the phrase and
-/// the function's tokenizer. Whether the column is indexed with that
-/// tokenizer is checked by [`TermFormula::checked`].
-fn phrase_call(expr: &Expr) -> Option<(&str, &str, String)> {
+/// Parses a call `token_function(column, 'literal')` of a registered token
+/// function (`common_base::tokenizer`), returning the column, the literal and
+/// the function. Whether the column is indexed with its tokenizer is checked
+/// by [`TermFormula::checked`].
+fn phrase_call(expr: &Expr) -> Option<(&str, &str, TokenFunction)> {
     let Expr::ScalarFunction(func) = expr else {
         return None;
     };
@@ -1389,8 +1389,8 @@ fn phrase_call(expr: &Expr) -> Option<(&str, &str, String)> {
     if column.name.is_empty() {
         return None;
     }
-    let tokenizer = common_base::tokenizer::phrase_function_tokenizer(func.name())?;
-    Some((column.name.as_str(), phrase.as_str(), tokenizer))
+    let function = common_base::tokenizer::token_function(func.name())?;
+    Some((column.name.as_str(), phrase.as_str(), function))
 }
 
 impl AggrFilters {
@@ -2390,7 +2390,7 @@ mod tests {
         let terms = |clauses: &[&[&str]], negatives: &[&str]| {
             Some(Some(TermFormula {
                 column: "k0".to_string(),
-                tokenizer: None,
+                function: None,
                 clauses: clauses
                     .iter()
                     .map(|clause| clause.iter().map(|s| s.to_string()).collect())

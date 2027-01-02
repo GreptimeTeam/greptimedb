@@ -15,9 +15,10 @@
 //! Tokenizers that plugins register for the native full-text index.
 //!
 //! A column with `tokenizer = '<name>'` is indexed with the registered
-//! tokenizer, and a phrase function registered for that name is decided from
-//! the index. The index, the query-side tokenization of the phrase, and the
-//! row-by-row evaluation must all see the same tokens, so a registered name
+//! tokenizer, and a token function (phrase or prefix) registered for that name
+//! is decided from the index. The index, the query-side tokenization of the
+//! literal, and the row-by-row evaluation must all see the same tokens, so a
+//! registered name
 //! must keep its tokenization forever: a change needs a new name, which also
 //! gives the index a new blob key.
 //!
@@ -38,11 +39,26 @@ pub trait Tokenizer: Send + Sync {
 
 pub type TokenizerRef = Arc<dyn Tokenizer>;
 
+/// How a token function matches its literal against the tokens of a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TokenMatch {
+    /// The tokens of the literal occur in the text as consecutive tokens.
+    Phrase,
+    /// A token of the text starts with the literal, compared as given.
+    Prefix,
+}
+
+/// A function decided from the postings of a registered tokenizer.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TokenFunction {
+    pub tokenizer: String,
+    pub kind: TokenMatch,
+}
+
 #[derive(Default)]
 struct Registry {
     tokenizers: HashMap<String, TokenizerRef>,
-    /// Phrase function name to the name of its tokenizer.
-    phrase_functions: HashMap<String, String>,
+    token_functions: HashMap<String, TokenFunction>,
 }
 
 static REGISTRY: LazyLock<RwLock<Registry>> = LazyLock::new(Default::default);
@@ -69,31 +85,34 @@ pub fn tokenizer(name: &str) -> Option<TokenizerRef> {
     REGISTRY.read().unwrap().tokenizers.get(name).cloned()
 }
 
-/// Records that the function `function` matches phrases with the tokenizer
-/// `tokenizer`, so the planner and the index can decide its calls. Returns
+/// Records that the function `function` matches the tokens of `tokenizer` as
+/// `kind` says, so the planner and the index can decide its calls. Returns
 /// false, leaving the registry unchanged, if the function is taken or the
-/// tokenizer is not registered. Plugins register phrase functions through
-/// `common_function::scalars::token_phrase::register_phrase_function`, which
-/// also registers the function that evaluates the calls.
-pub fn register_phrase_function(function: &str, tokenizer: &str) -> bool {
+/// tokenizer is not registered. Plugins register token functions through
+/// `common_function::scalars::token_phrase`, which also registers the function
+/// that evaluates the calls.
+pub fn register_token_function(function: &str, tokenizer: &str, kind: TokenMatch) -> bool {
     let mut registry = REGISTRY.write().unwrap();
-    if registry.phrase_functions.contains_key(function)
+    if registry.token_functions.contains_key(function)
         || !registry.tokenizers.contains_key(tokenizer)
     {
         return false;
     }
-    registry
-        .phrase_functions
-        .insert(function.to_string(), tokenizer.to_string());
+    registry.token_functions.insert(
+        function.to_string(),
+        TokenFunction {
+            tokenizer: tokenizer.to_string(),
+            kind,
+        },
+    );
     true
 }
 
-/// Returns the tokenizer name of the phrase function `function`.
-pub fn phrase_function_tokenizer(function: &str) -> Option<String> {
+pub fn token_function(function: &str) -> Option<TokenFunction> {
     REGISTRY
         .read()
         .unwrap()
-        .phrase_functions
+        .token_functions
         .get(function)
         .cloned()
 }
@@ -230,22 +249,28 @@ mod tests {
             Arc::new(EmptyTerm)
         ));
 
-        assert!(!register_phrase_function(
+        assert!(!register_token_function(
             "registry_test_phrase",
-            "registry_test_missing"
+            "registry_test_missing",
+            TokenMatch::Phrase
         ));
-        assert!(phrase_function_tokenizer("registry_test_phrase").is_none());
-        assert!(register_phrase_function(
+        assert!(token_function("registry_test_phrase").is_none());
+        assert!(register_token_function(
             "registry_test_phrase",
-            "registry_test_v1"
+            "registry_test_v1",
+            TokenMatch::Phrase
         ));
-        assert!(!register_phrase_function(
+        assert!(!register_token_function(
             "registry_test_phrase",
-            "registry_test_v1"
+            "registry_test_v1",
+            TokenMatch::Prefix
         ));
         assert_eq!(
-            phrase_function_tokenizer("registry_test_phrase").as_deref(),
-            Some("registry_test_v1")
+            token_function("registry_test_phrase"),
+            Some(TokenFunction {
+                tokenizer: "registry_test_v1".to_string(),
+                kind: TokenMatch::Phrase,
+            })
         );
     }
 }

@@ -25,7 +25,9 @@ use common_base::term_token::{
     extract_like_probes, extract_regex_probes, extract_term_probes, has_whole_edge_tokens,
     is_token_before_cjk_bigrams, tokenize,
 };
-use common_base::tokenizer::{Tokenizer, tokenizer as registered_tokenizer};
+use common_base::tokenizer::{
+    TokenFunction, TokenMatch, Tokenizer, tokenizer as registered_tokenizer,
+};
 use common_telemetry::{tracing, warn};
 use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::{FulltextBackend, FulltextOptions};
@@ -58,7 +60,7 @@ use crate::metrics::INDEX_APPLY_ELAPSED;
 use crate::sst::file::{FileMeta, IndexType, RegionIndexId};
 use crate::sst::index::column::fulltext_target_options;
 use crate::sst::index::fulltext_index::applier::builder::{
-    FulltextRequest, OrBranchLeaf, TokenPhrase,
+    FulltextRequest, OrBranchLeaf, TokenQuery,
 };
 use crate::sst::index::fulltext_index::{
     FULLTEXT_NATIVE_VERSION, INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_BLOOM_V2,
@@ -507,9 +509,9 @@ impl FulltextIndexApplier {
     }
 
     /// Narrows `output` by the target's postings of `tokenizer`, to rows that
-    /// may hold a phrase of every disjunction. A phrase the postings can't
+    /// may match a call of every disjunction. A phrase the postings can't
     /// check by position prunes to the rows with all its tokens, and a
-    /// disjunction with a phrase they can't look up is left out. Returns
+    /// disjunction with a call they can't decide is left out. Returns
     /// `false` without pruning when the tokenizer is not registered, the SST
     /// has no blob of it for the target, or no disjunction is left.
     #[allow(clippy::too_many_arguments)]
@@ -520,7 +522,7 @@ impl FulltextIndexApplier {
         file_rows: usize,
         target: &IndexTarget,
         tokenizer: &str,
-        phrases: &[Vec<TokenPhrase>],
+        phrases: &[Vec<TokenQuery>],
         output: &mut [(usize, Vec<Range<usize>>)],
         metrics: Option<&mut FulltextIndexApplyMetrics>,
     ) -> Result<bool> {
@@ -556,29 +558,30 @@ impl FulltextIndexApplier {
         Ok(true)
     }
 
-    /// Returns the rows holding a phrase of every disjunction of `phrases`,
-    /// or `None` if none of them can be decided. A disjunction with a phrase
+    /// Returns the rows matching a call of every disjunction of `phrases`,
+    /// or `None` if none of them can be decided. A disjunction with a call
     /// the postings can't decide is left out, since rows outside a decided
     /// disjunction can't match.
     async fn tokenizer_phrase_rows(
         source: &impl RangeReader,
         file_rows: usize,
         tokenizer: &dyn Tokenizer,
-        phrases: &[Vec<TokenPhrase>],
+        phrases: &[Vec<TokenQuery>],
     ) -> IndexResult<Option<RoaringBitmap>> {
         let reader = NativeIndexReader::open(source, file_rows).await?;
         let mut rows: Option<RoaringBitmap> = None;
         'disjunctions: for disjunction in phrases {
             let mut found = RoaringBitmap::new();
-            for phrase in disjunction {
-                let tokens = tokenizer.tokens(&phrase.phrase);
-                let terms: Vec<&str> = tokens.iter().map(AsRef::as_ref).collect();
-                // The phrase function is still evaluated on the selected
-                // rows, so a superset only prunes less.
-                let Some(phrase_rows) = reader.token_phrase(&terms, phrase.slop).await? else {
+            for call in disjunction {
+                // The function is still evaluated on the selected rows, so a
+                // superset only prunes less.
+                let Some(call_rows) =
+                    token_query_rows(&reader, tokenizer, call.kind, &call.literal, call.slop)
+                        .await?
+                else {
                     continue 'disjunctions;
                 };
-                found |= phrase_rows.into_rows();
+                found |= call_rows.into_rows();
             }
             let found = match rows.take() {
                 Some(rows) => rows & found,
@@ -596,9 +599,9 @@ impl FulltextIndexApplier {
     /// Returns the rows of the file whose lowered text holds a term of every
     /// clause and no negative term. Each term is a lowercase native token or
     /// a phrase. Returns `None` when the file's postings can't prove
-    /// them, including a phrase in a file without positions. With a
-    /// `tokenizer`, each term is a phrase of a phrase function, decided by the
-    /// postings of that tokenizer.
+    /// them, including a phrase in a file without positions. With a token
+    /// `function`, each term is its literal, decided by the postings of its
+    /// tokenizer.
     #[allow(clippy::too_many_arguments)]
     pub async fn exact_term_rows(
         &self,
@@ -606,17 +609,20 @@ impl FulltextIndexApplier {
         file_size_hint: Option<u64>,
         file_rows: usize,
         column_id: ColumnId,
-        tokenizer: Option<&str>,
+        function: Option<&TokenFunction>,
         clauses: &[Vec<String>],
         negatives: &[String],
     ) -> Result<Option<RoaringBitmap>> {
         let target = IndexTarget::ColumnId(column_id);
-        let (blob_type, tokens_of) = match tokenizer {
-            Some(name) => {
-                let Some(tokens_of) = registered_tokenizer(name) else {
+        let (blob_type, tokens_of) = match function {
+            Some(function) => {
+                let Some(tokens_of) = registered_tokenizer(&function.tokenizer) else {
                     return Ok(None);
                 };
-                (native_tokenizer_blob_type(name), Some(tokens_of))
+                (
+                    native_tokenizer_blob_type(&function.tokenizer),
+                    Some((tokens_of, function.kind)),
+                )
             }
             None => (INDEX_BLOB_TYPE_NATIVE.to_string(), None),
         };
@@ -626,9 +632,10 @@ impl FulltextIndexApplier {
         else {
             return Ok(None);
         };
-        match Self::native_term_rows(&source, file_rows, tokens_of.as_deref(), clauses, negatives)
-            .await
-        {
+        let tokens_of = tokens_of
+            .as_ref()
+            .map(|(tokenizer, kind)| (tokenizer.as_ref(), *kind));
+        match Self::native_term_rows(&source, file_rows, tokens_of, clauses, negatives).await {
             Ok(rows) => Ok(rows),
             Err(err) if is_invalid_native_index(&err) => {
                 warn!(err; "Ignore the invalid native fulltext index of {target:?} in {file_id}");
@@ -641,13 +648,18 @@ impl FulltextIndexApplier {
     async fn native_term_rows(
         source: &impl RangeReader,
         file_rows: usize,
-        tokenizer: Option<&dyn Tokenizer>,
+        tokenizer: Option<(&dyn Tokenizer, TokenMatch)>,
         clauses: &[Vec<String>],
         negatives: &[String],
     ) -> IndexResult<Option<RoaringBitmap>> {
         let reader = NativeIndexReader::open(source, file_rows).await?;
         let term_rows = async |term: &str| match tokenizer {
-            Some(tokenizer) => Self::exact_phrase_rows(&reader, tokenizer, term).await,
+            Some((tokenizer, kind)) => Ok(
+                match token_query_rows(&reader, tokenizer, kind, term, 0).await? {
+                    Some(PhraseRows::Exact(rows)) => Some(rows),
+                    Some(PhraseRows::Superset(_)) | None => None,
+                },
+            ),
             None => Self::term_rows(&reader, term).await,
         };
         // A case-sensitive file holds the original tokens; `lower(column)`
@@ -711,21 +723,6 @@ impl FulltextIndexApplier {
         } else {
             reader.phrase(term).await
         }
-    }
-
-    /// Returns exactly the rows holding the tokens of `phrase`, or `None` if
-    /// the postings only bound them.
-    async fn exact_phrase_rows<R: RangeReader>(
-        reader: &NativeIndexReader<'_, R>,
-        tokenizer: &dyn Tokenizer,
-        phrase: &str,
-    ) -> IndexResult<Option<RoaringBitmap>> {
-        let tokens = tokenizer.tokens(phrase);
-        let terms: Vec<&str> = tokens.iter().map(AsRef::as_ref).collect();
-        Ok(match reader.token_phrase(&terms, 0).await? {
-            Some(PhraseRows::Exact(rows)) => Some(rows),
-            Some(PhraseRows::Superset(_)) | None => None,
-        })
     }
 
     /// Opens the target's blob of `blob_type`, through the page cache when one
@@ -1213,6 +1210,32 @@ impl IndexSource {
             .with_file_size_hint(file_size_hint);
 
         Ok(reader)
+    }
+}
+
+/// A prefix of more terms is left to the scan, as reading the postings of
+/// that many terms may cost more than the rows they rule out.
+const MAX_PREFIX_TERMS: usize = 4096;
+
+/// Returns the rows matching a call of a token function of `kind` with
+/// `literal`, or `None` if the postings of its tokenizer can't bound them.
+async fn token_query_rows<R: RangeReader>(
+    reader: &NativeIndexReader<'_, R>,
+    tokenizer: &dyn Tokenizer,
+    kind: TokenMatch,
+    literal: &str,
+    slop: u32,
+) -> IndexResult<Option<PhraseRows>> {
+    match kind {
+        TokenMatch::Phrase => {
+            let tokens = tokenizer.tokens(literal);
+            let terms: Vec<&str> = tokens.iter().map(AsRef::as_ref).collect();
+            reader.token_phrase(&terms, slop).await
+        }
+        TokenMatch::Prefix => Ok(reader
+            .prefix(literal.as_bytes(), MAX_PREFIX_TERMS)
+            .await?
+            .map(PhraseRows::Exact)),
     }
 }
 
@@ -2525,8 +2548,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_tokenizer_term_rows_only_prove_exact_phrases() {
-        let phrase_rows = async |texts: &[String], phrase: &str| {
+    async fn test_tokenizer_term_rows_only_prove_exact_calls() {
+        let call_rows = async |texts: &[String], kind: TokenMatch, literal: &str| {
             let mut writer =
                 NativeIndexWriter::with_tokenizer(Arc::new(LowercaseAlnum), MAX_TERM_BUDGET);
             for text in texts {
@@ -2536,8 +2559,8 @@ mod tests {
             FulltextIndexApplier::native_term_rows(
                 &blob,
                 texts.len(),
-                Some(&LowercaseAlnum),
-                &[vec![phrase.to_string()]],
+                Some((&LowercaseAlnum, kind)),
+                &[vec![literal.to_string()]],
                 &[],
             )
             .await
@@ -2548,11 +2571,25 @@ mod tests {
             "Connection, RESET!".to_string(),
             "reset connection".to_string(),
         ];
-        assert_eq!(phrase_rows(&texts, "connection reset").await, Some(vec![0]));
+        let phrase = TokenMatch::Phrase;
+        assert_eq!(
+            call_rows(&texts, phrase, "connection reset").await,
+            Some(vec![0])
+        );
         // Past the position walk budget the postings only bound the rows,
         // which must not be counted as matches.
         texts.extend((0..300).map(|i| format!("connection x{i}")));
         texts.extend((0..300).map(|i| format!("reset y{i}")));
-        assert_eq!(phrase_rows(&texts, "connection reset").await, None);
+        assert_eq!(call_rows(&texts, phrase, "connection reset").await, None);
+
+        let prefix = TokenMatch::Prefix;
+        // `y29` and `y290` to `y299`.
+        let expected = std::iter::once(302 + 29)
+            .chain(302 + 290..302 + 300)
+            .collect();
+        assert_eq!(call_rows(&texts, prefix, "y29").await, Some(expected));
+        // More terms than the limit are left to the scan.
+        texts.extend((0..=MAX_PREFIX_TERMS).map(|i| format!("t{i}")));
+        assert_eq!(call_rows(&texts, prefix, "t").await, None);
     }
 }

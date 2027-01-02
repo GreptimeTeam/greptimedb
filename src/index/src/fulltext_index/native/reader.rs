@@ -384,6 +384,56 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         Ok(rows)
     }
 
+    /// Returns the rows that contain a term starting with `prefix`, or `None`
+    /// if the segments hold more than `max_terms` such terms together, or one
+    /// of them holds NUL and may be a pair key. Terms that fail [`is_indexed_term`](super::is_indexed_term)
+    /// are never found.
+    pub async fn prefix(&self, prefix: &[u8], max_terms: usize) -> Result<Option<RoaringBitmap>> {
+        let mut rows = RoaringBitmap::new();
+        let mut terms = 0usize;
+        for directory in &self.directories {
+            let mut direct = Vec::new();
+            let mut blocks = Vec::new();
+            let mut stream = directory.range().ge(prefix).into_stream();
+            while let Some((key, address)) = stream.next() {
+                let past = !key.starts_with(prefix);
+                if address & DIRECT == 0 {
+                    // A block is keyed by its last term, so the first block
+                    // past the prefix may still hold terms with it.
+                    blocks.push(address);
+                } else if !past {
+                    if key.contains(&0) {
+                        return Ok(None);
+                    }
+                    direct.push(address);
+                }
+                if past || direct.len() > max_terms {
+                    break;
+                }
+            }
+            terms += direct.len();
+            if terms > max_terms {
+                return Ok(None);
+            }
+            for address in direct {
+                let frame = self.read_frame(address).await?;
+                rows |= RoaringBitmap::deserialize_from(frame.as_ref()).context(IoSnafu)?;
+            }
+            for address in blocks {
+                if !self
+                    .prefix_in_block(address, prefix, max_terms, &mut terms, &mut rows)
+                    .await?
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        if rows.max().is_some_and(|row| row >= self.rows) {
+            return Err(invalid("row id out of range"));
+        }
+        Ok(Some(rows))
+    }
+
     /// Returns the rows that contain `phrase`, or `None` if the blob can't tell
     /// them apart from rows that only contain its words, or only by checking
     /// more positions than scanning those rows would take.
@@ -799,6 +849,69 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             }
         }
         Ok(None)
+    }
+
+    /// Adds to `rows` the rows of the terms in the block at `header` that
+    /// start with `prefix`, counting them in `terms`. Returns false, with
+    /// `rows` partly updated, once `terms` exceeds `max_terms` or such a term
+    /// holds NUL.
+    async fn prefix_in_block(
+        &self,
+        header: u64,
+        prefix: &[u8],
+        max_terms: usize,
+        terms: &mut usize,
+        rows: &mut RoaringBitmap,
+    ) -> Result<bool> {
+        let header = self.read_frame(header).await?;
+        let mut header = header.as_ref();
+        let postings_address = read_u64(&mut header)?;
+        if self.positions.is_some() {
+            read_u64(&mut header)?;
+        }
+        let keys = decompress(header)?;
+        let mut keys = keys.as_slice();
+        let mut key = Vec::new();
+        let mut start = 0usize;
+        let mut postings = None;
+        while !keys.is_empty() {
+            let shared = read_varint(&mut keys)? as usize;
+            let suffix = read_varint(&mut keys)? as usize;
+            if shared > key.len() {
+                return Err(invalid("shared prefix longer than the previous key"));
+            }
+            key.truncate(shared);
+            key.extend_from_slice(take(&mut keys, suffix)?);
+            let range = advance(&mut start, read_varint(&mut keys)?)?;
+            if self.positions.is_some() {
+                read_varint(&mut keys)?;
+            }
+            if !key.starts_with(prefix) {
+                if key.as_slice() > prefix {
+                    break;
+                }
+                continue;
+            }
+            *terms += 1;
+            if *terms > max_terms || key.contains(&0) {
+                return Ok(false);
+            }
+            if postings.is_none() {
+                postings = Some(decompress(&self.read_frame(postings_address).await?)?);
+            }
+            let mut deltas = postings
+                .as_deref()
+                .and_then(|postings| postings.get(range))
+                .ok_or_else(|| invalid("postings out of range"))?;
+            let mut row = 0u32;
+            while !deltas.is_empty() {
+                row = row
+                    .checked_add(read_varint(&mut deltas)?)
+                    .ok_or_else(|| invalid("row id overflows"))?;
+                rows.insert(row);
+            }
+        }
+        Ok(true)
     }
 
     /// Reads and verifies a frame, returning its content.

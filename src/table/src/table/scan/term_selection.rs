@@ -55,8 +55,7 @@ impl TermSelectionRule {
                 let Expr::ScalarFunction(func) = expr else {
                     continue;
                 };
-                let phrase =
-                    common_base::tokenizer::phrase_function_tokenizer(func.name()).is_some();
+                let phrase = common_base::tokenizer::token_function(func.name()).is_some();
                 let column = match (func.name(), func.args.first()) {
                     (_, Some(Expr::Column(column))) if phrase => column,
                     ("matches_term", Some(Expr::ScalarFunction(lower))) => {
