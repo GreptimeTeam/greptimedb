@@ -17,12 +17,13 @@ use std::sync::Arc;
 
 use ahash::{HashMap, HashMapExt};
 use api::v1::helper::time_index_column_schema;
-use api::v1::{ColumnDataType, Row, RowInsertRequest, Rows, Value};
+use api::v1::{ColumnDataType, Row, RowInsertRequest};
 use common_time::timestamp::TimeUnit;
 use pipeline::{
     ContextOpt, ContextReq, DispatchedTo, GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME, Pipeline,
     PipelineContext, PipelineDefinition, PipelineProcessOutput, SchemaInfo, TransformedOutput,
-    TransformerMode, identity_pipeline, unwrap_or_continue_if_err,
+    TransformerMode, identity_pipeline, project_rows_to_populated_columns,
+    unwrap_or_continue_if_err,
 };
 use session::context::{Channel, QueryContextRef};
 use snafu::ResultExt;
@@ -139,6 +140,7 @@ async fn run_custom_pipeline(
         }
     };
 
+    let base_column_count = schema_info.schema.len();
     let table = handler.get_table(&table_name, query_ctx).await?;
     schema_info.set_table(table);
     let needs_json_settings = matches!(
@@ -210,27 +212,19 @@ async fn run_custom_pipeline(
     let mut results = ContextReq::default();
 
     // Process transformed outputs. Rows are grouped by context first, then table suffix.
-    let column_count = schema_info.schema.len();
     let column_schemas = schema_info.column_schemas()?;
     for (opt, rows_by_suffix) in transformed_map {
-        let row_requests = rows_by_suffix.into_iter().map(|(table_suffix, mut rows)| {
-            let table_name = table_suffix_to_table_name(&table_name, &table_suffix);
-
-            // Pad rows to match final schema size (schema may have evolved during processing)
-            for row in &mut rows {
-                row.values.resize(column_count, Value { value_data: None });
-            }
-
-            RowInsertRequest {
-                rows: Some(Rows {
-                    rows,
-                    schema: column_schemas.clone(),
-                }),
-                table_name,
-            }
-        });
-
-        results.add_rows(opt, row_requests);
+        for (table_suffix, rows) in rows_by_suffix {
+            let rows = project_rows_to_populated_columns(&column_schemas, rows, base_column_count)
+                .context(PipelineSnafu)?;
+            results.add_row(
+                &opt,
+                RowInsertRequest {
+                    rows: Some(rows),
+                    table_name: table_suffix_to_table_name(&table_name, &table_suffix),
+                },
+            );
+        }
     }
 
     // if current pipeline contains dispatcher and has several rules, we may

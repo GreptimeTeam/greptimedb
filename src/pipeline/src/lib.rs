@@ -23,6 +23,7 @@ mod tablesuffix;
 pub use etl::ctx_req::{ContextOpt, ContextReq};
 pub use etl::processor::Processor;
 pub use etl::transform::GreptimeTransformer;
+pub use etl::transform::transformer::greptime::project_rows_to_populated_columns;
 pub use etl::transform::transformer::greptime::{GreptimePipelineParams, SchemaInfo};
 pub use etl::transform::transformer::identity_pipeline;
 pub use etl::{
