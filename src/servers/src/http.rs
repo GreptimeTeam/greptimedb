@@ -1215,10 +1215,22 @@ impl HttpServer {
             .route("/", routing::get(elasticsearch::handle_get_version))
             // Return fake response for Elasticsearch license request.
             .route("/_license", routing::get(elasticsearch::handle_get_license))
-            .route("/_bulk", routing::post(elasticsearch::handle_bulk_api))
+            .route(
+                "/_bulk",
+                routing::post(elasticsearch::handle_bulk_api).put(elasticsearch::handle_bulk_api),
+            )
             .route(
                 "/{index}/_bulk",
-                routing::post(elasticsearch::handle_bulk_api_with_index),
+                routing::post(elasticsearch::handle_bulk_api_with_index)
+                    .put(elasticsearch::handle_bulk_api_with_index),
+            )
+            .route(
+                "/_refresh",
+                routing::get(elasticsearch::handle_refresh).post(elasticsearch::handle_refresh),
+            )
+            .route(
+                "/{index}/_refresh",
+                routing::get(elasticsearch::handle_refresh).post(elasticsearch::handle_refresh),
             )
             // Return fake response for Elasticsearch ilm request.
             .route(
@@ -1229,14 +1241,40 @@ impl HttpServer {
                     axum::Json(serde_json::json!({})),
                 )),
             )
-            // Return fake response for Elasticsearch index template request.
             .route(
-                "/_index_template/{*path}",
-                routing::any((
-                    HttpStatusCode::OK,
-                    elasticsearch::elasticsearch_headers(),
-                    axum::Json(serde_json::json!({})),
-                )),
+                "/_index_template",
+                routing::get(elasticsearch::handle_get_index_templates),
+            )
+            .route(
+                "/_index_template/{name}",
+                routing::put(elasticsearch::handle_put_index_template)
+                    .post(elasticsearch::handle_put_index_template)
+                    .get(elasticsearch::handle_get_index_template)
+                    .head(elasticsearch::handle_head_index_template)
+                    .delete(elasticsearch::handle_delete_index_template),
+            )
+            .route(
+                "/_template",
+                routing::get(elasticsearch::handle_get_legacy_templates),
+            )
+            .route(
+                "/_template/{name}",
+                routing::put(elasticsearch::handle_put_legacy_template)
+                    .post(elasticsearch::handle_put_legacy_template)
+                    .get(elasticsearch::handle_get_legacy_template)
+                    .head(elasticsearch::handle_head_legacy_template)
+                    .delete(elasticsearch::handle_delete_legacy_template),
+            )
+            .route(
+                "/_data_stream/{name}",
+                routing::get(elasticsearch::handle_get_data_stream)
+                    .put(elasticsearch::handle_put_data_stream),
+            )
+            .route(
+                "/{index}",
+                routing::put(elasticsearch::handle_put_index)
+                    .get(elasticsearch::handle_get_index)
+                    .head(elasticsearch::handle_head_index),
             )
             // Return fake response for Elasticsearch ingest pipeline request.
             // See: https://www.elastic.co/guide/en/elasticsearch/reference/8.8/put-pipeline-api.html.
@@ -1276,6 +1314,7 @@ impl HttpServer {
                     axum::Json(serde_json::json!({})),
                 )),
             )
+            .fallback(elasticsearch::handle_unknown_request)
             .layer(middleware::from_fn_with_state(
                 memory_limiter,
                 memory_limit::decoded_body_accounting_middleware,

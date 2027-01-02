@@ -48,6 +48,38 @@ use serde_json::Value;
 use session::context::{QueryContext, QueryContextRef};
 use table::metadata::TableInfoRef;
 
+/// What a stored Elasticsearch metadata document is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElasticsearchMetadataKind {
+    /// A composable index template (`_index_template`).
+    IndexTemplate,
+    /// A legacy index template (`_template`).
+    LegacyTemplate,
+    /// The mappings given when an index was created (`PUT /<index>`).
+    Index,
+    /// A data stream created with `PUT /_data_stream/<name>` or by its first write.
+    DataStream,
+}
+
+impl ElasticsearchMetadataKind {
+    /// The value stored in the `kind` column. Persisted: do not change.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::IndexTemplate => "index_template",
+            Self::LegacyTemplate => "template",
+            Self::Index => "index",
+            Self::DataStream => "data_stream",
+        }
+    }
+}
+
+fn elasticsearch_metadata_not_supported<T>() -> Result<T> {
+    crate::error::NotSupportedSnafu {
+        feat: "Elasticsearch metadata",
+    }
+    .fail()
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DashboardDefinition {
     pub name: String,
@@ -297,6 +329,42 @@ pub trait PipelineHandler {
 
     //// Build a pipeline from a string.
     fn build_pipeline(&self, pipeline: &str) -> Result<Pipeline>;
+
+    /// Stores an Elasticsearch metadata document, replacing the stored one with the same
+    /// kind, database and name.
+    async fn put_elasticsearch_metadata(
+        &self,
+        _kind: ElasticsearchMetadataKind,
+        _db: &str,
+        _name: &str,
+        _body: &str,
+        _query_ctx: QueryContextRef,
+    ) -> Result<()> {
+        elasticsearch_metadata_not_supported()
+    }
+
+    /// Returns the `(name, body)` of the stored documents of a kind in a database, or only
+    /// the one with `name`.
+    async fn list_elasticsearch_metadata(
+        &self,
+        _kind: ElasticsearchMetadataKind,
+        _db: &str,
+        _name: Option<&str>,
+        _query_ctx: QueryContextRef,
+    ) -> Result<Vec<(String, String)>> {
+        elasticsearch_metadata_not_supported()
+    }
+
+    /// Deletes a stored document. Returns whether it existed.
+    async fn delete_elasticsearch_metadata(
+        &self,
+        _kind: ElasticsearchMetadataKind,
+        _db: &str,
+        _name: &str,
+        _query_ctx: QueryContextRef,
+    ) -> Result<bool> {
+        elasticsearch_metadata_not_supported()
+    }
 
     /// Get a original pipeline by name.
     async fn get_pipeline_str(

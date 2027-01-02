@@ -25,6 +25,7 @@ use api::v1::Row;
 use common_time::timestamp::TimeUnit;
 use itertools::Itertools;
 use processor::{Processor, Processors};
+use session::context::Channel;
 use snafu::{OptionExt, ResultExt, ensure};
 use transform::Transforms;
 use vrl::core::Value as VrlValue;
@@ -38,7 +39,7 @@ use crate::error::{
 };
 use crate::etl::processor::ProcessorKind;
 use crate::etl::transform::transformer::greptime::{
-    RowWithTableSuffix, values_to_row, values_to_rows,
+    RowWithTableSuffix, flatten_object_checked, values_to_row, values_to_rows,
 };
 use crate::tablesuffix::TableSuffixTemplate;
 use crate::{
@@ -355,6 +356,19 @@ impl Pipeline {
                 )?
             }
             TransformerMode::AutoTransform(ts_name, time_unit) => {
+                if flattens_remaining_fields(pipeline_ctx) {
+                    let max_nested_levels = pipeline_ctx.pipeline_param.max_nested_levels();
+                    // SAFETY: `val` was wrapped into an array above.
+                    for element in val.as_array_mut().unwrap().iter_mut() {
+                        if element.is_object() {
+                            *element = flatten_object_checked(
+                                std::mem::replace(element, VrlValue::Null),
+                                max_nested_levels,
+                                true,
+                            )?;
+                        }
+                    }
+                }
                 let def = crate::PipelineDefinition::GreptimeIdentityPipeline(Some(
                     IdentityTimeIndex::Epoch(ts_name.clone(), *time_unit, false),
                 ));
@@ -453,6 +467,16 @@ fn transform_array_elements_by_ctx(
                 ContextOpt::from_pipeline_map_to_opt(&mut value),
                 skip_error
             );
+            if flattens_remaining_fields(pipeline_ctx) {
+                value = unwrap_or_continue_if_err!(
+                    flatten_object_checked(
+                        value,
+                        pipeline_ctx.pipeline_param.max_nested_levels(),
+                        true
+                    ),
+                    skip_error
+                );
+            }
             let row = unwrap_or_continue_if_err!(
                 values_to_row(schema_info, value, pipeline_ctx, Some(values), false,)
                     .map_err(Box::new)
@@ -467,6 +491,13 @@ fn transform_array_elements_by_ctx(
     }
 
     Ok(rows_by_context)
+}
+
+/// Elasticsearch addresses object fields by their dotted leaf paths, so documents from
+/// `_bulk` store the fields that no transform consumed flattened, as the identity pipeline
+/// stores them.
+fn flattens_remaining_fields(pipeline_ctx: &PipelineContext<'_>) -> bool {
+    pipeline_ctx.channel == Channel::Elasticsearch
 }
 
 pub(crate) fn find_key_index(intermediate_keys: &[String], key: &str, kind: &str) -> Result<usize> {

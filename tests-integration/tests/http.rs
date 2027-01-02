@@ -289,6 +289,11 @@ macro_rules! http_tests {
                 test_elasticsearch_logs_with_new_field,
                 test_elasticsearch_custom_time_index,
                 test_elasticsearch_pipeline_version,
+                test_elasticsearch_ids,
+                test_elasticsearch_v2_pipeline_flatten,
+                test_elasticsearch_index_templates,
+                test_elasticsearch_bulk_failures,
+                test_elasticsearch_client_compat,
                 test_splunk_logs,
                 test_splunk_raw,
                 test_log_query,
@@ -21548,10 +21553,11 @@ pub async fn test_elasticsearch_logs_with_new_field(store_type: StorageType) {
     assert_eq!(StatusCode::OK, res.status());
     let response: Value = serde_json::from_str(&res.text().await).unwrap();
     assert_eq!(response["errors"], json!(false));
-    assert_eq!(
-        response["items"],
-        json!(vec![json!({"create": {"status": 201}}); 4])
-    );
+    for item in response["items"].as_array().unwrap() {
+        assert_eq!(item["create"]["_index"], json!("es_new_field"), "{item}");
+        assert_eq!(item["create"]["status"], json!(201), "{item}");
+    }
+    assert_eq!(response["items"].as_array().unwrap().len(), 4);
 
     let expected = r#"[["1",null],["2",null],[null,"3"],["4",null]]"#;
     validate_data(
@@ -21604,9 +21610,12 @@ pub async fn test_elasticsearch_custom_time_index(store_type: StorageType) {
     )
     .await;
 
-    // A table created without the parameter keeps `greptime_timestamp` as its time index
-    // and `@timestamp` as a string; writing to it with the parameter must report the failure.
+    // A table created from a document without `@timestamp` keeps `greptime_timestamp` as
+    // its time index, and a later `@timestamp` becomes a string column; writing to it with
+    // the parameter must report the failure.
     let old = r#"
+        {"create":{"_index":"es_ingest_time"}}
+        {"msg":"first"}
         {"create":{"_index":"es_ingest_time"}}
         {"@timestamp":"2001-09-09T01:46:40.000Z","msg":"old"}
     "#;
@@ -21868,6 +21877,1146 @@ transform:
         "[[\"alice\"]]",
     )
     .await;
+
+    guard.remove_all().await;
+}
+
+pub async fn test_elasticsearch_ids(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let (app, mut guard) =
+        setup_test_http_app_with_frontend(store_type, "test_elasticsearch_ids").await;
+
+    let client = TestClient::new(app).await;
+    let bulk = |body: &'static str| {
+        send_req(
+            &client,
+            vec![(
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/json"),
+            )],
+            "/v1/elasticsearch/_bulk",
+            body.as_bytes().to_vec(),
+            false,
+        )
+    };
+
+    // The table is created without an `_id` column; the next request adds it.
+    let res = bulk(
+        r#"
+        {"create":{"_index":"es_ids"}}
+        {"msg":"a"}
+    "#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, res.status());
+
+    let res = bulk(
+        r#"
+        {"index":{"_index":"es_ids","_id":"1"}}
+        {"msg":"b"}
+        {"create":{"_index":"es_ids","_id":"1"}}
+        {"msg":"c"}
+        {"index":{"_index":"es_ids","_id":"9"}}
+        {"_id":"x","msg":"d"}
+    "#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, res.status());
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(true));
+    for (i, action) in [(0, "index"), (1, "create")] {
+        let item = &response["items"][i][action];
+        assert_eq!(item["_index"], json!("es_ids"), "{item}");
+        assert_eq!(item["_id"], json!("1"), "{item}");
+        assert_eq!(item["status"], json!(201), "{item}");
+    }
+    assert_eq!(response["items"][2]["index"]["status"], json!(400));
+    assert_eq!(
+        response["items"][2]["index"]["error"]["type"],
+        json!("document_parsing_exception")
+    );
+
+    // Writes append: the second `1` does not replace the first, and the rejected document
+    // is not stored.
+    validate_data(
+        "test_elasticsearch_ids",
+        &client,
+        "select \"_id\", msg from es_ids order by msg;",
+        r#"[[null,"a"],["1","b"],["1","c"]]"#,
+    )
+    .await;
+
+    guard.remove_all().await;
+}
+
+pub async fn test_elasticsearch_v2_pipeline_flatten(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let (app, mut guard) =
+        setup_test_http_app_with_frontend(store_type, "test_elasticsearch_v2_pipeline_flatten")
+            .await;
+
+    let client = TestClient::new(app).await;
+
+    let date = r#"
+version: 2
+processors:
+  - date:
+      field: "@timestamp"
+      formats:
+        - "%Y-%m-%dT%H:%M:%S%.fZ"
+"#;
+    let with_transform = format!(
+        r#"{date}transform:
+  - field: "@timestamp"
+    type: time, ms
+    index: timestamp
+"#
+    );
+    for (name, pipeline) in [("es_v2", with_transform.as_str()), ("es_auto", date)] {
+        let res = client
+            .post(&format!("/v1/pipelines/{name}"))
+            .header("Content-Type", "application/x-yaml")
+            .body(pipeline.to_string())
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{name}");
+    }
+
+    for name in ["es_v2", "es_auto"] {
+        let body = format!(
+            "{{\"create\":{{\"_index\":\"{name}\",\"_id\":\"1\"}}}}\n{{\"@timestamp\":\"2024-01-01T00:00:00.000Z\",\"host\":{{\"name\":\"web-1\"}},\"msg\":\"hi\"}}\n"
+        );
+        let res = send_req(
+            &client,
+            vec![(
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/json"),
+            )],
+            &format!("/v1/elasticsearch/_bulk?pipeline_name={name}"),
+            body.into_bytes(),
+            false,
+        )
+        .await;
+        assert_eq!(StatusCode::OK, res.status(), "{name}");
+        let response: Value = serde_json::from_str(&res.text().await).unwrap();
+        assert_eq!(response["errors"], json!(false), "{response}");
+    }
+
+    validate_data(
+        "test_elasticsearch_v2_pipeline_flatten",
+        &client,
+        "select \"@timestamp\", \"host.name\", msg, \"_id\" from es_v2;",
+        r#"[[1704067200000,"web-1","hi","1"]]"#,
+    )
+    .await;
+    validate_data(
+        "test_elasticsearch_auto_transform_flatten",
+        &client,
+        "select to_unixtime(\"@timestamp\"), \"host.name\", msg, \"_id\" from es_auto;",
+        r#"[[1704067200,"web-1","hi","1"]]"#,
+    )
+    .await;
+
+    guard.remove_all().await;
+}
+
+pub async fn test_elasticsearch_bulk_failures(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let (app, mut guard) =
+        setup_test_http_app_with_frontend(store_type, "test_elasticsearch_bulk_failures").await;
+
+    let client = TestClient::new(app).await;
+    let bulk = |path: &'static str, pipeline_params: Option<&'static str>, body: &'static str| {
+        let mut req = client
+            .post(&format!("/v1/elasticsearch/_bulk{path}"))
+            .header("content-type", "application/json");
+        if let Some(params) = pipeline_params {
+            req = req.header("x-greptime-pipeline-params", params);
+        }
+        req.body(body).send()
+    };
+    let sql = |sql: &'static str| client.get(&format!("/v1/sql?sql={sql}")).send();
+    let items = |response: &Value| {
+        response["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                let (action, body) = item.as_object().unwrap().iter().next().unwrap();
+                (
+                    action.clone(),
+                    body["status"].as_u64().unwrap(),
+                    body["error"]["type"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let item =
+        |action: &str, status: u64, error: &str| (action.to_string(), status, error.to_string());
+
+    // An index that cannot be a table name fails alone; the other documents are written.
+    let res = bulk(
+        "",
+        None,
+        r#"
+        {"create":{"_index":".hidden"}}
+        {"msg":"a"}
+        {"create":{"_index":"logs*"}}
+        {"msg":"a"}
+        {"create":{"_index":"1logs"}}
+        {"msg":"a"}
+        {"create":{"_index":"Es_Bulk_Upper"}}
+        {"msg":"a"}
+        {"create":{"_index":"es_bulk_ok"}}
+        {"msg":"b"}
+    "#,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(true));
+    assert_eq!(
+        items(&response),
+        vec![
+            item("create", 400, "invalid_index_name_exception"),
+            item("create", 400, "invalid_index_name_exception"),
+            item("create", 400, "invalid_index_name_exception"),
+            // Uppercase names stay accepted, as before.
+            item("create", 201, ""),
+            item("create", 201, ""),
+        ]
+    );
+    // `PUT /<index>` applies the same rule.
+    for index in [".hidden", "logs%2A", "1logs"] {
+        let res = client
+            .put(&format!("/v1/elasticsearch/{index}"))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{index}");
+    }
+
+    // Values are coerced to the types of existing columns; a value that does not fit
+    // fails its document, and so does a field set twice through dotted and nested keys.
+    assert_eq!(
+        sql("create table es_bulk_types (greptime_timestamp timestamp(9) time index, val double, cnt int, f float)")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let res = bulk(
+        "",
+        None,
+        r#"
+        {"index":{"_index":"es_bulk_types","_id":"1"}}
+        {"val":1,"cnt":5}
+        {"index":{"_index":"es_bulk_types","_id":"2"}}
+        {"val":"abc","cnt":6}
+        {"index":{"_index":"es_bulk_types","_id":"3"}}
+        {"val":2.5,"cnt":"7"}
+        {"index":{"_index":"es_bulk_types","_id":"4"}}
+        {"val":3,"cnt":4294967296}
+        {"index":{"_index":"es_bulk_types","_id":"5"}}
+        {"f":1e40}
+        {"index":{"_index":"es_bulk_types","_id":"6"}}
+        {"val":"1e999"}
+        {"create":{"_index":"es_bulk_ok"}}
+        {"host":{"name":"a"},"host.name":"b"}
+        {"create":{"_index":"es_bulk_ok"}}
+        {"msg":"c"}
+    "#,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(
+        items(&response),
+        vec![
+            item("index", 201, ""),
+            item("index", 400, "document_parsing_exception"),
+            item("index", 201, ""),
+            item("index", 400, "document_parsing_exception"),
+            item("index", 400, "document_parsing_exception"),
+            item("index", 400, "document_parsing_exception"),
+            item("create", 400, "illegal_argument_exception"),
+            item("create", 201, ""),
+        ]
+    );
+    // `_id` values are strings: an existing numeric `_id` column fails the document instead
+    // of turning "001" and "1" into the same number.
+    assert_eq!(
+        sql("create table es_bulk_num_id (greptime_timestamp timestamp(9) time index, \"_id\" bigint)")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let res = bulk(
+        "",
+        None,
+        r#"
+        {"index":{"_index":"es_bulk_num_id","_id":"001"}}
+        {"msg":"x"}
+        {"create":{"_index":"es_bulk_ok"}}
+        {"msg":"c2"}
+    "#,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(
+        items(&response),
+        vec![
+            item("index", 400, "document_parsing_exception"),
+            item("create", 201, ""),
+        ]
+    );
+    validate_data(
+        "test_elasticsearch_bulk_failures_num_id",
+        &client,
+        "select count(*) from es_bulk_num_id;",
+        "[[0]]",
+    )
+    .await;
+    validate_data(
+        "test_elasticsearch_bulk_failures_types",
+        &client,
+        "select \"_id\", val, cnt from es_bulk_types order by \"_id\";",
+        r#"[["1",1.0,5],["3",2.5,7]]"#,
+    )
+    .await;
+    validate_data(
+        "test_elasticsearch_bulk_failures_ok",
+        &client,
+        "select msg from es_bulk_ok order by msg;",
+        r#"[["b"],["c"],["c2"]]"#,
+    )
+    .await;
+
+    // Each table and option group is written on its own: a table whose write fails
+    // fails its documents only.
+    assert_eq!(
+        sql("create table es_bulk_not_null (greptime_timestamp timestamp(9) time index, req string not null)")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let res = bulk(
+        "",
+        None,
+        r#"
+        {"create":{"_index":"es_bulk_not_null"}}
+        {"other":"x"}
+        {"create":{"_index":"es_bulk_not_null"}}
+        {"req":"ok","other":"z"}
+        {"create":{"_index":"es_bulk_ok"}}
+        {"msg":"d"}
+        {"create":{"_index":"es_bulk_ok"}}
+        {"msg":"e","greptime_ttl":"7d"}
+    "#,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    let statuses = items(&response);
+    assert_ne!(statuses[0].1, 201, "{response}");
+    // A document that leaves out a `NOT NULL` column is written apart from one that has
+    // it, so the valid document is written.
+    assert_eq!(statuses[1], item("create", 201, ""), "{response}");
+    assert_eq!(
+        &statuses[2..],
+        &[item("create", 201, ""), item("create", 201, "")]
+    );
+    validate_data(
+        "test_elasticsearch_bulk_failures_groups",
+        &client,
+        "select msg from es_bulk_ok order by msg;",
+        r#"[["b"],["c"],["c2"],["d"],["e"]]"#,
+    )
+    .await;
+    validate_data(
+        "test_elasticsearch_bulk_failures_not_null",
+        &client,
+        "select count(*) from es_bulk_not_null;",
+        "[[1]]",
+    )
+    .await;
+
+    // Leaving out a column with a default writes the default, in either order of documents
+    // and alone, also for `NOT NULL` columns.
+    let res = sql("create table es_bulk_default (greptime_timestamp timestamp(9) time index, msg string, origin string default 'sdk', sev string not null default 'info')").await;
+    assert_eq!(res.status(), StatusCode::OK, "{}", res.text().await);
+    for body in [
+        r#"
+        {"create":{"_index":"es_bulk_default"}}
+        {"msg":"a"}
+        {"create":{"_index":"es_bulk_default"}}
+        {"msg":"b","origin":"agent","sev":"warn"}
+    "#,
+        r#"
+        {"create":{"_index":"es_bulk_default"}}
+        {"msg":"c","origin":"agent","sev":"warn"}
+        {"create":{"_index":"es_bulk_default"}}
+        {"msg":"d"}
+    "#,
+        r#"
+        {"create":{"_index":"es_bulk_default"}}
+        {"msg":"e"}
+    "#,
+    ] {
+        let res = bulk("", None, body).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let response: Value = serde_json::from_str(&res.text().await).unwrap();
+        assert_eq!(response["errors"], json!(false), "{response}");
+    }
+    validate_data(
+        "test_elasticsearch_bulk_failures_default",
+        &client,
+        "select msg, origin, sev from es_bulk_default order by msg;",
+        r#"[["a","sdk","info"],["b","agent","warn"],["c","agent","warn"],["d","sdk","info"],["e","sdk","info"]]"#,
+    )
+    .await;
+
+    // Documents that leave out different defaulted columns keep their order, so a
+    // last-row table keeps the last document of each row.
+    let res = sql(r#"create table es_bulk_order ("@timestamp" timestamp(3) time index, msg string, origin string default 'sdk')"#).await;
+    assert_eq!(res.status(), StatusCode::OK, "{}", res.text().await);
+    let res = bulk(
+        "",
+        None,
+        r#"
+        {"index":{"_index":"es_bulk_order"}}
+        {"@timestamp":1704067200000,"msg":"a1"}
+        {"index":{"_index":"es_bulk_order"}}
+        {"@timestamp":1704067200000,"msg":"b1","origin":"agent"}
+        {"index":{"_index":"es_bulk_order"}}
+        {"@timestamp":1704067201000,"msg":"b2","origin":"agent"}
+        {"index":{"_index":"es_bulk_order"}}
+        {"@timestamp":1704067201000,"msg":"a2"}
+    "#,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(false), "{response}");
+    validate_data(
+        "test_elasticsearch_bulk_failures_order",
+        &client,
+        r#"select msg, origin from es_bulk_order order by "@timestamp";"#,
+        r#"[["b1","agent"],["a2","sdk"]]"#,
+    )
+    .await;
+
+    // A document with other options in between does not let a later one jump ahead.
+    let res = bulk(
+        "",
+        None,
+        r#"
+        {"index":{"_index":"es_bulk_order"}}
+        {"@timestamp":1704067202000,"msg":"a1"}
+        {"index":{"_index":"es_bulk_order"}}
+        {"@timestamp":1704067202000,"msg":"b","greptime_auto_create_table":"true"}
+        {"index":{"_index":"es_bulk_order"}}
+        {"@timestamp":1704067202000,"msg":"a2"}
+    "#,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(false), "{response}");
+    validate_data(
+        "test_elasticsearch_bulk_failures_order_options",
+        &client,
+        r#"select msg from es_bulk_order where "@timestamp" = 1704067202000;"#,
+        r#"[["a2"]]"#,
+    )
+    .await;
+
+    // Same-shaped documents around another batch get their own results: the first finds
+    // no table, the second creates it, the third writes to it.
+    let res = bulk(
+        "",
+        None,
+        r#"
+        {"create":{"_index":"es_bulk_split"}}
+        {"msg":"x","greptime_auto_create_table":"false"}
+        {"create":{"_index":"es_bulk_split"}}
+        {"msg":"y"}
+        {"create":{"_index":"es_bulk_split"}}
+        {"msg":"z","greptime_auto_create_table":"false"}
+    "#,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    let split = items(&response);
+    assert!(split[0].1 >= 400 && !split[0].2.is_empty(), "{response}");
+    assert_eq!((split[1].1, split[2].1), (201, 201), "{response}");
+    validate_data(
+        "test_elasticsearch_bulk_failures_split",
+        &client,
+        "select msg from es_bulk_split order by msg;",
+        r#"[["y"],["z"]]"#,
+    )
+    .await;
+
+    // A request none of whose documents was written answers with the failure's status.
+    let res = bulk(
+        "",
+        None,
+        r#"
+        {"create":{"_index":"es_bulk_not_null"}}
+        {"other":"y"}
+    "#,
+    )
+    .await;
+    let status = res.status().as_u16();
+    assert_ne!(status, 200);
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(items(&response)[0].1, status as u64);
+
+    // An action without a document fails the request before anything is written.
+    for body in [
+        "{\"create\":{\"_index\":\"es_bulk_dangling\"}}\n",
+        "{\"create\":{\"_index\":\"es_bulk_dangling\"}}\n{\"msg\":\"a\"}\n{\"create\":{\"_index\":\"es_bulk_dangling\"}}\n",
+    ] {
+        let res = bulk("", None, body).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
+    let res = client
+        .head("/v1/elasticsearch/es_bulk_dangling")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // A document the pipeline drops is a `noop`, like Elasticsearch's `drop` processor;
+    // one it fails to process is a failed item even with `skip_error`.
+    let pipeline = r#"
+processors:
+  - filter:
+      field: level
+      targets:
+        - debug
+  - date:
+      field: time
+      formats:
+        - "%Y-%m-%dT%H:%M:%SZ"
+transform:
+  - field: level
+    type: string
+  - field: time
+    type: time
+    index: timestamp
+"#;
+    let res = client
+        .post("/v1/pipelines/es_bulk_drop")
+        .header("content-type", "application/x-yaml")
+        .body(pipeline)
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = bulk(
+        "?pipeline_name=es_bulk_drop",
+        Some("skip_error=true"),
+        r#"
+        {"create":{"_index":"es_bulk_pipeline"}}
+        {"level":"debug","time":"2024-01-01T00:00:00Z"}
+        {"create":{"_index":"es_bulk_pipeline"}}
+        {"level":"info","time":"not a date"}
+        {"create":{"_index":"es_bulk_pipeline"}}
+        {"level":"info","time":"2024-01-01T00:00:01Z"}
+    "#,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(true));
+    assert_eq!(
+        response["items"][0],
+        json!({"create": {
+            "_index": "es_bulk_pipeline",
+            "_version": -1,
+            "result": "noop",
+            "_shards": {"total": 0, "successful": 0, "failed": 0},
+            "status": 200,
+        }})
+    );
+    assert_eq!(items(&response)[1].1, 400, "{response}");
+    assert_eq!(items(&response)[2], item("create", 201, ""));
+    validate_data(
+        "test_elasticsearch_bulk_failures_pipeline",
+        &client,
+        "select level, time from es_bulk_pipeline;",
+        r#"[["info",1704067201000000000]]"#,
+    )
+    .await;
+
+    guard.remove_all().await;
+}
+
+pub async fn test_elasticsearch_client_compat(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let (app, mut guard) =
+        setup_test_http_app_with_frontend(store_type, "test_elasticsearch_client_compat").await;
+
+    let client = TestClient::new(app).await;
+
+    // `PUT` works like `POST` for `_bulk`, and the items carry what the Java clients
+    // require of a written document. The 7.x client asks for 7 compatible responses and
+    // then needs `_type`.
+    let res = client
+        .put("/v1/elasticsearch/es_compat/_bulk")
+        .header("content-type", "application/json")
+        .header(
+            "accept",
+            "application/vnd.elasticsearch+json;compatible-with=7",
+        )
+        .body(
+            "{\"index\":{\"_id\":\"1\"}}\n{\"@timestamp\":\"2024-01-01T00:00:00.123Z\",\"msg\":\"a\"}\n\
+             {\"index\":{\"_id\":\"2\"}}\n{\"@timestamp\":1704067201000,\"msg\":\"b\"}\n\
+             {\"index\":{\"_id\":\"3\"}}\n{\"@timestamp\":\"2024-01-01\",\"msg\":\"c\"}\n\
+             {\"index\":{\"_id\":\"4\"}}\n{\"@timestamp\":\"yesterday\",\"msg\":\"d\"}\n",
+        )
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(
+        response["items"][0],
+        json!({"index": {
+            "_index": "es_compat",
+            "_type": "_doc",
+            "_id": "1",
+            "_version": 1,
+            "result": "created",
+            "_shards": {"total": 1, "successful": 1, "failed": 0},
+            "_seq_no": 0,
+            "_primary_term": 1,
+            "status": 201,
+        }})
+    );
+    // A new table takes `@timestamp` as its time index; a document whose `@timestamp` is
+    // not a date fails alone.
+    assert_eq!(
+        response["items"][3]["index"]["status"],
+        json!(400),
+        "{response}"
+    );
+    validate_data(
+        "test_elasticsearch_client_compat_time_index",
+        &client,
+        "select \"@timestamp\", msg from es_compat order by msg;",
+        r#"[[1704067200123,"a"],[1704067201000,"b"],[1704067200000,"c"]]"#,
+    )
+    .await;
+    let res = client
+        .get("/v1/sql?sql=show create table es_compat")
+        .send()
+        .await;
+    let body = res.text().await;
+    assert!(body.contains(r#"TIME INDEX (\"@timestamp\")"#), "{body}");
+
+    // A table whose time index is already `@timestamp` reads it at the column's precision;
+    // numbers are epoch milliseconds.
+    for (table, precision, expected) in [
+        (
+            "es_compat_us",
+            6,
+            r#"[[1767225600123456,"iso"],[1767225600123000,"millis"]]"#,
+        ),
+        (
+            "es_compat_ns",
+            9,
+            r#"[[1767225600123456789,"iso"],[1767225600123000000,"millis"]]"#,
+        ),
+    ] {
+        let res = client
+            .get(&format!(
+                "/v1/sql?sql=create table {table} (\"@timestamp\" timestamp({precision}) time index, msg string)"
+            ))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = client
+            .post(&format!("/v1/elasticsearch/{table}/_bulk"))
+            .header("content-type", "application/json")
+            .body(
+                "{\"index\":{}}\n{\"@timestamp\":\"2026-01-01T00:00:00.123456789Z\",\"msg\":\"iso\"}\n\
+                 {\"index\":{}}\n{\"@timestamp\":1767225600123,\"msg\":\"millis\"}\n",
+            )
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let response: Value = serde_json::from_str(&res.text().await).unwrap();
+        assert_eq!(response["errors"], json!(false), "{response}");
+        validate_data(
+            table,
+            &client,
+            &format!("select \"@timestamp\", msg from {table} order by msg;"),
+            expected,
+        )
+        .await;
+    }
+
+    for path in ["/_refresh", "/es_compat/_refresh"] {
+        for res in [
+            client.get(&format!("/v1/elasticsearch{path}")).send().await,
+            client
+                .post(&format!("/v1/elasticsearch{path}"))
+                .send()
+                .await,
+        ] {
+            assert_eq!(res.status(), StatusCode::OK, "{path}");
+            let body: Value = serde_json::from_str(&res.text().await).unwrap();
+            assert_eq!(body["_shards"]["failed"], json!(0), "{path}");
+        }
+    }
+
+    // Paths without a handler answer like Elasticsearch, with its product header.
+    let res = client
+        .get("/v1/elasticsearch/_nosuchpath/foo/bar")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        res.headers().get("x-elastic-product").unwrap(),
+        "Elasticsearch"
+    );
+    let body: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(
+        body,
+        json!({"error": "no handler found for uri [/_nosuchpath/foo/bar] and method [GET]"})
+    );
+
+    guard.remove_all().await;
+}
+
+pub async fn test_elasticsearch_index_templates(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let (app, mut guard) =
+        setup_test_http_app_with_frontend(store_type, "test_elasticsearch_index_templates").await;
+
+    let client = TestClient::new(app).await;
+    let put = |path: &str, body: Value| {
+        client
+            .put(&format!("/v1/elasticsearch{path}"))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+    };
+    let get = |path: &str| client.get(&format!("/v1/elasticsearch{path}")).send();
+    let head = |path: &str| client.head(&format!("/v1/elasticsearch{path}")).send();
+    let delete = |path: &str| client.delete(&format!("/v1/elasticsearch{path}")).send();
+    let json_body = |res: TestResponse| async move {
+        serde_json::from_str::<Value>(&res.text().await).unwrap()
+    };
+
+    // Composable index templates: the check-then-install sequence of Beats.
+    assert_eq!(head("/_index_template/es_tpl").await.status(), 404);
+    let first = json!({"index_patterns": ["es_tpl*"], "priority": 1});
+    assert_eq!(put("/_index_template/es_tpl", first).await.status(), 200);
+    let template = json!({
+        "index_patterns": ["es_tpl*"],
+        "priority": 10,
+        "data_stream": {},
+        "template": {"mappings": {
+            "dynamic_templates": [
+                {"strings_as_keyword": {"match_mapping_type": "string", "unmatch": "raw*", "mapping": {"type": "keyword"}}}
+            ],
+            "properties": {
+                "message": {"type": "match_only_text"},
+                "host": {"properties": {"name": {"type": "keyword"}}},
+                "raw_text": {"type": "text"}
+            }
+        }}
+    });
+    let res = put("/_index_template/es_tpl", template.clone()).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(json_body(res).await, json!({"acknowledged": true}));
+    assert_eq!(head("/_index_template/es_tpl").await.status(), 200);
+    // A second PUT replaces the template.
+    let expected = json!({"index_templates": [{"name": "es_tpl", "index_template": template}]});
+    assert_eq!(
+        json_body(get("/_index_template/es_tpl").await).await,
+        expected
+    );
+    assert_eq!(
+        json_body(get("/_index_template/es_t*").await).await,
+        expected
+    );
+    assert_eq!(json_body(get("/_index_template").await).await, expected);
+    assert_eq!(get("/_index_template/missing").await.status(), 404);
+    assert_eq!(
+        put("/_index_template/bad", json!({"priority": 1}))
+            .await
+            .status(),
+        400
+    );
+    // Names starting with `_` are rejected, so `_simulate` is not stored as a template.
+    let res = client
+        .post("/v1/elasticsearch/_index_template/_simulate")
+        .header("content-type", "application/json")
+        .body(json!({"index_patterns": ["x*"]}).to_string())
+        .send()
+        .await;
+    assert_eq!(res.status(), 400);
+    assert_eq!(
+        json_body(res).await["error"]["type"],
+        json!("invalid_index_template_exception")
+    );
+    assert_eq!(head("/_index_template/_simulate").await.status(), 404);
+    // Another template with the same priority and an overlapping pattern is rejected;
+    // a different priority or a disjoint pattern is not.
+    let res = put(
+        "/_index_template/es_tpl_overlap",
+        json!({"index_patterns": ["es_tpl_a*"], "priority": 10}),
+    )
+    .await;
+    assert_eq!(res.status(), 400);
+    assert_eq!(
+        json_body(res).await["error"]["reason"],
+        json!(
+            "index template [es_tpl_overlap] has index patterns [es_tpl_a*] matching patterns from existing templates [es_tpl] with patterns (es_tpl => [es_tpl*]) that have the same priority [10], multiple index templates may not match during index creation, please use a different priority"
+        )
+    );
+    assert_eq!(
+        put(
+            "/_index_template/es_tpl_overlap",
+            json!({"index_patterns": ["es_tpl_a*"], "priority": 11}),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        delete("/_index_template/es_tpl_overlap").await.status(),
+        200
+    );
+
+    // Legacy templates: the check-then-install sequence of Logstash.
+    assert_eq!(head("/_template/es_legacy").await.status(), 404);
+    let legacy = json!({
+        "index_patterns": ["es_legacy*"],
+        "order": 1,
+        "mappings": {"properties": {"msg": {"type": "text"}}}
+    });
+    assert_eq!(
+        put("/_template/es_legacy", legacy.clone()).await.status(),
+        200
+    );
+    assert_eq!(head("/_template/es_legacy").await.status(), 200);
+    assert_eq!(
+        json_body(get("/_template/es_legacy").await).await,
+        json!({"es_legacy": legacy})
+    );
+    let res = get("/_template/missing").await;
+    assert_eq!(res.status(), 404);
+    assert_eq!(json_body(res).await, json!({}));
+
+    // Data streams need a matching template with `data_stream`.
+    assert_eq!(get("/_data_stream/es_tpl_ds").await.status(), 404);
+    assert_eq!(
+        put("/_data_stream/es_tpl_ds", json!({})).await.status(),
+        200
+    );
+    let res = get("/_data_stream/es_tpl_ds").await;
+    assert_eq!(res.status(), 200);
+    let stream = &json_body(res).await["data_streams"][0];
+    assert_eq!(stream["name"], json!("es_tpl_ds"));
+    assert_eq!(stream["template"], json!("es_tpl"));
+    assert_eq!(
+        put("/_data_stream/es_tpl_ds", json!({})).await.status(),
+        400
+    );
+    assert_eq!(put("/_data_stream/other_ds", json!({})).await.status(), 400);
+
+    // Index creation stores the mappings for the table the first write creates.
+    let index = json!({"mappings": {"properties": {"note": {"type": "text"}}}});
+    let res = put("/es_idx", index.clone()).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        json_body(res).await,
+        json!({"acknowledged": true, "shards_acknowledged": true, "index": "es_idx"})
+    );
+    assert_eq!(head("/es_idx").await.status(), 200);
+    assert_eq!(
+        json_body(get("/es_idx").await).await,
+        json!({"es_idx": {"aliases": {}, "mappings": index["mappings"], "settings": {}}})
+    );
+    assert_eq!(put("/es_idx", json!({})).await.status(), 400);
+    assert_eq!(head("/es_missing").await.status(), 404);
+    assert_eq!(get("/es_missing").await.status(), 404);
+
+    let res = send_req(
+        &client,
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )],
+        "/v1/elasticsearch/_bulk",
+        r#"
+        {"create":{"_index":"es_tpl_ds"}}
+        {"message":"hello world","host":{"name":"h1"},"tag":"t","raw_text":"r","raw_line":"l","count":1}
+        {"create":{"_index":"es_legacy_1"}}
+        {"msg":"m","other":"o"}
+        {"create":{"_index":"es_idx"}}
+        {"note":"n","plain":"p"}
+        "#
+        .as_bytes()
+        .to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(json_body(res).await["errors"], json!(false));
+
+    async fn column_index(client: &TestClient, table: &str, column: &str) -> &'static str {
+        let res = client
+            .get(&format!("/v1/sql?sql=show create table {table}"))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&res.text().await).unwrap();
+        let sql = body["output"][0]["records"]["rows"][0][1].as_str().unwrap();
+        let line = sql
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("\"{column}\"")))
+            .unwrap_or_else(|| panic!("no column {column} in {sql}"));
+        match (
+            line.contains("FULLTEXT INDEX"),
+            line.contains("SKIPPING INDEX"),
+        ) {
+            (true, false) => "fulltext",
+            (false, true) => "skipping",
+            (false, false) => "none",
+            _ => panic!("both indexes on {line}"),
+        }
+    }
+    for (table, column, expected) in [
+        ("es_tpl_ds", "message", "fulltext"),
+        ("es_tpl_ds", "host.name", "skipping"),
+        // Explicit properties win over dynamic templates.
+        ("es_tpl_ds", "raw_text", "fulltext"),
+        // Strings left to the dynamic template.
+        ("es_tpl_ds", "tag", "skipping"),
+        ("es_tpl_ds", "raw_line", "none"),
+        ("es_legacy_1", "msg", "fulltext"),
+        ("es_legacy_1", "other", "none"),
+        ("es_idx", "note", "fulltext"),
+        ("es_idx", "plain", "none"),
+    ] {
+        assert_eq!(
+            column_index(&client, table, column).await,
+            expected,
+            "{table}.{column}"
+        );
+    }
+    assert_eq!(get("/_data_stream/es_tpl_ds").await.status(), 200);
+    // A write that creates the table of a data stream template makes it a data stream;
+    // a plain table is not one.
+    let res = send_req(
+        &client,
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )],
+        "/v1/elasticsearch/_bulk",
+        r#"
+        {"create":{"_index":"es_tpl_auto"}}
+        {"message":"auto"}
+        "#
+        .as_bytes()
+        .to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(json_body(res).await["errors"], json!(false));
+    assert_eq!(get("/_data_stream/es_tpl_auto").await.status(), 200);
+    assert_eq!(get("/_data_stream/es_idx").await.status(), 404);
+
+    // Dropping the table of an index drops the index: it no longer exists and can be
+    // created again.
+    assert_eq!(head("/es_idx").await.status(), 200);
+    let res = client.get("/v1/sql?sql=drop table es_idx").send().await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(head("/es_idx").await.status(), 404);
+    assert_eq!(get("/es_idx").await.status(), 404);
+    let recreated = json!({"mappings": {"properties": {"plain": {"type": "keyword"}}}});
+    assert_eq!(put("/es_idx", recreated.clone()).await.status(), 200);
+    assert_eq!(head("/es_idx").await.status(), 200);
+    assert_eq!(
+        json_body(get("/es_idx").await).await["es_idx"]["mappings"],
+        recreated["mappings"]
+    );
+
+    // Templates belong to the database they were put in.
+    let res = client
+        .get("/v1/sql?sql=create database es_other")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        get("/_index_template/es_tpl?db=es_other").await.status(),
+        404
+    );
+    let res = send_req(
+        &client,
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )],
+        "/v1/elasticsearch/_bulk?db=es_other",
+        r#"
+        {"create":{"_index":"es_tpl_other"}}
+        {"message":"hello"}
+        "#
+        .as_bytes()
+        .to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(json_body(res).await["errors"], json!(false));
+    assert_eq!(
+        column_index(&client, "es_other.es_tpl_other", "message").await,
+        "none"
+    );
+
+    // One row per template: the replaced version is gone.
+    validate_data(
+        "test_elasticsearch_index_templates",
+        &client,
+        "select kind, db, name from greptime_private.elasticsearch_metadata order by kind, name;",
+        r#"[["data_stream","public","es_tpl_auto"],["data_stream","public","es_tpl_ds"],["index","public","es_idx"],["index_template","public","es_tpl"],["template","public","es_legacy"]]"#,
+    )
+    .await;
+
+    // A table created again by a write, without a new `PUT /<index>`, does not take the
+    // mappings of the dropped one.
+    let bulk = |body: &'static str| {
+        client
+            .post("/v1/elasticsearch/_bulk")
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+    };
+    let gen_index = json!({"mappings": {"properties": {"future": {"type": "keyword"}}}});
+    assert_eq!(put("/es_gen", gen_index.clone()).await.status(), 200);
+    let res = bulk("{\"create\":{\"_index\":\"es_gen\"}}\n{\"msg\":\"a\"}\n").await;
+    assert_eq!(json_body(res).await["errors"], json!(false));
+    assert_eq!(
+        json_body(get("/es_gen").await).await["es_gen"]["mappings"],
+        gen_index["mappings"]
+    );
+    let res = client.get("/v1/sql?sql=drop table es_gen").send().await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = bulk("{\"create\":{\"_index\":\"es_gen\"}}\n{\"msg\":\"b\"}\n").await;
+    assert_eq!(json_body(res).await["errors"], json!(false));
+    let res = bulk("{\"create\":{\"_index\":\"es_gen\"}}\n{\"future\":\"f\"}\n").await;
+    assert_eq!(json_body(res).await["errors"], json!(false));
+    assert_eq!(column_index(&client, "es_gen", "future").await, "none");
+    assert_eq!(
+        json_body(get("/es_gen").await).await["es_gen"]["mappings"],
+        json!({})
+    );
+
+    // A data stream created by `PUT /_data_stream` is bound to the table its first write
+    // creates, even after its template is gone; dropping the table drops the stream.
+    let bulk_one = |index: &'static str| {
+        client
+            .post("/v1/elasticsearch/_bulk")
+            .header("content-type", "application/json")
+            .body(format!(
+                "{{\"create\":{{\"_index\":\"{index}\"}}}}\n{{\"msg\":\"m\"}}\n"
+            ))
+            .send()
+    };
+    let ds_template =
+        |pattern: &str| json!({"index_patterns": [pattern], "priority": 50, "data_stream": {}});
+    assert_eq!(
+        put("/_index_template/es_ds2", ds_template("es_ds2*"))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(put("/_data_stream/es_ds2-a", json!({})).await.status(), 200);
+    assert_eq!(delete("/_index_template/es_ds2").await.status(), 200);
+    assert_eq!(
+        json_body(bulk_one("es_ds2-a").await).await["errors"],
+        json!(false)
+    );
+    assert_eq!(get("/_data_stream/es_ds2-a").await.status(), 200);
+    let res = client
+        .get("/v1/sql?sql=drop table \"es_ds2-a\"")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(get("/_data_stream/es_ds2-a").await.status(), 404);
+    assert_eq!(head("/es_ds2-a").await.status(), 404);
+    assert_eq!(put("/es_ds2-a", json!({})).await.status(), 200);
+
+    // An index created by `PUT /<index>` stays a plain index when a data stream template
+    // matching it is added before the first write.
+    let plain = json!({"mappings": {"properties": {"msg": {"type": "text"}}}});
+    assert_eq!(put("/es_ds3-a", plain.clone()).await.status(), 200);
+    assert_eq!(
+        put("/_index_template/es_ds3", ds_template("es_ds3*"))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        json_body(bulk_one("es_ds3-a").await).await["errors"],
+        json!(false)
+    );
+    assert_eq!(get("/_data_stream/es_ds3-a").await.status(), 404);
+    assert_eq!(
+        json_body(get("/es_ds3-a").await).await["es_ds3-a"]["mappings"],
+        plain["mappings"]
+    );
+    assert_eq!(
+        column_index(&client, "\"es_ds3-a\"", "msg").await,
+        "fulltext"
+    );
+
+    // The key that binds a stored index to its table is reserved.
+    assert_eq!(
+        put("/es_reserved", json!({"greptime_table_id": 1}))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(head("/es_reserved").await.status(), 404);
+
+    // Plain indices and data streams share names.
+    let res = client
+        .get("/v1/sql?sql=create table es_tpl_plain (ts timestamp time index)")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        put("/_data_stream/es_tpl_plain", json!({})).await.status(),
+        400
+    );
+    assert_eq!(
+        put("/_data_stream/es_tpl_pending", json!({}))
+            .await
+            .status(),
+        200
+    );
+    let res = put("/es_tpl_pending", json!({})).await;
+    assert_eq!(res.status(), 400);
+    assert_eq!(
+        json_body(res).await["error"]["type"],
+        json!("resource_already_exists_exception")
+    );
+
+    let res = delete("/_index_template/es_tpl").await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(head("/_index_template/es_tpl").await.status(), 404);
+    assert_eq!(delete("/_index_template/es_tpl").await.status(), 404);
+    assert_eq!(delete("/_template/es_legacy").await.status(), 200);
+    assert_eq!(get("/_template").await.status(), 200);
+    assert_eq!(json_body(get("/_template").await).await, json!({}));
 
     guard.remove_all().await;
 }

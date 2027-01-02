@@ -28,7 +28,7 @@ use servers_api::error::{
     AuthSnafu, Error as ServerError, ExecuteGrpcRequestSnafu, PipelineSnafu, Result as ServerResult,
 };
 use servers_api::interceptor::{LogIngestInterceptor, LogIngestInterceptorRef};
-use servers_api::query_handler::PipelineHandler;
+use servers_api::query_handler::{ElasticsearchMetadataKind, PipelineHandler};
 use session::context::{QueryContext, QueryContextRef};
 use snafu::ResultExt;
 use table::Table;
@@ -199,6 +199,40 @@ impl PipelineHandler for Instance {
             .get_pipeline_str(name, version, query_ctx)
             .await
             .context(PipelineSnafu)
+    }
+
+    async fn put_elasticsearch_metadata(
+        &self,
+        kind: ElasticsearchMetadataKind,
+        db: &str,
+        name: &str,
+        body: &str,
+        query_ctx: QueryContextRef,
+    ) -> ServerResult<()> {
+        self.put_elasticsearch_metadata_inner(kind, db, name, body, query_ctx)
+            .await
+    }
+
+    async fn list_elasticsearch_metadata(
+        &self,
+        kind: ElasticsearchMetadataKind,
+        db: &str,
+        name: Option<&str>,
+        query_ctx: QueryContextRef,
+    ) -> ServerResult<Vec<(String, String)>> {
+        self.list_elasticsearch_metadata_inner(kind, db, name, query_ctx)
+            .await
+    }
+
+    async fn delete_elasticsearch_metadata(
+        &self,
+        kind: ElasticsearchMetadataKind,
+        db: &str,
+        name: &str,
+        query_ctx: QueryContextRef,
+    ) -> ServerResult<bool> {
+        self.delete_elasticsearch_metadata_inner(kind, db, name, query_ctx)
+            .await
     }
 }
 

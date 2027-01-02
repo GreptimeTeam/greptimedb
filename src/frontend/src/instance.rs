@@ -15,6 +15,7 @@
 pub mod builder;
 mod copy_in;
 mod dashboard;
+mod elasticsearch_metadata;
 mod entity_graph;
 mod exemplar;
 mod export_database;

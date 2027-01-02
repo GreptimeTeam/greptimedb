@@ -186,6 +186,10 @@ const IDENTITY_TS_DATESTR: &str = "datestr";
 pub enum IdentityTimeIndex {
     Epoch(String, TimeUnit, bool),
     DateStr(String, String, bool),
+    /// An Elasticsearch `date` with its default format `strict_date_optional_time||epoch_millis`:
+    /// an ISO 8601 string, UTC when it has no offset, or epoch milliseconds, stored in the
+    /// given unit.
+    ElasticsearchDate(String, TimeUnit, bool),
 }
 
 impl IdentityTimeIndex {
@@ -245,6 +249,7 @@ impl IdentityTimeIndex {
         match self {
             IdentityTimeIndex::Epoch(field, _, _) => field,
             IdentityTimeIndex::DateStr(field, _, _) => field,
+            IdentityTimeIndex::ElasticsearchDate(field, _, _) => field,
         }
     }
 
@@ -252,12 +257,14 @@ impl IdentityTimeIndex {
         match self {
             IdentityTimeIndex::Epoch(_, _, ignore_errors) => *ignore_errors,
             IdentityTimeIndex::DateStr(_, _, ignore_errors) => *ignore_errors,
+            IdentityTimeIndex::ElasticsearchDate(_, _, ignore_errors) => *ignore_errors,
         }
     }
 
     pub fn get_datatype(&self) -> ColumnDataType {
         match self {
-            IdentityTimeIndex::Epoch(_, unit, _) => match unit {
+            IdentityTimeIndex::Epoch(_, unit, _)
+            | IdentityTimeIndex::ElasticsearchDate(_, unit, _) => match unit {
                 TimeUnit::Nanosecond => ColumnDataType::TimestampNanosecond,
                 TimeUnit::Microsecond => ColumnDataType::TimestampMicrosecond,
                 TimeUnit::Millisecond => ColumnDataType::TimestampMillisecond,
@@ -269,6 +276,29 @@ impl IdentityTimeIndex {
 
     pub fn get_timestamp_value(&self, value: Option<&VrlValue>) -> Result<ValueData> {
         match self {
+            IdentityTimeIndex::ElasticsearchDate(name, unit, ignore_errors) => {
+                let timestamp = match value {
+                    Some(VrlValue::Integer(v)) => DateTime::from_timestamp_millis(*v),
+                    Some(VrlValue::Bytes(s)) => {
+                        parse_elasticsearch_date(&String::from_utf8_lossy(s))
+                    }
+                    Some(VrlValue::Timestamp(ts)) => Some(*ts),
+                    _ => None,
+                };
+                match timestamp.and_then(|ts| datetime_utc_to_unit(&ts, unit).ok()) {
+                    Some(v) => Ok(time_unit_to_value_data(*unit, v)),
+                    None => if_ignore_errors(
+                        *ignore_errors,
+                        *unit,
+                        match value {
+                            Some(v) => {
+                                format!("failed to parse field [{name}] of type [date]: {v}")
+                            }
+                            None => format!("missing field {name}"),
+                        },
+                    ),
+                }
+            }
             IdentityTimeIndex::Epoch(name, unit, ignore_errors) => {
                 let v = match value {
                     Some(VrlValue::Integer(v)) => *v,
@@ -345,6 +375,25 @@ impl IdentityTimeIndex {
     }
 }
 
+/// An Elasticsearch date string: ISO 8601 with or without an offset and fraction, a bare
+/// date, or epoch milliseconds.
+fn parse_elasticsearch_date(s: &str) -> Option<DateTime<Utc>> {
+    if let Ok(ts) = DateTime::parse_from_rfc3339(s) {
+        return Some(ts.to_utc());
+    }
+    for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"] {
+        if let Ok(ts) = chrono::NaiveDateTime::parse_from_str(s, format) {
+            return Some(ts.and_utc());
+        }
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return date.and_hms_opt(0, 0, 0).map(|ts| ts.and_utc());
+    }
+    s.parse::<i64>()
+        .ok()
+        .and_then(DateTime::from_timestamp_millis)
+}
+
 fn datetime_utc_to_unit(timestamp: &DateTime<Utc>, unit: &TimeUnit) -> Result<i64> {
     let ts = match unit {
         TimeUnit::Nanosecond => timestamp
@@ -376,5 +425,50 @@ fn time_unit_to_value_data(unit: TimeUnit, v: i64) -> ValueData {
         TimeUnit::Microsecond => ValueData::TimestampMicrosecondValue(v),
         TimeUnit::Millisecond => ValueData::TimestampMillisecondValue(v),
         TimeUnit::Second => ValueData::TimestampSecondValue(v),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_elasticsearch_date() {
+        for (input, expected) in [
+            ("2024-01-01T00:00:00.123Z", Some(1704067200123)),
+            ("2024-01-01T08:00:00+08:00", Some(1704067200000)),
+            ("2024-01-01T00:00:00.5", Some(1704067200500)),
+            ("2024-01-01T00:00", Some(1704067200000)),
+            ("2024-01-01", Some(1704067200000)),
+            ("1704067200123", Some(1704067200123)),
+            ("yesterday", None),
+        ] {
+            assert_eq!(
+                parse_elasticsearch_date(input).map(|ts| ts.timestamp_millis()),
+                expected,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_elasticsearch_date_keeps_unit() {
+        let value = VrlValue::Bytes("2026-01-01T00:00:00.123456789Z".into());
+        let ns = IdentityTimeIndex::ElasticsearchDate("t".to_string(), TimeUnit::Nanosecond, false);
+        assert_eq!(
+            ns.get_timestamp_value(Some(&value)).unwrap(),
+            ValueData::TimestampNanosecondValue(1767225600123456789)
+        );
+        let us =
+            IdentityTimeIndex::ElasticsearchDate("t".to_string(), TimeUnit::Microsecond, false);
+        assert_eq!(
+            us.get_timestamp_value(Some(&value)).unwrap(),
+            ValueData::TimestampMicrosecondValue(1767225600123456)
+        );
+        // Numbers are epoch milliseconds whatever the unit.
+        assert_eq!(
+            ns.get_timestamp_value(Some(&VrlValue::Integer(1))).unwrap(),
+            ValueData::TimestampNanosecondValue(1_000_000)
+        );
     }
 }

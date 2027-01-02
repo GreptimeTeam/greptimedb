@@ -16,7 +16,7 @@ use std::collections::hash_map::IntoIter;
 use std::sync::Arc;
 
 use ahash::{HashMap, HashMapExt};
-use api::v1::{RowInsertRequest, RowInsertRequests, Rows};
+use api::v1::{Row, RowInsertRequest, RowInsertRequests, Rows, Value as GreptimeValue};
 use session::context::{QueryContext, QueryContextRef};
 use snafu::OptionExt;
 use vrl::value::Value as VrlValue;
@@ -230,6 +230,179 @@ impl ContextReq {
     pub fn map_len(&self) -> usize {
         self.req.len()
     }
+
+    /// Splits the requests of several documents into batches by option group and table,
+    /// so that a table whose write fails does not fail the other tables, and merges the
+    /// rows of a batch whose schemas are compatible into one insert request.
+    ///
+    /// `keeps_omission(table, column)` tells whether leaving out a column differs from
+    /// writing null to it, as for an existing column with a default or `NOT NULL`. A
+    /// request joins the last batch of its table only when both have the same options and
+    /// leave out the same such columns, otherwise it starts a new batch, so merging only fills nulls where a null
+    /// means the same as leaving the column out, and batches of one table keep the
+    /// document order. Written in the returned order, they keep the rows a last-row table
+    /// keeps.
+    ///
+    /// Returns the batches in write order, and for each document the batches its rows
+    /// went to.
+    pub fn into_ordered_batches(
+        docs: Vec<ContextReq>,
+        ctx: QueryContextRef,
+        keeps_omission: &impl Fn(&str, &str) -> bool,
+    ) -> (Vec<TableBatch>, Vec<Vec<usize>>) {
+        let template = ctx.fork();
+        let mut contexts: HashMap<ContextOpt, QueryContextRef> = HashMap::new();
+        let default_schema = template.current_schema();
+        let mut batches: Vec<(TableBatch, ContextOpt, Vec<String>, Vec<RowInsertRequest>)> =
+            Vec::new();
+        // The last batch of each target table, whatever its options.
+        let mut last_batch: HashMap<(String, String), usize> = HashMap::new();
+        let mut doc_batches = Vec::with_capacity(docs.len());
+        for doc in docs {
+            let mut ids = Vec::new();
+            for (opt, reqs) in doc.req {
+                let ctx = contexts
+                    .entry(opt.clone())
+                    .or_insert_with(|| {
+                        let mut ctx = template.fork();
+                        if let Some(schema) = &opt.schema {
+                            ctx.set_current_schema(schema);
+                        }
+                        opt.clone().set_query_context(&mut ctx);
+                        Arc::new(ctx)
+                    })
+                    .clone();
+                for req in reqs {
+                    let sensitive = omission_sensitive_columns(&req, keeps_omission);
+                    let schema = opt.schema.clone().unwrap_or_else(|| default_schema.clone());
+                    let key = (schema, req.table_name.clone());
+                    let id = match last_batch.get(&key) {
+                        Some(&id) if batches[id].1 == opt && batches[id].2 == sensitive => id,
+                        _ => {
+                            batches.push((
+                                TableBatch {
+                                    table: req.table_name.clone(),
+                                    ctx: ctx.clone(),
+                                    inserts: RowInsertRequests::default(),
+                                },
+                                opt.clone(),
+                                sensitive,
+                                Vec::new(),
+                            ));
+                            last_batch.insert(key, batches.len() - 1);
+                            batches.len() - 1
+                        }
+                    };
+                    batches[id].3.push(req);
+                    if ids.last() != Some(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            doc_batches.push(ids);
+        }
+        let batches = batches
+            .into_iter()
+            .map(|(mut batch, _, _, reqs)| {
+                batch.inserts.inserts = merge_table_inserts(reqs);
+                batch
+            })
+            .collect();
+        (batches, doc_batches)
+    }
+}
+
+/// A batch of [`ContextReq::into_ordered_batches`]: rows of one table and option group.
+pub struct TableBatch {
+    pub table: String,
+    pub ctx: QueryContextRef,
+    pub inserts: RowInsertRequests,
+}
+
+/// The columns a request has, of those whose omission differs from a null.
+fn omission_sensitive_columns(
+    req: &RowInsertRequest,
+    keeps_omission: &impl Fn(&str, &str) -> bool,
+) -> Vec<String> {
+    let mut columns: Vec<String> = req
+        .rows
+        .iter()
+        .flat_map(|rows| &rows.schema)
+        .filter(|c| keeps_omission(&req.table_name, &c.column_name))
+        .map(|c| c.column_name.clone())
+        .collect();
+    columns.sort_unstable();
+    columns
+}
+
+/// Merges consecutive insert requests of one table: a request whose common columns with
+/// the previous one have the same type and semantic joins it, over the union of their
+/// columns, with nulls for the columns a row does not have. Rows keep their order.
+fn merge_table_inserts(inserts: Vec<RowInsertRequest>) -> Vec<RowInsertRequest> {
+    let mut merged: Vec<RowInsertRequest> = Vec::new();
+    for insert in inserts {
+        let Some(rows) = insert.rows else {
+            merged.push(insert);
+            continue;
+        };
+        let target = merged.last_mut().filter(|m| {
+            m.rows.as_ref().is_some_and(|m| {
+                rows.schema.iter().all(|column| {
+                    m.schema
+                        .iter()
+                        .find(|c| c.column_name == column.column_name)
+                        .is_none_or(|c| {
+                            c.datatype == column.datatype
+                                && c.datatype_extension == column.datatype_extension
+                                && c.semantic_type == column.semantic_type
+                                && c.options == column.options
+                        })
+                })
+            })
+        });
+        let Some(target) = target else {
+            merged.push(RowInsertRequest {
+                table_name: insert.table_name,
+                rows: Some(rows),
+            });
+            continue;
+        };
+        // SAFETY: only requests with rows are merge targets.
+        let target = target.rows.as_mut().unwrap();
+        let positions: Vec<usize> = rows
+            .schema
+            .into_iter()
+            .map(|column| {
+                match target
+                    .schema
+                    .iter()
+                    .position(|c| c.column_name == column.column_name)
+                {
+                    Some(position) => position,
+                    None => {
+                        target.schema.push(column);
+                        target.schema.len() - 1
+                    }
+                }
+            })
+            .collect();
+        // Earlier rows are padded to the final width once, after all merges.
+        let width = target.schema.len();
+        for row in rows.rows {
+            let mut values = vec![GreptimeValue { value_data: None }; width];
+            for (value, position) in row.values.into_iter().zip(&positions) {
+                values[*position] = value;
+            }
+            target.rows.push(Row { values });
+        }
+    }
+    for rows in merged.iter_mut().filter_map(|m| m.rows.as_mut()) {
+        let width = rows.schema.len();
+        for row in &mut rows.rows {
+            row.values.resize(width, GreptimeValue { value_data: None });
+        }
+    }
+    merged
 }
 
 // ContextReqIter is an iterator that iterates over the ContextReq.
@@ -258,7 +431,79 @@ impl Iterator for ContextReqIter {
 
 #[cfg(test)]
 mod tests {
+    use api::v1::value::ValueData;
+    use api::v1::{ColumnDataType, ColumnSchema, SemanticType};
+
     use super::*;
+
+    fn insert(
+        columns: &[(&str, ColumnDataType)],
+        values: Vec<Option<ValueData>>,
+    ) -> RowInsertRequest {
+        RowInsertRequest {
+            table_name: "logs".to_string(),
+            rows: Some(Rows {
+                schema: columns
+                    .iter()
+                    .map(|(name, datatype)| ColumnSchema {
+                        column_name: name.to_string(),
+                        datatype: *datatype as i32,
+                        semantic_type: SemanticType::Field as i32,
+                        ..Default::default()
+                    })
+                    .collect(),
+                rows: vec![Row {
+                    values: values
+                        .into_iter()
+                        .map(|value_data| GreptimeValue { value_data })
+                        .collect(),
+                }],
+            }),
+        }
+    }
+
+    #[test]
+    fn test_merge_table_inserts() {
+        use ColumnDataType::{Int64, String};
+        let merged = merge_table_inserts(vec![
+            insert(
+                &[("a", String)],
+                vec![Some(ValueData::StringValue("x".into()))],
+            ),
+            insert(
+                &[("b", Int64), ("a", String)],
+                vec![Some(ValueData::I64Value(1)), None],
+            ),
+            // A column of another type keeps its request apart.
+            insert(&[("a", Int64)], vec![Some(ValueData::I64Value(2))]),
+        ]);
+        assert_eq!(merged.len(), 2);
+        let rows = merged[0].rows.as_ref().unwrap();
+        assert_eq!(
+            rows.schema
+                .iter()
+                .map(|c| c.column_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        let values = rows
+            .rows
+            .iter()
+            .map(|row| {
+                row.values
+                    .iter()
+                    .map(|v| v.value_data.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            values,
+            vec![
+                vec![Some(ValueData::StringValue("x".into())), None],
+                vec![None, Some(ValueData::I64Value(1))],
+            ]
+        );
+    }
 
     #[test]
     fn test_collected_contexts_keep_independent_schemas() {

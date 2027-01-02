@@ -1046,40 +1046,48 @@ pub(crate) async fn execute_log_context_req(
     elapsed: &HistogramVec,
 ) -> Result<HttpResponse> {
     let db = query_ctx.get_db_string();
-
-    let mut total_rows: u64 = 0;
-    let mut fail = false;
     let batches = ctx_req.as_req_iter(query_ctx).collect::<Vec<_>>();
     let outputs = handler.insert_all(batches).await?;
-    for output in &outputs {
+    record_ingestion_metrics(&db, &outputs, exec_timer, counter, elapsed);
+
+    let response = GreptimedbV1Response::from_output(outputs)
+        .await
+        .with_execution_time(exec_timer.elapsed().as_millis() as u64);
+    Ok(response)
+}
+
+/// Records one aggregate metric sample for the insert outputs of an ingestion request.
+pub(crate) fn record_ingestion_metrics(
+    db: &str,
+    outputs: &[Result<Output>],
+    exec_timer: Instant,
+    counter: &IntCounterVec,
+    elapsed: &HistogramVec,
+) {
+    let mut total_rows: u64 = 0;
+    let mut fail = false;
+    for output in outputs {
         if let Ok(Output {
             data: OutputData::AffectedRows(rows),
             meta: _,
-        }) = &output
+        }) = output
         {
             total_rows += *rows as u64;
         } else {
             fail = true;
         }
     }
-
-    // Record one aggregate metric sample for the whole ingestion request.
     if total_rows > 0 {
-        counter.with_label_values(&[db.as_str()]).inc_by(total_rows);
+        counter.with_label_values(&[db]).inc_by(total_rows);
         elapsed
-            .with_label_values(&[db.as_str(), METRIC_SUCCESS_VALUE])
+            .with_label_values(&[db, METRIC_SUCCESS_VALUE])
             .observe(exec_timer.elapsed().as_secs_f64());
     }
     if fail {
         elapsed
-            .with_label_values(&[db.as_str(), METRIC_FAILURE_VALUE])
+            .with_label_values(&[db, METRIC_FAILURE_VALUE])
             .observe(exec_timer.elapsed().as_secs_f64());
     }
-
-    let response = GreptimedbV1Response::from_output(outputs)
-        .await
-        .with_execution_time(exec_timer.elapsed().as_millis() as u64);
-    Ok(response)
 }
 
 #[async_trait]
