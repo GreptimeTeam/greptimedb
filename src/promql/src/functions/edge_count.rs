@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::Range;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Float64Array, TimestampMillisecondArray};
+use datafusion::arrow::array::{Float64Array, Float64Builder, TimestampMillisecondArray};
 use datafusion::common::DataFusionError;
 use datafusion::logical_expr::{ScalarUDF, Volatility};
 use datafusion::physical_plan::ColumnarValue;
@@ -81,34 +82,44 @@ fn calc(
         .downcast_ref::<Float64Array>()
         .unwrap();
     let requested_edges = validate_windows(&timestamp_ranges, &value_ranges, name)?;
-    let raw_values = values.values();
-    // A NULL field value means the series has no sample at that timestamp. The prefix sums
-    // encode edges between physically adjacent slots, which no longer holds once nulls are
-    // skipped, so a null-bearing input falls back to scanning each window.
-    let has_nulls = values.null_count() > 0;
-    let direct = has_nulls || should_scan_direct(requested_edges, raw_values.len());
-    let prefix = (!direct).then(|| build_prefix(raw_values.as_ref(), kind));
+    let result = if values.null_count() > 0 {
+        // Nullable series can have gaps between consecutive samples, which
+        // the prefix index over physically adjacent slots cannot represent.
+        let mut edges = NullableEdges::default();
+        evaluate_windows(&value_ranges, name, |window| {
+            edges.evaluate(values, window, kind)
+        })?
+    } else {
+        let raw = values.values();
+        let prefix =
+            (!should_scan_direct(requested_edges, raw.len())).then(|| build_prefix(raw, kind));
+        evaluate_windows(&value_ranges, name, |window| {
+            Some(match &prefix {
+                Some(prefix) => prefix[window.end - 1] - prefix[window.start],
+                None if window.len() == 1 => 0,
+                None => count_edges(&raw[window], kind),
+            })
+        })?
+    };
+    Ok(ColumnarValue::Array(Arc::new(result)))
+}
 
-    let mut result = Vec::with_capacity(value_ranges.len());
-    for index in 0..value_ranges.len() {
-        let (offset, len) = range_at(&value_ranges, index, name)?;
+fn evaluate_windows(
+    ranges: &RangeArray,
+    name: &str,
+    mut count: impl FnMut(Range<usize>) -> Option<u64>,
+) -> Result<Float64Array, DataFusionError> {
+    let mut result = Float64Builder::with_capacity(ranges.len());
+    for index in 0..ranges.len() {
+        let (offset, len) = range_at(ranges, index, name)?;
         let end = checked_end(offset, len, index, name)?;
-        let count = match len {
-            0 => None,
-            _ if has_nulls => count_edges_skipping_nulls(values, offset, end, kind),
-            1 => Some(0),
-            _ if direct => Some(count_edges(&raw_values[offset..end], kind)),
-            _ => {
-                let prefix = prefix.as_ref().unwrap();
-                Some(prefix[end - 1] - prefix[offset])
-            }
-        };
-        result.push(count.map(|count| count as f64));
+        if len == 0 {
+            result.append_null();
+        } else {
+            result.append_option(count(offset..end).map(|count| count as f64));
+        }
     }
-
-    Ok(ColumnarValue::Array(Arc::new(Float64Array::from_iter(
-        result,
-    ))))
+    Ok(result.finish())
 }
 
 fn validate_windows(
@@ -179,27 +190,80 @@ pub(crate) fn count_edges(values: &[f64], kind: EdgeKind) -> u64 {
     count
 }
 
-/// Counts edges between consecutive samples in `[offset, end)`, treating null slots as
-/// absent. Returns `None` when the window holds no sample.
-fn count_edges_skipping_nulls(
-    values: &Float64Array,
-    offset: usize,
-    end: usize,
-    kind: EdgeKind,
-) -> Option<u64> {
-    let raw_values = values.values();
-    let mut count = 0;
-    let mut previous = None;
-    for index in offset..end {
-        if values.is_null(index) {
-            continue;
+/// Edges between consecutive valid samples in a sliding window.
+#[derive(Default)]
+struct NullableEdges {
+    window: Range<usize>,
+    first: usize,
+    last: Option<f64>,
+    count: u64,
+}
+
+impl NullableEdges {
+    fn evaluate(
+        &mut self,
+        values: &Float64Array,
+        window: Range<usize>,
+        kind: EdgeKind,
+    ) -> Option<u64> {
+        if window.len() == 1 {
+            return values.is_valid(window.start).then_some(0);
         }
-        let current = raw_values[index];
-        if let Some(previous) = previous.replace(current) {
-            count += u64::from(is_edge(previous, current, kind));
+        if window.len() == 2 {
+            return match (
+                values.is_valid(window.start),
+                values.is_valid(window.start + 1),
+            ) {
+                (false, false) => None,
+                (true, true) => Some(u64::from(is_edge(
+                    values.value(window.start),
+                    values.value(window.start + 1),
+                    kind,
+                ))),
+                _ => Some(0),
+            };
         }
+
+        let mut scan_from = self.window.end;
+        // Expiring a sample also scans for its successor. Rebuild if the
+        // window retreats or at least half of the slots would expire.
+        if window.start < self.window.start
+            || window.end < self.window.end
+            || window.start - self.window.start >= self.window.len().div_ceil(2)
+        {
+            self.last = None;
+            self.count = 0;
+            scan_from = window.start;
+        } else {
+            // An edge leaves as soon as its first sample does, even if the
+            // new left boundary lies in a gap between the two samples.
+            while self.last.is_some() && self.first < window.start {
+                let Some(next) = (self.first + 1..self.window.end).find(|&i| values.is_valid(i))
+                else {
+                    self.last = None;
+                    break;
+                };
+                self.count -=
+                    u64::from(is_edge(values.value(self.first), values.value(next), kind));
+                self.first = next;
+            }
+        }
+
+        let raw = values.values();
+        for i in scan_from..window.end {
+            if values.is_null(i) {
+                continue;
+            }
+            let current = raw[i];
+            if let Some(previous) = self.last.replace(current) {
+                self.count += u64::from(is_edge(previous, current, kind));
+            } else {
+                self.first = i;
+            }
+        }
+        self.window = window;
+        self.last.map(|_| self.count)
     }
-    previous.is_some().then_some(count)
 }
 
 fn is_edge(previous: f64, current: f64, kind: EdgeKind) -> bool {
@@ -218,5 +282,42 @@ mod test {
         assert!(should_scan_direct(4, 5));
         assert!(!should_scan_direct(5, 5));
         assert!(should_scan_direct(0, 0));
+    }
+
+    #[test]
+    fn nullable_edges_expire_across_gaps() {
+        let values = Float64Array::from(vec![
+            Some(7.0),
+            None,
+            None,
+            Some(1.0),
+            None,
+            Some(3.0),
+            None,
+            None,
+            None,
+            Some(2.0),
+        ]);
+        let mut changes = NullableEdges::default();
+        let mut resets = NullableEdges::default();
+        for (window, changed, reset) in [
+            (0..4, Some(1), Some(1)),
+            (1..6, Some(1), Some(0)),
+            (2..6, Some(1), Some(0)),
+            (4..9, Some(0), Some(0)),
+            (5..9, Some(0), Some(0)),
+            (6..9, None, None),
+            (6..10, Some(0), Some(0)),
+            (3..10, Some(2), Some(1)),
+            (3..6, Some(1), Some(0)),
+            (0..2, Some(0), Some(0)),
+            (1..3, None, None),
+        ] {
+            assert_eq!(
+                changes.evaluate(&values, window.clone(), EdgeKind::Changes),
+                changed
+            );
+            assert_eq!(resets.evaluate(&values, window, EdgeKind::Resets), reset);
+        }
     }
 }
