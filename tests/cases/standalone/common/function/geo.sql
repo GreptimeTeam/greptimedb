@@ -197,6 +197,15 @@ FROM
             'POLYGON ((-122.089628 37.450332, -122.20535 37.378342, -122.093062 37.36088, -122.044301 37.372886, -122.089628 37.450332))' AS polygon3,
     );
 
+-- A literal polygon on either side of a nullable point column.
+SELECT
+    id,
+    st_contains('POLYGON((0 0,4 0,4 4,0 4,0 0))', p) AS contains_point,
+    st_within(p, 'POLYGON((0 0,4 0,4 4,0 4,0 0))') AS within_polygon,
+    st_intersects('POLYGON((0 0,4 0,4 4,0 4,0 0))', p) AS intersects_point
+FROM (VALUES (1, NULL), (2, 'POINT(1 1)'), (3, 'POINT(7 2)'), (4, 'POINT(0 1)')) AS t(id, p)
+ORDER BY id;
+
 CREATE TABLE geo_path_partitioned (
   ts TIMESTAMP TIME INDEX,
   k INT,
