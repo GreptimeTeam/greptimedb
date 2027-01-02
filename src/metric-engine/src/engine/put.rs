@@ -573,7 +573,7 @@ impl MetricEngineInner {
         // Check if the region exists
         let data_region_id = to_data_region_id(physical_region_id);
         let encoded = has_encoded_key(rows);
-        let (physical_columns, ts_name) = {
+        let (physical_columns, physical_fields, ts_name) = {
             let state = self.state.read().unwrap();
             if !state.is_logical_region_exist(logical_region_id) {
                 error!("Trying to write to an nonexistent region {logical_region_id}");
@@ -608,6 +608,7 @@ impl MetricEngineInner {
             }
             (
                 physical_state.physical_columns_snapshot(),
+                physical_state.physical_fields_snapshot(),
                 physical_state.time_index_column_name().to_string(),
             )
         };
@@ -741,10 +742,8 @@ impl MetricEngineInner {
                 }
             }
 
-            for (field_name, field_meta) in physical_columns
-                .iter()
-                .filter(|(_, col)| col.semantic_type == SemanticType::Field)
-            {
+            for field_meta in physical_fields.iter() {
+                let field_name = &field_meta.column_schema.name;
                 if !rows.schema.iter().any(|col| col.column_name == *field_name) {
                     Self::fill_missing_field_column(
                         logical_region_id,
@@ -863,6 +862,7 @@ mod tests {
     use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
     use common_function::utils::partition_expr_version;
+    use common_query::native_histogram::native_histogram_value_type;
     use common_query::prelude::{greptime_native_histogram, greptime_timestamp, greptime_value};
     use common_recordbatch::RecordBatches;
     use datatypes::arrow::array::{
@@ -2518,6 +2518,53 @@ mod tests {
             "{err}"
         );
         assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    }
+
+    /// A physical field added after the region was loaded, such as a native
+    /// histogram field, stays in the cached field index and is default-filled
+    /// on later writes.
+    #[tokio::test]
+    async fn test_verify_rows_fills_missing_physical_fields_after_add() {
+        let env = TestEnv::new().await;
+        let physical = env.default_physical_region_id();
+        let logical = env.default_logical_region_id();
+        env.init_metric_region().await;
+        let histogram_logical = RegionId::new(1024, logical.region_number());
+        let mut create_histogram = test_util::create_logical_region_request(
+            &["job_hist"],
+            physical,
+            &table_dir("test", histogram_logical.table_id()),
+        );
+        create_histogram.column_metadatas[1].column_schema = ColumnSchema::new(
+            greptime_native_histogram(),
+            native_histogram_value_type().clone(),
+            true,
+        );
+        env.metric()
+            .handle_request(histogram_logical, RegionRequest::Create(create_histogram))
+            .await
+            .unwrap();
+
+        let mut rows = Rows {
+            schema: test_util::row_schema_with_tags(&["job"]),
+            rows: test_util::build_rows(1, 2),
+        };
+        let engine = env.metric();
+        engine
+            .inner
+            .verify_rows(logical, physical, &mut rows, true)
+            .await
+            .unwrap();
+        let histogram_index = rows
+            .schema
+            .iter()
+            .position(|col| col.column_name == greptime_native_histogram())
+            .expect("missing physical histogram field should be filled");
+        assert_eq!(rows.schema.len(), 4);
+        for row in &rows.rows {
+            assert_eq!(row.values.len(), rows.schema.len());
+            assert!(row.values[histogram_index].value_data.is_none());
+        }
     }
 
     #[test]

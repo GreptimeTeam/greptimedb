@@ -58,6 +58,7 @@ pub use crate::grpc::flight::stream::{
 use crate::grpc::greptime_handler::{
     GreptimeRequestHandler, create_query_context, get_request_type,
 };
+use crate::grpc::memory_limit::PreDecodeMemoryReservation;
 use crate::grpc::{FlightCompression, TonicResult, context_auth};
 use crate::request_memory_limiter::ServerMemoryLimiter;
 use crate::request_memory_metrics::RequestMemoryMetrics;
@@ -280,7 +281,13 @@ impl FlightCraft for GreptimeRequestHandler {
     ) -> TonicResult<Response<TonicStream<PutResult>>> {
         let (headers, extensions, stream) = request.into_parts();
 
-        let limiter = extensions.get::<ServerMemoryLimiter>().cloned();
+        let decode_reservation = extensions.get::<PreDecodeMemoryReservation>().cloned();
+        // Handlers drop each batch before polling the next, so the reservation
+        // covers the decoded batch and replaces the per-message charge.
+        let limiter = decode_reservation
+            .is_none()
+            .then(|| extensions.get::<ServerMemoryLimiter>().cloned())
+            .flatten();
 
         let mut query_ctx =
             context_auth::create_query_context_from_grpc_metadata(&headers, &extensions)?;
@@ -292,13 +299,14 @@ impl FlightCraft for GreptimeRequestHandler {
         }
         context_auth::check_auth(self.user_provider.clone(), &headers, query_ctx.clone()).await?;
 
-        let stream = PutRecordBatchRequestStream::new(
+        let mut stream = PutRecordBatchRequestStream::new(
             stream,
             query_ctx.current_catalog().to_string(),
             query_ctx.current_schema(),
             limiter,
         )
         .await?;
+        stream._decode_reservation = decode_reservation;
         let response = self
             .put_record_batches(stream, query_ctx)
             .and_then(|response| {
@@ -370,6 +378,9 @@ pub struct PutRecordBatchRequestStream {
     catalog: String,
     schema_name: String,
     limiter: Option<ServerMemoryLimiter>,
+    /// Tonic decompresses every later message of a compressed DoPut while this stream
+    /// polls, after `do_put` has returned and dropped the request extensions.
+    _decode_reservation: Option<PreDecodeMemoryReservation>,
     // Client now lazily sends schema data so we cannot eagerly wait for it.
     // Instead, we need to decode while receiving record batches.
     state: StreamState,
@@ -399,6 +410,7 @@ impl PutRecordBatchRequestStream {
             catalog,
             schema_name: schema,
             limiter,
+            _decode_reservation: None,
             state: StreamState::Init,
         })
     }
@@ -861,6 +873,100 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(request_ids, vec![0]);
+    }
+
+    #[tokio::test]
+    async fn test_compressed_put_holds_decode_reservation_until_stream_ends() {
+        use std::time::Duration;
+
+        use api::v1::greptime_request::Request as ApiRequest;
+        use axum::body::Body;
+        use common_grpc::flight::do_put::DoPutResponse;
+        use common_memory_manager::OnExhaustedPolicy;
+        use futures::stream::BoxStream;
+        use tokio::sync::mpsc;
+        use tokio::time::timeout;
+        use tokio_stream::wrappers::ReceiverStream;
+        use tonic::codec::CompressionEncoding;
+        use tower::{Layer, ServiceExt};
+
+        use crate::grpc::memory_limit::MemoryLimiterExtensionLayer;
+        use crate::query_handler::grpc::GrpcQueryHandler;
+
+        struct DrainingPutHandler(mpsc::UnboundedSender<std::result::Result<i64, String>>);
+
+        #[async_trait]
+        impl GrpcQueryHandler for DrainingPutHandler {
+            async fn do_query(&self, _: ApiRequest, _: QueryContextRef) -> Result<Output> {
+                unreachable!()
+            }
+
+            fn handle_put_record_batch_stream(
+                &self,
+                requests: PutRecordBatchRequestStream,
+                _: QueryContextRef,
+            ) -> BoxStream<'static, Result<DoPutResponse>> {
+                let handled = self.0.clone();
+                Box::pin(requests.filter_map(move |request| {
+                    // Reports each batch after dropping it, so a rejection shows its status.
+                    let result = request
+                        .map(|request| request.request_id)
+                        .map_err(|e| e.to_string());
+                    let _ = handled.send(result.clone());
+                    future::ready(result.ok().map(|id| Ok(DoPutResponse::new(id, 1, 0.0))))
+                }))
+            }
+        }
+
+        const RESERVATION: usize = 2048;
+        // The reservation takes the whole quota; a second charge for the batch would fail.
+        let limiter = ServerMemoryLimiter::new(RESERVATION as u64, OnExhaustedPolicy::Fail);
+        let (handled, mut handled_rx) = mpsc::unbounded_channel();
+        let handler = GreptimeRequestHandler::new(
+            Arc::new(DrainingPutHandler(handled)),
+            None,
+            None,
+            FlightCompression::default(),
+        );
+        let service = arrow_flight::flight_service_server::FlightServiceServer::new(
+            FlightCraftWrapper(handler),
+        )
+        .accept_compressed(CompressionEncoding::Zstd);
+        let service = MemoryLimiterExtensionLayer::new(limiter.clone(), RESERVATION).layer(service);
+
+        let (frames, body) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(4);
+        let request = http::Request::post("/arrow.flight.protocol.FlightService/DoPut")
+            .header("content-type", "application/grpc")
+            .header("grpc-encoding", "zstd")
+            .body(Body::from_stream(ReceiverStream::new(body)))
+            .unwrap();
+        for data in put_flight_data(b"") {
+            let payload = zstd::encode_all(data.encode_to_vec().as_slice(), 1).unwrap();
+            let mut frame = vec![1u8];
+            frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            frame.extend(payload);
+            frames.send(Ok(Bytes::from(frame))).await.unwrap();
+        }
+
+        let wait = Duration::from_secs(5);
+        let response = timeout(wait, service.oneshot(request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let handled = timeout(wait, handled_rx.recv()).await.unwrap().unwrap();
+        assert!(handled.is_ok(), "batch rejected: {handled:?}");
+        // `do_put` has returned, but the client can still send compressed messages.
+        assert_eq!(limiter.used_bytes(), RESERVATION as u64);
+
+        drop(frames);
+        timeout(wait, async {
+            while limiter.used_bytes() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     fn rejecting_handler() -> GreptimeRequestHandler {

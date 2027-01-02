@@ -61,6 +61,15 @@ where
     K: Hash + Eq + Clone + Send + Sync + 'static,
     M: Send + Sync + 'static,
 {
+    pub(crate) async fn invalidate_all(&self, metadata: bool, content: bool) {
+        if metadata {
+            self.index_metadata.invalidate_all().await;
+        }
+        if content {
+            self.index.invalidate_all().await;
+        }
+    }
+
     /// Metadata and content use independent budgets.
     pub(crate) fn stats(&self) -> (common_cache::CacheStats, common_cache::CacheStats) {
         (self.index_metadata.stats(), self.index.stats())

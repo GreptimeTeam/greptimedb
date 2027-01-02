@@ -18,7 +18,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common_error::ext::BoxedError;
-use common_meta::instruction::{SPLIT_BASE_PREFIX, SPLIT_DELTA_PREFIX};
 use common_telemetry::{debug, info, warn};
 use futures::future::{BoxFuture, join_all, try_join_all};
 use partition::expr::PartitionExpr;
@@ -38,7 +37,7 @@ use crate::manifest::storage::utils::CHUNK_SIZE;
 use crate::region::{MitoRegionRef, RegionAction, RegionMetadataLoader, SplitBase, SplitExport};
 use crate::remap_manifest::{
     RemapManifest, StagingManifests, ensure_split_source, is_split_target_set, split_delta,
-    split_targets,
+    split_manifest_prefix, split_targets,
 };
 use crate::request::RemapManifestsRequest;
 use crate::sst::FormatType;
@@ -401,9 +400,9 @@ async fn stage_split(
     let region_id = region.region_id;
     ensure_split_source(&source)?;
     let version = source.manifest_version;
-    let prefix = match base {
-        Some(_) => SPLIT_DELTA_PREFIX,
-        None => SPLIT_BASE_PREFIX,
+    let phase = match base {
+        Some(_) => SplitPhase::Delta,
+        None => SplitPhase::Base,
     };
     let encoded = export.clone();
     let (blobs, num_files) = common_runtime::spawn_blocking_compact(move || {
@@ -416,6 +415,7 @@ async fn stage_split(
     .context(error::JoinSnafu)??;
     let remap = start.elapsed();
 
+    let prefix = split_manifest_prefix(phase, region_id);
     let key = format!("{prefix}{}", Uuid::new_v4());
     let uploaded =
         upload_shared_manifests(blobs, |id| (staging_blob_storage(region, id), key.clone())).await;
@@ -670,7 +670,10 @@ impl<const SIZE: usize> Write for ManifestChunkWriter<SIZE> {
 }
 
 /// Returns the staging blob storage of `region_id`, a region in the same table as `region`.
-fn staging_blob_storage(region: &MitoRegionRef, region_id: RegionId) -> StagingBlobStorage {
+pub(crate) fn staging_blob_storage(
+    region: &MitoRegionRef,
+    region_id: RegionId,
+) -> StagingBlobStorage {
     let dir = region.access_layer().build_region_dir(region_id);
     StagingBlobStorage::new(
         staging_blob_path(&manifest_dir(&dir)),

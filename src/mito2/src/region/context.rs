@@ -22,7 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use common_telemetry::{error, info, warn};
 use snafu::ensure;
 use store_api::ManifestVersion;
-use store_api::region_request::StagingPartitionDirective;
+use store_api::region_engine::SplitPhase;
+use store_api::region_request::{ApplyStagingManifestRequest, StagingPartitionDirective};
 use store_api::storage::{RegionId, SequenceNumber};
 use tokio::sync::{RwLock, RwLockWriteGuard};
 use tokio_util::sync::CancellationToken;
@@ -385,6 +386,35 @@ impl ManifestWriter<'_> {
         self.ctx
             .update_committed_action(LeaderState::NORMAL, RegionMetaAction::Edit(edit))
             .await
+    }
+
+    /// Publishes the files of the split manifest in `request` to this private split target, unless
+    /// it already imported them. `build_edit` checks them against the current manifest. `install`
+    /// runs under the manifest lock, so whoever finds the import recorded also finds its files.
+    pub(crate) async fn split_import(
+        self,
+        phase: SplitPhase,
+        request: &ApplyStagingManifestRequest,
+        build_edit: impl FnOnce(&RegionManifest) -> Result<RegionEdit>,
+        install: impl FnOnce(RegionEdit),
+    ) -> Result<()> {
+        let mut manager = self.ctx.manager.write().await;
+        let Some(manifest) = self.ctx.split_import_target(&manager, phase, request)? else {
+            return Ok(());
+        };
+        let mut edit = build_edit(&manifest)?;
+        self.ctx.intern_edit_partition_exprs(&mut edit);
+        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
+        let pending = self
+            .ctx
+            .update_locked(&mut manager, action_list, ManifestTarget::Committed)
+            .await?;
+        install(edit);
+        self.ctx
+            .state_control
+            .record_split_import(phase, request.manifest_path.clone());
+        self.ctx.unlock_and_fire(manager, pending).await;
+        Ok(())
     }
 
     /// Publishes a schema change during Alter.

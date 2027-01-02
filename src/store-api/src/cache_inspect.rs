@@ -43,6 +43,47 @@ pub const CACHED_SIZE: &str = "cached_size";
 /// Resident bytes in the corresponding cache budget.
 pub const CACHED_INDEX_SIZE: &str = "cached_index_size";
 
+/// Local budgets exposed by the engine and the groups accepted by CLEAR_CACHE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case", ascii_case_insensitive)]
+pub enum CacheTarget {
+    All,
+    Disk,
+    Memory,
+    WriteCacheData,
+    WriteCacheIndex,
+    Manifest,
+    InvertedIndexMeta,
+    InvertedIndexContent,
+    BloomFilterIndexMeta,
+    BloomFilterIndexContent,
+    SstMeta,
+    Vector,
+    SelectorResult,
+    PrefilterResult,
+    SstDecodedMeta,
+    SstPage,
+    PuffinMetadata,
+    RangeResult,
+    IndexResult,
+}
+
+impl CacheTarget {
+    /// Whether this selection includes the given individual budget.
+    pub fn includes(self, budget: Self) -> bool {
+        let disk = matches!(
+            budget,
+            Self::WriteCacheData | Self::WriteCacheIndex | Self::Manifest
+        );
+        match self {
+            Self::All => true,
+            Self::Disk => disk,
+            Self::Memory => !disk,
+            _ => self == budget,
+        }
+    }
+}
+
 /// Occupancy of one local cache budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheEntry {

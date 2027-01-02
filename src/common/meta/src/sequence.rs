@@ -89,6 +89,10 @@ impl ResourceIdAllocator for Sequence {
         self.next().await
     }
 
+    async fn next_batch(&self, count: usize) -> Result<Vec<u64>> {
+        self.next_batch(count).await
+    }
+
     async fn peek(&self) -> Result<u64> {
         self.peek().await
     }
@@ -107,6 +111,12 @@ impl Sequence {
     pub async fn next(&self) -> Result<u64> {
         let mut inner = self.inner.lock().await;
         inner.next().await
+    }
+
+    /// Allocates exactly `count` unique IDs in ascending order. They need not be contiguous.
+    pub async fn next_batch(&self, count: usize) -> Result<Vec<u64>> {
+        let mut inner = self.inner.lock().await;
+        inner.next_batch(count).await
     }
 
     /// Returns the range of available sequences.
@@ -176,7 +186,7 @@ impl Inner {
                     self.range = None;
                 }
                 None => {
-                    let range = self.next_range().await?;
+                    let range = self.next_range(self.next, 1).await?;
                     self.next = range.start;
                     self.range = Some(range);
                     debug!(
@@ -191,6 +201,30 @@ impl Inner {
             err_msg: format!("{}.next()", self.name),
         }
         .fail()
+    }
+
+    /// Allocates exactly `count` unique IDs in ascending order from the local cache,
+    /// reserving a new range from the remote sequence if the cache is insufficient.
+    async fn next_batch(&mut self, count: usize) -> Result<Vec<u64>> {
+        let mut ids = Vec::with_capacity(count);
+        // Another allocator can reserve IDs between our cached tail and the new range.
+        let cached = self.range.as_ref().map_or(0, |range| range.end - self.next);
+        let take = cached.min(count as u64);
+        let remaining = count as u64 - take;
+        if remaining > 0 {
+            // Reserve the new range before consuming the cached IDs so a failed
+            // reservation leaves the cached IDs available.
+            let start = self.next + take;
+            let range = self.next_range(start, remaining).await?;
+            ids.extend(self.next..start);
+            ids.extend(range.start..range.start + remaining);
+            self.next = range.start + remaining;
+            self.range = Some(range);
+        } else {
+            ids.extend(self.next..self.next + take);
+            self.next += take;
+        }
+        Ok(ids)
     }
 
     /// Returns the current value from remote storage without advancing the sequence.
@@ -213,9 +247,8 @@ impl Inner {
         Ok(next)
     }
 
-    pub async fn next_range(&self) -> Result<Range<u64>> {
+    async fn next_range(&self, mut start: u64, required: u64) -> Result<Range<u64>> {
         let key = self.name.as_bytes();
-        let mut start = self.next;
 
         let mut expect = if start == self.initial {
             vec![]
@@ -224,16 +257,16 @@ impl Inner {
         };
 
         for _ in 0..self.force_quit {
-            let step = self.step.min(self.max - start);
+            let step = self.step.max(required).min(self.max.saturating_sub(start));
 
             ensure!(
-                step > 0,
+                self.step > 0 && step >= required,
                 error::NextSequenceSnafu {
                     err_msg: format!("next sequence exhausted, max: {}", self.max)
                 }
             );
 
-            // No overflow: step <= self.max - start -> step + start <= self.max <= u64::MAX
+            // No overflow: step <= self.max.saturating_sub(start), and the ensure! above rejects step == 0.
             let value = u64::to_le_bytes(start + step);
 
             let req = CompareAndPutRequest {
@@ -457,6 +490,59 @@ mod tests {
             .step(10)
             .build();
         assert_eq!(seq.next().await.unwrap(), 1048);
+    }
+
+    #[tokio::test]
+    async fn test_batch_uses_cache_and_skips_other_allocators() {
+        let kv = Arc::new(MemoryKvBackend::default());
+        let seq = SequenceBuilder::new("tables", kv.clone()).step(10).build();
+        let other = SequenceBuilder::new("tables", kv).step(10).build();
+        assert!(seq.next_batch(0).await.unwrap().is_empty());
+        assert_eq!(0, seq.peek().await.unwrap());
+        assert_eq!(0, seq.next().await.unwrap());
+        assert_eq!(vec![1, 2], seq.next_batch(2).await.unwrap());
+        assert_eq!(10, other.next().await.unwrap());
+        let ids = seq.next_batch(80_000).await.unwrap();
+        assert!(ids.into_iter().eq((3..10).chain(20..80_013)));
+        assert_eq!(80_013, seq.peek().await.unwrap());
+        assert_eq!(11, other.next().await.unwrap());
+        assert_eq!(80_013, seq.next().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_small_batch_on_fresh_sequence_continues_from_cache() {
+        let kv = Arc::new(MemoryKvBackend::default());
+        let seq = SequenceBuilder::new("tables", kv.clone()).step(10).build();
+        let other = SequenceBuilder::new("tables", kv).step(10).build();
+        assert_eq!(vec![0, 1, 2], seq.next_batch(3).await.unwrap());
+        assert_eq!(10, other.next().await.unwrap());
+        assert_eq!(3, seq.next().await.unwrap());
+        assert_eq!(vec![4, 5, 6, 7], seq.next_batch(4).await.unwrap());
+        assert_eq!(vec![8, 9], seq.next_batch(2).await.unwrap());
+        assert_eq!(20, seq.next().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_exhausted_batch_preserves_last_table_id() {
+        let last = u64::from(u32::MAX);
+        let seq = SequenceBuilder::new("tables", Arc::new(MemoryKvBackend::default()))
+            .initial(last - 10)
+            .step(10)
+            .max(last + 1)
+            .build();
+        assert_eq!(last - 10, seq.next().await.unwrap());
+        assert!(seq.next_batch(11).await.is_err());
+        assert_eq!(last, seq.peek().await.unwrap());
+        assert!(
+            seq.next_batch(9)
+                .await
+                .unwrap()
+                .into_iter()
+                .eq(last - 9..last)
+        );
+        assert!(seq.next_batch(2).await.is_err());
+        assert_eq!(last, seq.next().await.unwrap());
+        assert!(seq.next().await.is_err());
     }
 
     #[tokio::test]

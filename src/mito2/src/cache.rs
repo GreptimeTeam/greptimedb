@@ -693,18 +693,18 @@ impl PrefilterKey {
             bytes += self.filter_exprs.capacity() * mem::size_of::<Arc<Expr>>();
         }
         for predicate in &self.filter_exprs {
-            bytes += 2 * mem::size_of::<usize>() + prefilter_expr_size(predicate);
+            bytes += 2 * mem::size_of::<usize>() + predicate_expr_size(predicate);
         }
         if let Some(block) = &self.narthex_block {
             for predicate in block.predicates.iter() {
-                bytes += prefilter_expr_size(predicate);
+                bytes += predicate_expr_size(predicate);
             }
         }
         bytes
     }
 }
 
-fn prefilter_expr_size(predicate: &Expr) -> usize {
+pub(crate) fn predicate_expr_size(predicate: &Expr) -> usize {
     let mut bytes = 0;
     predicate
         .apply(|node| {
@@ -2583,6 +2583,28 @@ type SelectorResultCache = Cache<SelectorResultKey, Arc<SelectorResultValue>>;
 /// Maps partition-range scan key to cached flat batches.
 type RangeResultCacheRef = Arc<range_cache::RangeResultCache>;
 
+/// Drains disk evictions, including expired entries that Moka hides from iterators.
+/// Publishers take a shared lock so new fills cannot prolong the drain.
+async fn invalidate_disk_cache<K, V>(
+    cache: &moka::future::Cache<K, V>,
+    publication: &tokio::sync::RwLock<()>,
+) where
+    K: std::hash::Hash + Eq + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    let _clear = publication.write().await;
+    loop {
+        // Slow file deletions can exhaust a single maintenance pass before all
+        // eviction listeners have run. Refresh the cutoff on each pass.
+        cache.invalidate_all();
+        cache.run_pending_tasks().await;
+        if cache.entry_count() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -3641,6 +3663,27 @@ mod tests {
         assert_eq!(u32::MAX, decoded_meta_cache_weight(&key, &value));
     }
 
+    #[tokio::test]
+    async fn test_clear_cache_respects_vector_target() {
+        use store_api::cache_inspect::CacheTarget;
+
+        let cache = CacheManager::builder().vector_cache_size(4096).build();
+        let value = Value::Int64(10);
+        let vector: VectorRef = Arc::new(Int64Vector::from_slice([10, 10]));
+        let read = || cache.get_repeated_vector(&ConcreteDataType::int64_datatype(), &value);
+        for target in [CacheTarget::Vector, CacheTarget::Memory, CacheTarget::All] {
+            cache.put_repeated_vector(value.clone(), vector.clone());
+            let vectors = cache.vector_cache.as_ref().unwrap();
+            vectors.run_pending_tasks();
+            cache.clear_cache(CacheTarget::Disk).await;
+            assert_eq!(vectors.entry_count(), 1);
+            assert_eq!(read().unwrap(), vector);
+            cache.clear_cache(target).await;
+            assert_eq!(vectors.entry_count(), 0);
+            assert!(read().is_none());
+        }
+    }
+
     #[test]
     fn test_repeated_vector_cache() {
         let cache = CacheManager::builder().vector_cache_size(4096).build();
@@ -3833,7 +3876,7 @@ mod tests {
             scan: ScanRequestFingerprintBuilder {
                 read_columns: ReadColumns::new(std::iter::empty()),
                 read_column_types: vec![],
-                filters: vec!["tag_0 = 1".to_string()],
+                filters: vec![col("tag_0").eq(lit(1))],
                 time_filters: vec![],
                 series_row_selector: None,
                 append_mode: false,
@@ -3969,7 +4012,7 @@ mod tests {
             scan: ScanRequestFingerprintBuilder {
                 read_columns: ReadColumns::new(std::iter::empty()),
                 read_column_types: vec![],
-                filters: vec!["tag_0 = 1".to_string()],
+                filters: vec![col("tag_0").eq(lit(1))],
                 time_filters: vec![],
                 series_row_selector: None,
                 append_mode: false,

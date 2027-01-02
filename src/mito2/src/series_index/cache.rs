@@ -1050,11 +1050,35 @@ impl SeriesWriteFilter {
     }
 }
 
-/// Decides and records every series row of one index file.
+/// Decides which series rows to write and records pending cache updates for one index file.
 ///
-/// A writer owns one selection for its whole file, so every row of a series takes the same
-/// decision even when the series continues across batches or pages.
-pub(crate) struct SeriesSelection {
+/// Use the same selection for all batches of the file. A series that spans
+/// multiple batches contributes at most one entry to the delta.
+///
+/// ```
+/// use common_time::Timestamp;
+/// use common_time::timestamp::TimeUnit;
+/// use mito2::series_index::MetricSeriesId;
+/// use mito2::series_index::cache::{
+///     SeriesIndexCache, SeriesSelection, SeriesWriteDecision, SeriesWriteFilter,
+/// };
+///
+/// let cache = SeriesIndexCache::new(1 << 20, 3600, "frontend").unwrap();
+/// let scope = cache.acquire_scope(1, 0, 0).unwrap();
+/// let bounds = cache.bucket().bounds(0, TimeUnit::Millisecond).unwrap();
+/// let filter = SeriesWriteFilter::new(cache.clone(), scope, bounds);
+/// let mut selection = SeriesSelection::new(filter);
+/// let id = MetricSeriesId { table_id: 7, tsid: 42 };
+/// let mut decisions = Vec::new();
+/// for ts in [1, 2].map(Timestamp::new_millisecond) {
+///     selection.decide_batch(&[(id, (ts, ts))], &mut decisions);
+///     assert_eq!(decisions, [SeriesWriteDecision::WriteTight]);
+/// }
+/// let delta = selection.into_delta().unwrap();
+/// assert_eq!(delta.tight(), &[id]);
+/// assert_eq!(cache.probe(scope, id), SeriesWriteDecision::WriteTight);
+/// ```
+pub struct SeriesSelection {
     filter: Option<SeriesWriteFilter>,
     delta: Option<WrittenSeriesDelta>,
     /// Set by the first row written with the whole bucket, even when recording the row fails.
@@ -1077,8 +1101,8 @@ impl SeriesSelection {
         }
     }
 
-    /// Selection over an acquired window.
-    pub(crate) fn new(filter: SeriesWriteFilter) -> Self {
+    /// Starts a selection for one index file using the filter's cache window.
+    pub fn new(filter: SeriesWriteFilter) -> Self {
         let delta = filter.new_delta();
         Self {
             filter: Some(filter),
@@ -1113,10 +1137,13 @@ impl SeriesSelection {
         decision
     }
 
-    /// Batch decision for ordered `(id, range)` series runs, preserving exact
-    /// per-series continuation (`self.last`) and out-of-bucket (`WriteTight`) rules
-    /// while probing and recording in bulk.
-    pub(crate) fn decide_batch(
+    /// Replaces `out` with one decision per `(series ID, sample range)` in input order.
+    ///
+    /// Supply runs in series order across calls. Consecutive in-bucket runs of the
+    /// same series share the first decision. A range extending outside the bucket
+    /// gets [`SeriesWriteDecision::WriteTight`] without changing the pending delta
+    /// or the last in-bucket decision.
+    pub fn decide_batch(
         &mut self,
         items: &[(MetricSeriesId, FileTimeRange)],
         out: &mut Vec<SeriesWriteDecision>,
@@ -1235,8 +1262,11 @@ impl SeriesSelection {
         self.filter.as_ref().map(|filter| filter.cache.role())
     }
 
-    /// Rows to commit once the file is published.
-    pub(crate) fn into_delta(self) -> Option<WrittenSeriesDelta> {
+    /// Returns the pending cache updates, if any, within the cache's memory budget.
+    ///
+    /// Pass the delta to [`SeriesIndexCache::commit_written`] on the original cache
+    /// only after publishing the index. Drop it if publication fails.
+    pub fn into_delta(self) -> Option<WrittenSeriesDelta> {
         self.delta.filter(|delta| !delta.is_empty())
     }
 }

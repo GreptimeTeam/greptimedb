@@ -165,9 +165,27 @@ impl FunctionState {
                 Ok(ROWS)
             }
 
+            async fn warmup_table(
+                &self,
+                _table_name: TableName,
+                _range: Option<common_time::range::TimestampRange>,
+                _ctx: QueryContextRef,
+            ) -> Result<AffectedRows> {
+                Ok(ROWS)
+            }
+
             async fn flush(
                 &self,
                 _request: FlushTableRequest,
+                _ctx: QueryContextRef,
+            ) -> Result<AffectedRows> {
+                Ok(ROWS)
+            }
+
+            async fn clear_cache(
+                &self,
+                _node_id: Option<u64>,
+                _target: store_api::cache_inspect::CacheTarget,
                 _ctx: QueryContextRef,
             ) -> Result<AffectedRows> {
                 Ok(ROWS)

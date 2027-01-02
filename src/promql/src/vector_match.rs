@@ -730,6 +730,7 @@ fn binary_field(
         .collect();
 
     let one_groups = group(one, &matching.labels);
+    let side = if one_is_left { "left" } else { "right" };
     let mut one_duplicate: Option<(usize, &GroupKey)> = None;
     for (key, members) in &one_groups {
         let mut duplicate_at: Option<usize> = None;
@@ -746,7 +747,6 @@ fn binary_field(
                 } else if let Some(evidence) = &evidence {
                     // Not evaluated here may still be evaluated globally: another partition may
                     // hold the other side. Record it and judge once every partition has reported.
-                    let side = if one_is_left { "left" } else { "right" };
                     evidence.evidence.record_candidate(
                         evidence.node,
                         evidence.field,
@@ -764,6 +764,15 @@ fn binary_field(
         if let Some(point) = duplicate_at
             && one_duplicate.is_none_or(|(first, _)| point < first)
         {
+            // The first step's one-side violation outranks every possible pairing error.
+            if point == 0 {
+                budget.phase(metadata.tables.saturating_add(metadata.errors))?;
+                return Err(DataFusionError::Execution(duplicate_message(
+                    key,
+                    side,
+                    timestamp_at(point),
+                )));
+            }
             one_duplicate = Some((point, key));
         }
     }
@@ -952,7 +961,6 @@ fn binary_field(
     // Prometheus fails at the first failing step. Within a step it checks the one side, then
     // matches, and only after the operator checks that result label sets are unique.
     if let Some((point, key)) = one_duplicate {
-        let side = if one_is_left { "left" } else { "right" };
         errors.push((point, 0, duplicate_message(key, side, timestamp_at(point))));
     }
     if let Some((point, group)) = implicit_many_to_one {

@@ -145,6 +145,14 @@ pub(crate) fn test_new_partition_info_cache(
 ///   PARTITION r3 VALUES LESS THAN (MAXVALUE, MAXVALUE),
 /// )
 pub async fn create_partition_rule_manager(kv_backend: KvBackendRef) -> PartitionRuleManagerRef {
+    create_partition_rule_manager_with_leaders(kv_backend, [1, 2, 3]).await
+}
+
+/// Assigns the three test regions to the given leaders in region-number order.
+pub(crate) async fn create_partition_rule_manager_with_leaders(
+    kv_backend: KvBackendRef,
+    leaders: [u64; 3],
+) -> PartitionRuleManagerRef {
     let table_metadata_manager = TableMetadataManager::new(kv_backend.clone());
     let table_route_cache = test_new_table_route_cache(kv_backend.clone());
     let partition_info_cache = test_new_partition_info_cache(table_route_cache.clone());
@@ -180,7 +188,7 @@ pub async fn create_partition_rule_manager(kv_backend: KvBackendRef) -> Partitio
                         .as_json_str()
                         .unwrap(),
                     },
-                    leader_peer: Some(Peer::new(3, "")),
+                    leader_peer: Some(Peer::new(leaders[2], "")),
                     follower_peers: vec![],
                     leader_state: None,
                     leader_down_since: None,
@@ -208,7 +216,7 @@ pub async fn create_partition_rule_manager(kv_backend: KvBackendRef) -> Partitio
                         .as_json_str()
                         .unwrap(),
                     },
-                    leader_peer: Some(Peer::new(2, "")),
+                    leader_peer: Some(Peer::new(leaders[1], "")),
                     follower_peers: vec![],
                     leader_state: None,
                     leader_down_since: None,
@@ -228,7 +236,7 @@ pub async fn create_partition_rule_manager(kv_backend: KvBackendRef) -> Partitio
                         "partition_expr": ""
                     }))
                     .unwrap(),
-                    leader_peer: Some(Peer::new(1, "")),
+                    leader_peer: Some(Peer::new(leaders[0], "")),
                     follower_peers: vec![],
                     leader_state: None,
                     leader_down_since: None,

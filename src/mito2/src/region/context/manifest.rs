@@ -17,11 +17,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use snafu::ensure;
+use snafu::{OptionExt, ensure};
 use store_api::ManifestVersion;
+use store_api::region_engine::SplitPhase;
+use store_api::region_request::ApplyStagingManifestRequest;
 use tokio::sync::RwLockReadGuard;
 
-use crate::error::{RegionBusySnafu, Result};
+use crate::error::{InvalidRequestSnafu, RegionBusySnafu, Result};
 use crate::manifest::action::{RegionEdit, RegionManifest, RemovedFile};
 use crate::manifest::manager::RegionManifestManager;
 use crate::manifest::storage::staging::StagingBlobStorage;
@@ -105,6 +107,48 @@ impl RegionContext {
             return Ok(manifest);
         }
         stored
+    }
+
+    /// Checks whether a private split target still has to import the manifest of `request`.
+    pub(crate) async fn needs_split_import(
+        &self,
+        phase: SplitPhase,
+        request: &ApplyStagingManifestRequest,
+    ) -> Result<bool> {
+        let manager = self.manager.read().await;
+        let target = self.split_import_target(&manager, phase, request)?;
+        Ok(target.is_some())
+    }
+
+    /// Returns the manifest that the import of `request` changes, or `None` if the region already
+    /// imported it.
+    pub(crate) fn split_import_target(
+        &self,
+        manager: &RegionManifestManager,
+        phase: SplitPhase,
+        request: &ApplyStagingManifestRequest,
+    ) -> Result<Option<Arc<RegionManifest>>> {
+        let region_id = manager.manifest().metadata.region_id;
+        let is_new = self.state_control.check_split_import(
+            phase,
+            request.central_region_id,
+            &request.manifest_path,
+        )?;
+        // Nothing resolves an import whose result is unknown, so a retry must not wait for it.
+        let manifest = manager
+            .committed_manifest_if_certain()
+            .context(InvalidRequestSnafu {
+                region_id,
+                reason: "An earlier import may have been saved",
+            })?;
+        ensure!(
+            manifest.metadata.partition_expr.as_ref() == Some(&request.partition_expr),
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!("Partition expression is not {}", request.partition_expr),
+            }
+        );
+        Ok(is_new.then_some(manifest))
     }
 
     /// Reuses a current local snapshot only if the staging session survives the storage listing.

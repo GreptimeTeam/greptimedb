@@ -6907,6 +6907,404 @@ async fn native_partial_projection_tracks_temporality_dependency() {
     }
 }
 
+/// Whether `filters` carries a regex matcher on `label`, whatever pattern text the planner anchors
+/// it to.
+fn carries_regex(filters: &[DfExpr], label: &str) -> bool {
+    filters.iter().any(|filter| {
+        matches!(filter, DfExpr::BinaryExpr(binary)
+            if binary.op == Operator::RegexMatch && binary.left.as_ref() == &col(label))
+    })
+}
+
+/// The patterns `filters` states on `label`, anchored as the parser states a matcher.
+fn regex_patterns(filters: &[DfExpr], label: &str) -> Vec<String> {
+    filters
+        .iter()
+        .filter_map(|filter| match filter {
+            DfExpr::BinaryExpr(binary)
+                if binary.op == Operator::RegexMatch && binary.left.as_ref() == &col(label) =>
+            {
+                match binary.right.as_ref() {
+                    DfExpr::Literal(ScalarValue::Utf8(Some(pattern)), _) => Some(pattern.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a `Partial` producer reads its region's bare scan, the shape only a proven whole-series
+/// route places on the regions.
+fn runs_a_regional_partial(plan: &LogicalPlan) -> bool {
+    fused_stages(plan).into_iter().any(|fused| {
+        matches!(
+            &fused.tree().root().expr,
+            NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial
+        ) && fused
+            .children()
+            .iter()
+            .any(|child| matches!(child, LogicalPlan::TableScan(_)))
+    })
+}
+
+/// A match forwards the matcher on the labels it joins by to both operands, and keeps one stated on
+/// any other label on the side that states it: the aggregate's regional scan filters on the grouping
+/// regex and never on the many side's `instance` regex, which that side's own scan carries.
+#[tokio::test]
+async fn native_binary_aggregate_operands_project_and_preserve_filters() {
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    let tags = ["job", "instance", "pod"];
+    for (query, aggregate_index, group, many_is_aggregate) in [
+        (
+            r#"some_metric{job=~"a.*",instance=~"a|b"} * on(job) group_left() max by(job)(some_metric)"#,
+            1,
+            "job",
+            false,
+        ),
+        (
+            r#"max by(job)(some_metric) * on(job) group_right() some_metric{job=~"a.*",instance=~"a|b"}"#,
+            0,
+            "job",
+            false,
+        ),
+        (
+            r#"count(some_metric{job=~"a.*",instance=~"a|b"} * on(job) group_left() max by(job)(some_metric))"#,
+            1,
+            "job",
+            false,
+        ),
+        (
+            r#"2 * (some_metric{job=~"a.*",instance=~"a|b"} * on(job) group_left() max by(job)(some_metric))"#,
+            1,
+            "job",
+            false,
+        ),
+        (
+            r#"some_metric{pod=~"a.*",instance=~"a|b"} / on(pod) group_left() sum by(pod)(some_metric)"#,
+            1,
+            "pod",
+            false,
+        ),
+        (
+            r#"max by(job,pod)(some_metric{job=~"a.*",instance=~"a|b"}) * on(job) group_left() max by(job)(some_metric)"#,
+            1,
+            "job",
+            true,
+        ),
+    ] {
+        let plan = build_dist_count_projection_plan(
+            query,
+            count_projection_metric_provider(&tags, true).await,
+            &state,
+        )
+        .await;
+        let display = plan.display_indent_schema().to_string();
+        let scans = table_scans(&plan);
+        assert_eq!(2, scans.len(), "{query}: {display}");
+        for scan in &scans {
+            assert!(
+                carries_regex(&scan.filters, group),
+                "{query}: the grouping regex is absent from a scan: {display}"
+            );
+            assert!(
+                scan.filters
+                    .iter()
+                    .any(|filter| format!("{filter:?}").contains("__table_id")),
+                "{query}: {display}"
+            );
+            assert!(
+                scan.filters
+                    .iter()
+                    .any(|filter| format!("{filter:?}").contains("timestamp")),
+                "{query}: {display}"
+            );
+        }
+        assert!(
+            carries_regex(&scans[1 - aggregate_index].filters, "instance"),
+            "{query}: the many side's instance regex filters its own scan: {display}"
+        );
+        assert!(
+            !carries_regex(&scans[aggregate_index].filters, "instance"),
+            "{query}: the many-only instance regex must not reach the aggregate scan: {display}"
+        );
+        let projected_tags = |scan: &datafusion::logical_expr::TableScan| {
+            tags.iter()
+                .copied()
+                .filter(|tag| {
+                    scan.projected_schema
+                        .fields()
+                        .iter()
+                        .any(|field| field.name() == *tag)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            vec![group],
+            projected_tags(&scans[aggregate_index]),
+            "{query}: {display}"
+        );
+        assert_eq!(
+            if many_is_aggregate {
+                vec!["job", "pod"]
+            } else {
+                tags.to_vec()
+            },
+            projected_tags(&scans[1 - aggregate_index]),
+            "{query}: {display}"
+        );
+        for scan in &scans {
+            for column in ["field_0", "timestamp", "__table_id", "__tsid"] {
+                assert!(
+                    scan.projected_schema
+                        .fields()
+                        .iter()
+                        .any(|field| field.name() == column),
+                    "{query}: missing {column}: {display}"
+                );
+            }
+        }
+        let finals = fused_stages(&plan)
+            .into_iter()
+            .filter(|fused| fused.reads_aggregate_state())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            if many_is_aggregate { 2 } else { 1 },
+            finals.len(),
+            "{query}: {display}"
+        );
+        for final_node in finals {
+            let partial = partial_below(final_node)
+                .unwrap_or_else(|| panic!("{query}: no Partial: {display}"));
+            assert!(
+                matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
+                "{query}: {display}"
+            );
+            assert!(final_node.tree().root().any(&|node| matches!(&node.expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Final)), "{query}: {display}");
+            assert_eq!(
+                Some("some_metric"),
+                partial.binding().metric_name.as_deref(),
+                "{query}: {display}"
+            );
+            assert_eq!(
+                tags.to_vec(),
+                partial
+                    .binding()
+                    .tags
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                "{query}: {display}"
+            );
+        }
+        if !query.starts_with("count(") {
+            // A grouping aggregate publishes only its grouping labels, so `max by (job, pod)`
+            // leaves `instance` out of the result.
+            let output_tags: &[&str] = if many_is_aggregate {
+                &["job", "pod", "__name__"]
+            } else {
+                &["job", "instance", "pod", "__name__"]
+            };
+            assert_eq!(
+                expected_native_column_names(query, output_tags),
+                sorted_column_names(&plan),
+                "{query}: {display}"
+            );
+        } else {
+            assert_eq!(
+                expected_native_column_names(query, &["__name__"]),
+                sorted_column_names(&plan),
+                "{query}: {display}"
+            );
+        }
+    }
+}
+
+/// The projection a proven route's `Partial` may narrow is the scan's own: a table without the
+/// verified Narthex rewrite keeps every tag it reads, and a route that proves no series spans
+/// regions places no `Partial` on the regions at all - the split, when the shape has one, stays the
+/// frontend's.
+#[tokio::test]
+async fn native_binary_aggregate_projection_keeps_unproven_inputs() {
+    for (state, narthex, regional_partial) in [
+        (build_dist_query_engine_state(), true, false),
+        (
+            build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await,
+            false,
+            true,
+        ),
+    ] {
+        let query = r#"some_metric{job=~"a.*"} * on(job) group_left() max by(job)(some_metric)"#;
+        let tags = ["job", "instance", "pod"];
+        let plan = build_dist_count_projection_plan(
+            query,
+            count_projection_metric_provider(&tags, narthex).await,
+            &state,
+        )
+        .await;
+        let display = plan.display_indent_schema().to_string();
+        assert_eq!(
+            regional_partial,
+            runs_a_regional_partial(&plan),
+            "{query}: a proven route places the Partial on the regions and only a verified Narthex \
+             rewrite narrows its scan, while an unproven route keeps no regional Partial: {display}"
+        );
+        for scan in table_scans(&plan) {
+            for tag in tags {
+                assert!(
+                    scan.projected_schema
+                        .fields()
+                        .iter()
+                        .any(|field| field.name() == tag),
+                    "{query}: {display}"
+                );
+            }
+        }
+    }
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    for query in [
+        r#"some_metric{job=~"prod.+"} * on(job) group_left() max by(__name__,job)(some_metric)"#,
+        r#"some_metric{job=~"prod.+"} * on(job) group_left() topk(1, max by(job)(some_metric))"#,
+    ] {
+        let plan = build_dist_count_projection_plan(
+            query,
+            count_projection_metric_provider(&["job", "instance", "pod"], true).await,
+            &state,
+        )
+        .await;
+        let display = plan.display_indent_schema().to_string();
+        let scans = table_scans(&plan);
+        assert_eq!(2, scans.len(), "{query}: {display}");
+        assert_eq!(1, scans.iter().filter(|scan| scan.filters.iter().any(|filter| matches!(filter, DfExpr::BinaryExpr(binary) if binary.op == Operator::RegexMatch && binary.left.as_ref() == &col("job")))).count(), "{query}: {display}");
+        if query.contains("__name__") {
+            assert!(find_final_split(&plan).is_none(), "{query}: {display}");
+        }
+    }
+}
+
+/// A nested match constrains the one side of its own layer only: in `A + (B * C)` the inner `job`
+/// matcher reaches `C`'s scan, while `B`'s `instance` matcher, `C`'s own `pod` matcher and the
+/// untouched `A` stay on the scans that state them.
+#[tokio::test]
+async fn native_nested_matches_constrain_only_their_own_one_side() {
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    let tags = ["job", "instance", "pod"];
+    // Each occurrence states a pattern no other occurrence states; `one_side_of` names the many side
+    // of the layer the occurrence is the one side of.
+    for (query, occurrences) in [
+        (
+            r#"some_metric{job=~"a-job.+",instance=~"a-instance.+"} + (some_metric{job=~"b-job.+",instance=~"b-instance.+"} * on(job) group_left() max by(job)(some_metric{pod=~"c-pod.+"}))"#,
+            &[
+                ("a", &["instance", "job"][..], None),
+                ("b", &["instance", "job"][..], None),
+                ("c", &["pod"][..], Some("b")),
+            ][..],
+        ),
+        (
+            r#"(some_metric{job=~"a-job.+",instance=~"a-instance.+"} * on(job) group_left() max by(job)(some_metric{pod=~"b-pod.+"})) + (some_metric{job=~"c-job.+",instance=~"c-instance.+"} * on(job) group_left() max by(job)(some_metric{pod=~"d-pod.+"}))"#,
+            &[
+                ("a", &["instance", "job"][..], None),
+                ("b", &["pod"][..], Some("a")),
+                ("c", &["instance", "job"][..], None),
+                ("d", &["pod"][..], Some("c")),
+            ][..],
+        ),
+    ] {
+        let plan = build_dist_count_projection_plan(
+            query,
+            count_projection_metric_provider(&tags, true).await,
+            &state,
+        )
+        .await;
+        let display = plan.display_indent_schema().to_string();
+        assert!(
+            find_fused_series(&plan).is_some(),
+            "{query}: the statement stays native: {display}"
+        );
+        let scans = table_scans(&plan);
+        assert_eq!(occurrences.len(), scans.len(), "{query}: {display}");
+        // The only scan stating `marker` as a regex matcher on `label`.
+        let scan_of = |marker: &str, label: &str| -> usize {
+            let mut found = scans
+                .iter()
+                .enumerate()
+                .filter(|(_, scan)| {
+                    regex_patterns(&scan.filters, label)
+                        .iter()
+                        .any(|pattern| pattern.contains(marker))
+                })
+                .map(|(index, _)| index);
+            let Some(index) = found.next() else {
+                panic!("{query}: no scan states `{marker}`: {display}");
+            };
+            assert!(
+                found.next().is_none(),
+                "{query}: one scan states `{marker}`: {display}"
+            );
+            index
+        };
+        for (letter, stated, one_side_of) in occurrences {
+            // The first label an occurrence states is never a matching key, so no layer copies it.
+            let located_by = stated[0];
+            let scan = &scans[scan_of(&format!("{letter}-{located_by}"), located_by)];
+            for label in ["job", "instance", "pod"] {
+                if stated.contains(&label) {
+                    let own = regex_patterns(&scan.filters, label);
+                    assert_eq!(
+                        1,
+                        own.len(),
+                        "{query}: `{letter}` states one {label} matcher: {display}"
+                    );
+                    assert!(
+                        own[0].contains(&format!("{letter}-{label}")),
+                        "{query}: `{letter}` keeps its own {label} matcher: {display}"
+                    );
+                } else if label != "job" || one_side_of.is_none() {
+                    assert!(
+                        regex_patterns(&scan.filters, label).is_empty(),
+                        "{query}: `{letter}` carries no {label} matcher it did not state: {display}"
+                    );
+                }
+            }
+            if let Some(many) = one_side_of {
+                let many_scan = &scans[scan_of(&format!("{many}-instance"), "instance")];
+                assert_eq!(
+                    regex_patterns(&many_scan.filters, "job"),
+                    regex_patterns(&scan.filters, "job"),
+                    "{query}: the one side `{letter}` takes `{many}`'s job matcher alone: {display}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_nested_aggregate_operand_planning_is_bounded() {
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    let mut query = "some_metric".to_string();
+    for _ in 0..8 {
+        query = format!("({query}) + on(job) group_left() max by(job)(some_metric)");
+        let _ = take_native_attempts();
+        let plan = build_dist_count_projection_plan(
+            &query,
+            count_projection_metric_provider(&["job", "instance", "pod"], true).await,
+            &state,
+        )
+        .await;
+        assert_eq!(
+            1,
+            take_native_attempts(),
+            "{query}: {}",
+            plan.display_indent()
+        );
+        assert!(
+            find_final_split(&plan).is_some(),
+            "{query}: {}",
+            plan.display_indent()
+        );
+    }
+}
+
 /// A label rewrite collects the label set it collapses before the aggregate above answers, so the
 /// fold stays complete over the canonical merge and the scan below keeps the rewritten tag.
 #[tokio::test]
@@ -23450,6 +23848,118 @@ async fn native_discovered_selector_aggregate_runs_a_partial_per_metric_on_the_r
                 "`{query}`: the region runs the Partial stage: {analyzed_display}"
             );
         }
+    }
+}
+
+/// A discovered selector answers one frame per metric it names, so a region cannot rank it as a
+/// candidate: the regions evaluate the selector prefix and the statement ranks their frames.
+///
+/// The candidate the dist planner moves below a merge scan stands on a bare scan of one named
+/// metric. A `topk` over a discovered selector that was admitted as a candidate published a `Union`
+/// of per-metric producers instead, which no pairing proof matches: the analyzed plan left a
+/// row-wise merge scan under the ranking and physical planning refused that node.
+///
+/// A `rate` drops the metric name, so the two discovered metrics can agree on every remaining
+/// label: its frames are collected into canonical label sets before the ranking reads them, while a
+/// selector that keeps the name ranks the per-metric producers directly.
+#[tokio::test]
+async fn native_discovered_selector_ranking_stays_in_the_frontend() {
+    for (query, canonical_boundary) in [
+        (r#"topk(1, {__name__=~"alpha_total|beta_total"})"#, false),
+        (
+            r#"sum(topk(1, {__name__=~"alpha_total|beta_total"}))"#,
+            false,
+        ),
+        (
+            r#"topk(1, rate({__name__=~"alpha_total|beta_total"}[5m]))"#,
+            true,
+        ),
+    ] {
+        let (provider, catalog_manager, physical_table) =
+            metric_discovery_provider_with_catalog(&["alpha_total", "beta_total"], "job").await;
+        let state =
+            dist_query_engine_state_with_single_region(catalog_manager, physical_table).await;
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            provider,
+            &build_eval_stmt(query),
+            &state,
+            None,
+            true,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` plans natively: {error}"));
+        let config = state.session_state().config_options().clone();
+        let analyzed = state
+            .session_state()
+            .analyzer()
+            .rules
+            .iter()
+            .find(|rule| rule.name() == "DistPlannerAnalyzer")
+            .expect("the distributed planner is a rule of this state")
+            .analyze(plan, &config)
+            .unwrap();
+        let analyzed_display = analyzed.display_indent().to_string();
+        for fused in fused_stages(&analyzed) {
+            assert!(
+                !promql::native::plan::isolated_candidate_ranking(fused.tree().root()),
+                "`{query}`: no region ranks a whole discovered selector: {analyzed_display}"
+            );
+        }
+        // The ranking reads the frames the producers above the regions publish, and the two
+        // discovered metrics reach those producers as one cut. A window that drops the name has its
+        // frames collected into canonical label sets first, so its ranking reads that collection
+        // over the cut.
+        let ranks_a_frame = |fused: &FusedSeries| {
+            fused.tree().root().any(&|node| {
+                matches!(&node.expr, NativeExpr::Vector { op: BoundVectorOp::TopK { .. }, input }
+                    if matches!(input.expr, NativeExpr::Input(_)))
+            })
+        };
+        let ranking = fused_stages(&analyzed)
+            .into_iter()
+            .find(|fused| ranks_a_frame(fused))
+            .unwrap_or_else(|| {
+                panic!("`{query}`: the ranking stays on the frontend: {analyzed_display}")
+            });
+        let producers = if canonical_boundary {
+            let [child] = ranking.children() else {
+                panic!("`{query}`: the ranking reads one canonical merge: {analyzed_display}");
+            };
+            let LogicalPlan::Extension(extension) = child else {
+                panic!("`{query}`: the ranking reads a canonical merge: {analyzed_display}");
+            };
+            let merge = extension
+                .node
+                .as_any()
+                .downcast_ref::<FusedSeries>()
+                .unwrap_or_else(|| {
+                    panic!("`{query}`: the canonical merge is a fused stage: {analyzed_display}")
+                });
+            assert!(
+                merge.is_canonical_producer(),
+                "`{query}`: the window's frames are collected into canonical label sets: {analyzed_display}"
+            );
+            let [producers] = merge.children() else {
+                panic!(
+                    "`{query}`: the canonical merge reads the two per-metric producers: {analyzed_display}"
+                );
+            };
+            producers
+        } else {
+            let [producers] = ranking.children() else {
+                panic!("`{query}`: the ranking reads one cut of producers: {analyzed_display}");
+            };
+            producers
+        };
+        assert!(
+            matches!(producers, LogicalPlan::Union(_)),
+            "`{query}`: each discovered metric keeps its own producer: {analyzed_display}"
+        );
+        let (merges, _) = merge_scans_and_redeclarations(&analyzed);
+        assert_eq!(
+            2, merges,
+            "`{query}`: each discovered metric reads its own region: {analyzed_display}"
+        );
     }
 }
 

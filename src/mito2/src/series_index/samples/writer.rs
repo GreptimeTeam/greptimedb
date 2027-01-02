@@ -1702,7 +1702,9 @@ mod tests {
             let rows = values.len();
             let decoded = match payload.encoding {
                 SHUFFLED_FLOAT64_ENCODING => codec::decode_shuffled_float(&bytes, rows, 0..rows),
-                DECIMAL_FLOAT64_ENCODING => codec::decode_decimal_float(&bytes, rows, 0..rows),
+                DECIMAL_FLOAT64_ENCODING => {
+                    codec::decode_decimal_float(&bytes, rows, 0..rows).map(|(values, _)| values)
+                }
                 DECIMAL_PLANES_ENCODING => codec::decode_decimal_planes(&bytes, rows, 0..rows),
                 other => panic!("{name}: unexpected encoding {other}"),
             }

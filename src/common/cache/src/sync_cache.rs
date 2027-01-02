@@ -69,6 +69,12 @@ where
         self.inner.run_pending_tasks();
     }
 
+    /// Invalidates all resident entries. Existing readers may retain their values.
+    pub fn invalidate_all(&self) {
+        self.inner.invalidate_all();
+        self.run_pending_tasks();
+    }
+
     /// Samples cache occupancy without touching the admission policy.
     pub fn stats(&self) -> crate::CacheStats {
         crate::CacheStats::from_sync_cache(&self.inner)
