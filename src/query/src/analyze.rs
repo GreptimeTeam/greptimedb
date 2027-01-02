@@ -43,7 +43,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sqlparser::ast::AnalyzeFormat;
 
-use crate::dist_plan::MergeScanExec;
+use crate::dist_plan::{MergeScanExec, RemotePlan};
 
 const STAGE: &str = "stage";
 const NODE: &str = "node";
@@ -151,15 +151,10 @@ pub fn analyze_plan_metrics_to_json_value(
 
     let _ = input.apply(|plan| {
         if let Some(merge_scan) = plan.downcast_ref::<MergeScanExec>() {
-            for (node, metric) in merge_scan.sub_stage_metrics().into_iter().enumerate() {
-                stages.push(json!({
-                    "stage": 1,
-                    "node": node,
-                    "plan": JsonMetrics::from_record_batch_metrics_with_mode(
-                        metric,
-                        estimated_rows_mode,
-                    ),
-                }));
+            for (node, remote) in merge_scan.analyze_regions(verbose).into_iter().enumerate() {
+                if let Some(plan) = remote.into_json(estimated_rows_mode) {
+                    stages.push(json!({"stage": 1, "node": node, "plan": plan}));
+                }
             }
         }
         Ok(TreeNodeRecursion::Continue)
@@ -341,6 +336,19 @@ fn create_output_batch(
 ) -> DfResult<DfRecordBatch> {
     let mut builder = AnalyzeOutputBuilder::new(schema);
 
+    // Freeze each verbose scan before formatting the parent. A buffered
+    // partition may still be completing a poll after its consumer stopped.
+    let mut remote_plans = Vec::new();
+    input.apply(|plan| {
+        if let Some(scan) = plan.downcast_ref::<MergeScanExec>() {
+            if verbose {
+                scan.finish_analyze();
+            }
+            remote_plans.extend(scan.analyze_regions(verbose).into_iter().enumerate());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+
     // Treat the current stage as stage 0. Fetch its metrics
     let mut collector = MetricCollector::with_estimated_rows(verbose, stage_0_estimated_rows);
     // Safety: metric collector won't return error
@@ -350,23 +358,71 @@ fn create_output_batch(
     // Append the metrics of the current stage
     builder.append_metric(0, 0, metrics_to_string(stage_0_metrics, format, verbose)?);
 
-    // Find merge scan and append its sub_stage_metrics
-    input.apply(|plan| {
-        if let Some(merge_scan) = plan.downcast_ref::<MergeScanExec>() {
-            let sub_stage_metrics = merge_scan.sub_stage_metrics();
-            for (node, metric) in sub_stage_metrics.into_iter().enumerate() {
-                builder.append_metric(1, node as _, metrics_to_string(metric, format, verbose)?);
-            }
-            // might have multiple merge scans, so continue
-            return Ok(TreeNodeRecursion::Continue);
+    for (node, remote) in remote_plans {
+        if let Some(content) = remote.render(format, verbose)? {
+            builder.append_metric(1, node as _, content);
         }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
+    }
 
     // Write total rows
     builder.append_total_rows(total_rows);
 
     builder.finish()
+}
+
+impl RemotePlan {
+    /// Only the text report has a row for a missing plan. Every JSON plan must
+    /// remain a real operator tree. Its absence is explicit in Stage 0 instead.
+    fn into_json(self, mode: EstimatedRowsMode) -> Option<JsonRemotePlan> {
+        let (metrics, partial_region) = match self {
+            Self::Available(metrics) => (metrics, None),
+            Self::Partial(region, metrics) => (metrics, Some(region)),
+            Self::Unavailable(_) => return None,
+        };
+        Some(JsonRemotePlan {
+            plan: JsonMetrics::from_record_batch_metrics_with_mode(
+                Arc::unwrap_or_clone(metrics),
+                mode,
+            ),
+            region_id: partial_region.map(|id| id.to_string()),
+            metrics_status: partial_region.map(|_| "partial"),
+        })
+    }
+
+    fn render(self, format: AnalyzeFormat, verbose: bool) -> DfResult<Option<String>> {
+        match (format, self) {
+            (AnalyzeFormat::TEXT, Self::Partial(region, metrics)) => Ok(Some(format!(
+                "region_id={region} metrics_status=partial\n{}",
+                metrics.display_with_verbose(verbose)
+            ))),
+            (AnalyzeFormat::TEXT, Self::Unavailable(region)) => Ok(Some(format!(
+                "region_id={region} metrics_status=unavailable"
+            ))),
+            (AnalyzeFormat::TEXT, Self::Available(metrics)) => {
+                Ok(Some(metrics.display_with_verbose(verbose).to_string()))
+            }
+            (AnalyzeFormat::JSON, remote) => remote
+                .into_json(EstimatedRowsMode::for_sql(verbose))
+                .map(|plan| serde_json::to_string(&plan))
+                .transpose()
+                .map_err(|e| DataFusionError::External(Box::new(e))),
+            (format, _) => Err(DataFusionError::NotImplemented(format!(
+                "AnalyzeFormat {format}",
+            ))),
+        }
+    }
+}
+
+/// Keeps the normal operator fields in SQL output order and annotates only
+/// the root of a partial remote plan.
+#[derive(Serialize)]
+struct JsonRemotePlan {
+    #[serde(flatten)]
+    plan: JsonMetrics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics_status: Option<&'static str>,
 }
 
 fn metrics_to_string(
@@ -376,11 +432,7 @@ fn metrics_to_string(
 ) -> DfResult<String> {
     match format {
         AnalyzeFormat::JSON => {
-            let mode = if verbose {
-                EstimatedRowsMode::All
-            } else {
-                EstimatedRowsMode::KnownOnly
-            };
+            let mode = EstimatedRowsMode::for_sql(verbose);
             Ok(JsonMetrics::from_record_batch_metrics_with_mode(metrics, mode).to_string())
         }
         AnalyzeFormat::TEXT => Ok(metrics.display_with_verbose(verbose).to_string()),
@@ -400,6 +452,12 @@ enum EstimatedRowsMode {
     /// Render known estimates and `{"rows": null, "precision": "absent"}`
     /// (verbose SQL `EXPLAIN ANALYZE VERBOSE FORMAT JSON` and terminal/timeout snapshots).
     All,
+}
+
+impl EstimatedRowsMode {
+    fn for_sql(verbose: bool) -> Self {
+        if verbose { Self::All } else { Self::KnownOnly }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -466,12 +524,10 @@ impl JsonMetrics {
         record_batch_metrics: RecordBatchMetrics,
         verbose: bool,
     ) -> Self {
-        let mode = if verbose {
-            EstimatedRowsMode::All
-        } else {
-            EstimatedRowsMode::KnownOnly
-        };
-        Self::from_record_batch_metrics_with_mode(record_batch_metrics, mode)
+        Self::from_record_batch_metrics_with_mode(
+            record_batch_metrics,
+            EstimatedRowsMode::for_sql(verbose),
+        )
     }
 
     fn from_record_batch_metrics_with_mode(
