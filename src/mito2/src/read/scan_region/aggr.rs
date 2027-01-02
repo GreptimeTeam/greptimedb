@@ -258,9 +258,9 @@ async fn count_term_rows(
 }
 
 /// Returns the rows of `file` that match `terms`, or `None` if its native
-/// postings can't decide them. Both depend only on the file's index, which a
-/// rebuild writes as a new version, so they are cached: repeated queries
-/// would otherwise decode the same postings, and positions for a phrase.
+/// postings can't decide them. Both depend only on the physical index and the
+/// file's row count, so they are cached: repeated queries would otherwise
+/// decode the same postings, and positions for a phrase.
 async fn exact_term_rows(
     applier: &FulltextIndexApplierRef,
     cache_strategy: &CacheStrategy,
@@ -270,15 +270,17 @@ async fn exact_term_rows(
 ) -> crate::error::Result<Option<Arc<RoaringBitmap>>> {
     let cache = cache_strategy.index_result_cache();
     let index_id = file.index_id();
-    let file_id = index_id.file_id.file_id();
-    let key = Arc::new(TermRowsKey {
-        index_version: index_id.version,
-        column_id,
-        clauses: terms.clauses.clone(),
-        negatives: terms.negatives.clone(),
+    let key = cache.map(|_| {
+        Arc::new(TermRowsKey {
+            index_id,
+            num_rows: file.num_rows(),
+            column_id,
+            clauses: terms.clauses.clone(),
+            negatives: terms.negatives.clone(),
+        })
     });
-    if let Some(cache) = cache
-        && let Some(rows) = cache.get_term_rows(file_id, &key).await
+    if let (Some(cache), Some(key)) = (cache, &key)
+        && let Some(rows) = cache.get_term_rows(key).await
     {
         return Ok(rows);
     }
@@ -291,12 +293,11 @@ async fn exact_term_rows(
             &terms.clauses,
             &terms.negatives,
         )
-        .await?
-        .map(Arc::new);
-    if let Some(cache) = cache {
-        cache.put_term_rows(file_id, key, rows.clone()).await;
-    }
-    Ok(rows)
+        .await?;
+    Ok(match (cache, key) {
+        (Some(cache), Some(key)) => cache.put_term_rows(key, rows).await,
+        _ => rows.map(Arc::new),
+    })
 }
 
 /// Which files' native postings prove the rows matching a scan's term

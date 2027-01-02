@@ -26,11 +26,12 @@ use index::target::IndexTarget;
 use prometheus::IntGauge;
 use roaring::RoaringBitmap;
 use snafu::IntoError;
-use store_api::storage::{ColumnId, FileId, IndexVersion};
+use store_api::storage::{ColumnId, FileId};
 
 use crate::error::{Error, Result, ScanSeriesSnafu};
 use crate::metrics::{CACHE_BYTES, CACHE_EVICTION, CACHE_HIT, CACHE_MISS, cache_loading_metrics};
 use crate::series_index::columnar::reader::{Decoded, DecodedProjection};
+use crate::sst::file::RegionIndexId;
 use crate::sst::index::fulltext_index::applier::builder::{
     FulltextLike, FulltextRegex, FulltextRequest, FulltextTerm, OrBranch, OrBranchLeaf,
 };
@@ -54,7 +55,7 @@ pub(crate) struct SeriesIndexKey {
 enum IndexResultKey {
     Parquet(PredicateKey, FileId),
     /// The rows of a file that term filters select, decided from its native postings.
-    TermRows(FileId, Arc<TermRowsKey>),
+    TermRows(Arc<TermRowsKey>),
     SeriesColumn(SeriesIndexKey),
     SeriesBlock(SeriesIndexKey),
 }
@@ -111,10 +112,13 @@ enum Uncached<T> {
     Error(Arc<Error>),
 }
 
-/// Term filters on a column, read from one version of a file's index.
+/// Term filters on a column, read from one physical index of a file.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TermRowsKey {
-    pub(crate) index_version: IndexVersion,
+    /// A copied region keeps the file id under another region.
+    pub(crate) index_id: RegionIndexId,
+    /// The index is only valid for the file's row count.
+    pub(crate) num_rows: usize,
     pub(crate) column_id: ColumnId,
     /// Each clause is a disjunction of terms.
     pub(crate) clauses: Vec<Vec<String>>,
@@ -205,34 +209,34 @@ impl IndexResultCache {
         Some(result.clone())
     }
 
-    /// Records the rows of `file_id` that the term filters of `key` select,
-    /// or `None` if its native postings can't decide them.
+    /// Records the rows that the term filters of `key` select, or `None` if
+    /// the native postings can't decide them, and returns the cached rows.
     pub(crate) async fn put_term_rows(
         &self,
-        file_id: FileId,
         key: Arc<TermRowsKey>,
-        rows: Option<Arc<RoaringBitmap>>,
-    ) {
+        rows: Option<RoaringBitmap>,
+    ) -> Option<Arc<RoaringBitmap>> {
+        // An in-place difference leaves spare capacity in array containers;
+        // the clone drops it so the serialized size bounds what the entry holds.
+        let rows = rows.map(|rows| Arc::new(rows.clone()));
         let retained = ENTRY_OVERHEAD
             .saturating_add(key.mem_usage())
             .saturating_add(rows.as_ref().map_or(0, |rows| rows.serialized_size()));
-        let Ok(weight) = u32::try_from(retained) else {
-            return;
-        };
-        let key = IndexResultKey::TermRows(file_id, key);
-        let entry = IndexResultEntry::new(&key, IndexResultValue::TermRows(rows), weight);
-        self.cache.insert(key, entry).await;
+        if let Ok(weight) = u32::try_from(retained) {
+            let key = IndexResultKey::TermRows(key);
+            let entry =
+                IndexResultEntry::new(&key, IndexResultValue::TermRows(rows.clone()), weight);
+            self.cache.insert(key, entry).await;
+        }
+        rows
     }
 
-    /// Returns what [`Self::put_term_rows`] recorded for `file_id` and `key`.
+    /// Returns `None` on a miss, or what [`Self::put_term_rows`] recorded for `key`.
     pub(crate) async fn get_term_rows(
         &self,
-        file_id: FileId,
         key: &Arc<TermRowsKey>,
     ) -> Option<Option<Arc<RoaringBitmap>>> {
-        let entry = self
-            .lookup(&IndexResultKey::TermRows(file_id, key.clone()))
-            .await?;
+        let entry = self.lookup(&IndexResultKey::TermRows(key.clone())).await?;
         let IndexResultValue::TermRows(rows) = &entry.value else {
             unreachable!("term rows key contains a different payload");
         };
@@ -297,8 +301,10 @@ impl IndexResultCache {
     /// Removes cached results for the given file.
     pub fn invalidate_file(&self, file_id: FileId) {
         self.cache
-            .invalidate_if(move |key, _| {
-                matches!(key, IndexResultKey::Parquet(_, cached) | IndexResultKey::TermRows(cached, _) if *cached == file_id)
+            .invalidate_if(move |key, _| match key {
+                IndexResultKey::Parquet(_, cached) => *cached == file_id,
+                IndexResultKey::TermRows(terms) => terms.index_id.file_id() == file_id,
+                _ => false,
             })
             .expect("cache should support invalidation closures");
     }
