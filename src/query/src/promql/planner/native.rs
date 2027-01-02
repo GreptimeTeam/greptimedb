@@ -49,7 +49,7 @@ use datatypes::data_type::DataType as _;
 use datatypes::series::frame::FrameLabelMode;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use datatypes::series::time::EvalGrid;
-use datatypes::series::{SeriesOrdering, UNREAD_LABELS};
+use datatypes::series::{OMITTED_LABELS_DIGEST, SeriesOrdering};
 use futures::future::BoxFuture;
 use promql::extension_plan::{
     FieldKind, FrameRedeclare, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec,
@@ -2211,7 +2211,7 @@ impl PromPlanner {
                 .is_some_and(|tags| tags.iter().any(|tag| is_stand_in(tag)))
         {
             return Err(DataFusionError::Internal(format!(
-                "`{expression}` publishes the label that stands for its unread labels"
+                "`{expression}` publishes the label that stands for its omitted labels"
             )))
             .context(DataFusionPlanningSnafu);
         }
@@ -3856,7 +3856,7 @@ fn fused_output_schema(
 /// Drops the labels that `demands` does not name from the verified Narthex inputs, and from the
 /// bare scans they were built from.
 ///
-/// A narrowed input gains a label that stands for the dropped ones: [`UNREAD_LABELS`] if the tree
+/// A narrowed input gains a label that stands for the dropped ones: [`OMITTED_LABELS_DIGEST`] if the tree
 /// compares label sets, for which the scan still reads them, and [`SERIES_ID_LABEL`] otherwise.
 /// Inputs that are `shared` must keep one tag list, so each of them gets the labels any of them
 /// needs.
@@ -3971,7 +3971,7 @@ fn narrow_partial_scan(
         return Ok(rawinput);
     };
     // The region digests the labels that the scan projects and `tags` lacks.
-    if tags.iter().any(|tag| tag == UNREAD_LABELS) {
+    if tags.iter().any(|tag| tag == OMITTED_LABELS_DIGEST) {
         return Ok(LogicalPlan::TableScan(scan));
     }
     let Some(needed) = FusedSeries::local_partial_reads(partial, tags) else {

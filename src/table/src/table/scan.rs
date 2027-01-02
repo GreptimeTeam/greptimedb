@@ -69,7 +69,7 @@ use datatypes::schema::Schema;
 use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec, SeriesIdentityEncoding};
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
-use datatypes::series::{SeriesOrdering, UNREAD_LABELS};
+use datatypes::series::{OMITTED_LABELS_DIGEST, SeriesOrdering};
 use futures::{Stream, StreamExt};
 use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
 use store_api::metric_engine_consts::{
@@ -888,7 +888,7 @@ impl RegionScanExec {
                 // of the dropped labels to compare them.
                 let reserved = match name.as_str() {
                     DATA_SCHEMA_TSID_COLUMN_NAME => Some(ReservedColumnId::tsid()),
-                    UNREAD_LABELS => Some(ReservedColumnId::unread_labels()),
+                    OMITTED_LABELS_DIGEST => Some(ReservedColumnId::omitted_labels()),
                     _ => None,
                 };
                 if let Some(column_id) = reserved.filter(|_| identified_by_tsid)

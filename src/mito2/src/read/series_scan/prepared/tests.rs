@@ -5433,7 +5433,7 @@ fn bind(metadata: store_api::metadata::RegionMetadataRef, tags: &[(u32, &str)]) 
 /// the series index or a memtable.
 #[tokio::test]
 async fn narrowed_series_keep_their_identity_and_late_labels() {
-    use datatypes::series::UNREAD_LABELS;
+    use datatypes::series::OMITTED_LABELS_DIGEST;
 
     let (_env, engine, region) = authoritative_fixture("last_row").await;
     // Series 3 has an empty label, which is an absent one.
@@ -5485,11 +5485,11 @@ async fn narrowed_series_keep_their_identity_and_late_labels() {
         );
     }
 
-    let unread = ReservedColumnId::unread_labels();
+    let omitted = ReservedColumnId::omitted_labels();
     for (bound, name) in [(0, "tag_0"), (1, "tag_1")] {
         let digests = read(&bind(
             metadata.clone(),
-            &[(bound, name), (unread, UNREAD_LABELS)],
+            &[(bound, name), (omitted, OMITTED_LABELS_DIGEST)],
         ))
         .await;
         for (id, series) in &digests {

@@ -406,7 +406,7 @@ fn sparse_batch_labels_keep_only_existing_labels() {
     use arrow::array::{Array, ArrayRef, DictionaryArray, StringArray, UInt32Array};
     use arrow::datatypes::UInt32Type;
 
-    use super::{BatchCells, LabelNames, SeriesLabelBatch};
+    use super::{BatchLayout, LabelNames, SeriesLabelBatch};
 
     const ROWS: usize = 512;
     const TAGS: usize = 300;
@@ -436,7 +436,7 @@ fn sparse_batch_labels_keep_only_existing_labels() {
         })
         .collect();
     let batch = Arc::new(SeriesLabelBatch::try_new(names, ROWS, columns, Arc::new(())).unwrap());
-    let BatchCells::Rows { cells, .. } = &batch.cells else {
+    let BatchLayout::SparseRows { cells, .. } = &batch.layout else {
         panic!("sparse labels must not keep columns")
     };
     assert_eq!(cells.len(), 2 * ROWS);
@@ -499,7 +499,7 @@ fn detached_batch_labels_release_the_batch() {
 /// A narrowed series compares equal to a complete one, whichever labels it dropped.
 #[test]
 fn a_digest_ignores_empty_values_and_follows_dropped_labels() {
-    use super::{UNREAD_LABELS, label_digest, unread_labels_value};
+    use super::{OMITTED_LABELS_DIGEST, label_digest, omitted_labels_value};
 
     let all = |_: &str| true;
     let series = |tags: &[(&str, &str)]| {
@@ -511,7 +511,7 @@ fn a_digest_ignores_empty_values_and_follows_dropped_labels() {
     let narrowed = |id| {
         series(&[
             ("b", "2"),
-            (UNREAD_LABELS, &unread_labels_value(dropped, id)),
+            (OMITTED_LABELS_DIGEST, &omitted_labels_value(dropped, id)),
         ])
     };
     assert_eq!(complete.digest(all), narrowed(Some(7)).digest(all));

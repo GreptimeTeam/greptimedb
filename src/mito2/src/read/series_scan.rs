@@ -42,7 +42,7 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::SchemaRef;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
-use datatypes::series::{SeriesOrdering, UNREAD_LABELS};
+use datatypes::series::{OMITTED_LABELS_DIGEST, SeriesOrdering};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use smallvec::SmallVec;
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
@@ -284,8 +284,8 @@ impl SeriesScan {
                 let binds_tsid = input.requires_narthex_preparation();
                 for tag in logical_tags.iter() {
                     if binds_tsid
-                        && tag.column_id == ReservedColumnId::unread_labels()
-                        && tag.name.as_ref() == UNREAD_LABELS
+                        && tag.column_id == ReservedColumnId::omitted_labels()
+                        && tag.name.as_ref() == OMITTED_LABELS_DIGEST
                         && ids.insert(tag.column_id)
                     {
                         continue;

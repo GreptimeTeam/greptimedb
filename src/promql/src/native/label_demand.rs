@@ -22,7 +22,7 @@
 //! - [`SERIES_ID_LABEL`] keeps its series apart. A duplicate match is an error, and frames between
 //!   regions and the frontend identify a series by its labels. The scan does not read the dropped
 //!   labels.
-//! - [`UNREAD_LABELS`] also compares them with those of other inputs, narrowed or not. The scan
+//! - [`OMITTED_LABELS_DIGEST`] also compares them with those of other inputs, narrowed or not. The scan
 //!   reads the dropped labels and keeps a digest of them per series.
 //!
 //! Every path from such an input to the root drops that label, as it drops the labels it stands for.
@@ -31,7 +31,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use common_query::prelude::OTLP_AGGREGATION_TEMPORALITY_LABEL;
-use datatypes::series::UNREAD_LABELS;
+use datatypes::series::OMITTED_LABELS_DIGEST;
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 
 use crate::grid_series::METADATA_LABELS;
@@ -140,7 +140,7 @@ impl LabelDemand {
 
 /// Whether `label` stands for labels that an input dropped.
 pub fn is_stand_in(label: &str) -> bool {
-    label == SERIES_ID_LABEL || label == UNREAD_LABELS
+    label == SERIES_ID_LABEL || label == OMITTED_LABELS_DIGEST
 }
 
 /// The labels that an input loses.
@@ -155,7 +155,7 @@ impl DroppedLabels {
     /// `tags` without these labels, and with the label that stands for them.
     pub fn kept(&self, tags: &[String]) -> Vec<String> {
         let stand_in = match self.compared {
-            true => UNREAD_LABELS,
+            true => OMITTED_LABELS_DIGEST,
             false => SERIES_ID_LABEL,
         };
         tags.iter()

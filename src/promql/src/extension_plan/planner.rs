@@ -31,7 +31,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datatypes::series::frame::{FrameLabelMode, SeriesFrameDeclaration};
-use datatypes::series::{SeriesOrdering, UNREAD_LABELS};
+use datatypes::series::{OMITTED_LABELS_DIGEST, SeriesOrdering};
 use store_api::region_engine::RawLabelSource;
 use table::table::scan::{
     AdaptiveScanParallelism, RegionScanExec, SeriesScanExec, assign_partition_ranges,
@@ -237,7 +237,7 @@ fn plan_fused_series(
                     .tags
                     .iter()
                     .filter(|tag| {
-                        tag.as_str() == UNREAD_LABELS
+                        tag.as_str() == OMITTED_LABELS_DIGEST
                             || tag.as_str() != METRIC_NAME && scan_names.contains(tag.as_str())
                     })
                     .cloned()

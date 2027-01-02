@@ -42,7 +42,7 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::series::raw::{RawSeriesChunk, SeriesIdentity};
 use datatypes::series::{
     LabelNames, LocalLabels, SeriesLabelBatch, SeriesLabels, SeriesOrdering, label_digest,
-    unread_labels_value,
+    omitted_labels_value,
 };
 use datatypes::value::Value;
 use futures::stream::BoxStream;
@@ -468,7 +468,7 @@ impl PreparedData {
         if batch_output || sample_schema.is_none() {
             required.extend(output.fields().iter().map(|field| field.name().clone()));
         }
-        let mut unread_labels = Vec::new();
+        let mut omitted_labels = Vec::new();
         let bound_labels = match &labels {
             RawLabelSource::PrimaryKey {
                 metric_name,
@@ -486,16 +486,16 @@ impl PreparedData {
                     .collect::<Vec<_>>();
                 tags.sort_unstable();
                 let (names, ids): (Vec<_>, Vec<_>) = tags.into_iter().unzip();
-                if ids.contains(&ReservedColumnId::unread_labels()) {
+                if ids.contains(&ReservedColumnId::omitted_labels()) {
                     for field in output.fields() {
-                        let unread = metadata.column_by_name(field.name()).filter(|column| {
+                        let omitted = metadata.column_by_name(field.name()).filter(|column| {
                             column.semantic_type == SemanticType::Tag
                                 && !ReservedColumnId::is_reserved(column.column_id)
                                 && !ids.contains(&column.column_id)
                         });
-                        if let Some(column) = unread {
+                        if let Some(column) = omitted {
                             required.insert(field.name().clone());
-                            unread_labels.push((field.name().clone(), column.column_id));
+                            omitted_labels.push((field.name().clone(), column.column_id));
                         }
                     }
                 }
@@ -599,7 +599,7 @@ impl PreparedData {
                 Some((_, _, ids)) => ids
                     .iter()
                     .enumerate()
-                    .filter(|(_, id)| **id != ReservedColumnId::unread_labels())
+                    .filter(|(_, id)| **id != ReservedColumnId::omitted_labels())
                     .map(|(name, id)| Ok((name, position(*id)?)))
                     .collect::<Result<Vec<_>>>()?,
                 None => Vec::new(),
@@ -607,13 +607,13 @@ impl PreparedData {
             let digest = match &bound_labels {
                 Some((_, _, ids)) => ids
                     .iter()
-                    .position(|id| *id == ReservedColumnId::unread_labels())
+                    .position(|id| *id == ReservedColumnId::omitted_labels())
                     .map(|name| {
-                        let columns = unread_labels
+                        let columns = omitted_labels
                             .iter()
                             .map(|(label, id)| Ok((label.clone(), position(*id)?)))
                             .collect::<Result<Vec<_>>>()?;
-                        Ok(UnreadLabels { name, columns })
+                        Ok(OmittedLabels { name, columns })
                     })
                     .transpose()?,
                 None => None,
@@ -791,8 +791,8 @@ impl PreparedData {
                         MemoryConsumer::new("ColumnarSeriesLabelBatch").register(&scan_pool),
                     );
                     let mut labels = label_columns(&batch, &columns.labels, &fresh)?;
-                    if let Some(unread) = &columns.digest {
-                        labels.extend(unread.digest(&batch, &fresh)?);
+                    if let Some(omitted) = &columns.digest {
+                        labels.extend(omitted.digest(&batch, &fresh)?);
                     }
                     let label_batch = SeriesLabelBatch::try_new(
                         names.clone(),
@@ -1873,7 +1873,7 @@ struct DiscoveryColumns {
     value_tags: Vec<(u32, usize)>,
     /// The bound label names, by position, and their columns.
     labels: Vec<(usize, usize)>,
-    digest: Option<UnreadLabels>,
+    digest: Option<OmittedLabels>,
     residual: Option<ResidualFilter>,
 }
 
@@ -1969,14 +1969,14 @@ impl ResidualFilter {
 
 /// Labels that only tell whether two series have equal label sets. Their digest is kept in place
 /// of their values.
-struct UnreadLabels {
+struct OmittedLabels {
     /// The position of the digest in the bound label names.
     name: usize,
     /// The labels and their columns.
     columns: Vec<(String, usize)>,
 }
 
-impl UnreadLabels {
+impl OmittedLabels {
     /// Returns the digest of each of the `fresh` rows, or `None` when no row has such a label.
     fn digest(
         &self,
@@ -2032,7 +2032,7 @@ impl UnreadLabels {
             .zip(fresh)
             .zip(has_empty)
             .map(|((digest, (id, _)), has_empty)| {
-                digest.map(|digest| unread_labels_value(digest, has_empty.then_some(id.tsid)))
+                digest.map(|digest| omitted_labels_value(digest, has_empty.then_some(id.tsid)))
             })
             .collect();
         Ok(Some((self.name, Arc::new(values))))

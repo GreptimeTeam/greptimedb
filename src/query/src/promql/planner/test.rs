@@ -56,7 +56,7 @@ use datafusion::logical_expr::{Distinct, Extension, UserDefinedLogicalNodeCore, 
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema, is_metric_name_field};
 use datatypes::series::frame::{FrameContent, FrameLabelMode, SeriesFrameDeclaration};
-use datatypes::series::{SeriesOrdering, UNREAD_LABELS};
+use datatypes::series::{OMITTED_LABELS_DIGEST, SeriesOrdering};
 use datatypes::value::Value;
 use moka::future::CacheBuilder;
 use partition::cache::new_partition_info_cache;
@@ -6815,7 +6815,7 @@ async fn native_sources_bind_a_digest_of_the_labels_they_only_compare() {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 
     const ALL: &[&str] = &["tag_0", "tag_1", "tag_2"];
-    const DIGEST: &[&str] = &[UNREAD_LABELS];
+    const DIGEST: &[&str] = &[OMITTED_LABELS_DIGEST];
     let state = build_query_engine_state();
     for (query, expected) in [
         ("m_a and m_b", &[ALL, DIGEST][..]),
@@ -6829,12 +6829,12 @@ async fn native_sources_bind_a_digest_of_the_labels_they_only_compare() {
         // "one" side.
         (
             "quantile(0.5, m_a and on(tag_0) m_b)",
-            &[&[UNREAD_LABELS, "tag_0"], &["__tsid", "tag_0"]],
+            &[&[OMITTED_LABELS_DIGEST, "tag_0"], &["__tsid", "tag_0"]],
         ),
         (
             "quantile(0.5, m_a * on(tag_0) group_left(tag_1) m_b)",
             &[
-                &[UNREAD_LABELS, "tag_0", "tag_1"],
+                &[OMITTED_LABELS_DIGEST, "tag_0", "tag_1"],
                 &["__tsid", "tag_0", "tag_1"],
             ],
         ),
@@ -6842,23 +6842,23 @@ async fn native_sources_bind_a_digest_of_the_labels_they_only_compare() {
             "quantile(0.5, m_b * on(tag_0) group_right(tag_1) m_a)",
             &[
                 &["__tsid", "tag_0", "tag_1"],
-                &[UNREAD_LABELS, "tag_0", "tag_1"],
+                &[OMITTED_LABELS_DIGEST, "tag_0", "tag_1"],
             ],
         ),
         (
             "quantile by (tag_1) (0.5, m_a / ignoring(tag_0) m_b)",
             &[
-                &[UNREAD_LABELS, "tag_0", "tag_1"],
-                &[UNREAD_LABELS, "tag_0"],
+                &[OMITTED_LABELS_DIGEST, "tag_0", "tag_1"],
+                &[OMITTED_LABELS_DIGEST, "tag_0"],
             ],
         ),
         (
             "quantile(0.5, sum without (tag_0) (m_a))",
-            &[&[UNREAD_LABELS, "tag_0"]],
+            &[&[OMITTED_LABELS_DIGEST, "tag_0"]],
         ),
         (
             "quantile(0.5, label_replace(m_a, \"tag_2\", \"$1\", \"tag_1\", \"(.*)\") and m_b)",
-            &[&[UNREAD_LABELS, "tag_1", "tag_2"], DIGEST],
+            &[&[OMITTED_LABELS_DIGEST, "tag_1", "tag_2"], DIGEST],
         ),
     ] {
         let specs =

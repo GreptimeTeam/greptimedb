@@ -14,7 +14,7 @@
 
 //! Constants.
 
-use datatypes::series::UNREAD_LABELS;
+use datatypes::series::OMITTED_LABELS_DIGEST;
 
 use crate::storage::descriptors::ColumnId;
 
@@ -29,7 +29,7 @@ enum ReservedColumnType {
     OpType,
     Tsid,
     TableId,
-    UnreadLabels,
+    OmittedLabels,
 }
 
 /// Column id reserved by the engine.
@@ -76,8 +76,8 @@ impl ReservedColumnId {
 
     /// Id that binds the digest of the labels a series scan reads but does not return. No column is
     /// stored under it.
-    pub const fn unread_labels() -> ColumnId {
-        Self::BASE | ReservedColumnType::UnreadLabels as ColumnId
+    pub const fn omitted_labels() -> ColumnId {
+        Self::BASE | ReservedColumnType::OmittedLabels as ColumnId
     }
 
     /// Test if the column id is reserved.
@@ -104,7 +104,7 @@ static INTERNAL_COLUMN_VEC: [&str; 4] = [
     SEQUENCE_COLUMN_NAME,
     OP_TYPE_COLUMN_NAME,
     PRIMARY_KEY_COLUMN_NAME,
-    UNREAD_LABELS,
+    OMITTED_LABELS_DIGEST,
 ];
 
 pub fn is_internal_column(name: &str) -> bool {
@@ -130,7 +130,7 @@ mod tests {
         assert!(is_internal_column(SEQUENCE_COLUMN_NAME));
         assert!(is_internal_column(OP_TYPE_COLUMN_NAME));
         assert!(is_internal_column(PRIMARY_KEY_COLUMN_NAME));
-        assert!(is_internal_column(UNREAD_LABELS));
+        assert!(is_internal_column(OMITTED_LABELS_DIGEST));
 
         // don't contain internal column names
         assert!(!is_internal_column("my__column"));

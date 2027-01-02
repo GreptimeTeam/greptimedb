@@ -68,10 +68,10 @@ pub struct Label {
 }
 
 /// The label that stands for the labels a scan read but did not keep. Its value is the sum of their
-/// [`label_digest`]s, as [`unread_labels_value`] writes it.
+/// [`label_digest`]s, as [`omitted_labels_value`] writes it.
 ///
-/// The name is reserved: a table cannot have a column of this name.
-pub const UNREAD_LABELS: &str = "__unread_labels";
+/// Native PromQL reserves this name for the scan digest.
+pub const OMITTED_LABELS_DIGEST: &str = "__omitted_labels_digest";
 
 /// The digest of one label. The digest of a label set is the wrapping sum of those of its labels,
 /// so a set can be digested in parts and in any order.
@@ -80,18 +80,18 @@ pub fn label_digest(name: &str, value: &str) -> u128 {
     XxHash3_128::oneshot_with_seed(seed, value.as_bytes())
 }
 
-/// The value of [`UNREAD_LABELS`] for labels that sum to `digest`.
+/// The value of [`OMITTED_LABELS_DIGEST`] for labels that sum to `digest`.
 ///
 /// A digest leaves empty values out, so a series that has one gives its `series_id`. It then stays
 /// apart from the series without that label, and still compares equal to it.
-pub fn unread_labels_value(digest: u128, series_id: Option<u64>) -> String {
+pub fn omitted_labels_value(digest: u128, series_id: Option<u64>) -> String {
     match series_id {
         Some(id) => format!("{digest:032x} {id}"),
         None => format!("{digest:032x}"),
     }
 }
 
-fn unread_labels_digest(value: &str) -> Option<u128> {
+fn parse_omitted_labels_digest(value: &str) -> Option<u128> {
     u128::from_str_radix(value.get(..32)?, 16).ok()
 }
 
@@ -187,6 +187,20 @@ impl LabelColumn {
         (!self.values.is_null(slot)).then_some(slot)
     }
 
+    /// The rows that have this label, each with its slot in `values`. Visits only valid rows.
+    fn slots(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let (nulls, rows) = match &self.keys {
+            Some(keys) => (keys.nulls(), keys.len()),
+            None => (self.values.nulls(), self.values.len()),
+        };
+        let all = if nulls.is_none() { 0..rows } else { 0..0 };
+        nulls
+            .into_iter()
+            .flat_map(|nulls| nulls.valid_indices())
+            .chain(all)
+            .filter_map(|row| Some((row, self.slot(row)?)))
+    }
+
     fn null_count(&self) -> usize {
         match &self.keys {
             Some(keys) => keys.null_count(),
@@ -204,14 +218,14 @@ impl LabelColumn {
 }
 
 /// The labels of a batch.
-enum BatchCells {
+enum BatchLayout {
     /// The columns that have a value in some row, by position in the names.
-    Columns(Vec<LabelColumn>),
+    Columnar(Vec<LabelColumn>),
     /// Only the labels that exist. A physical table can have thousands of labels of which a series
     /// has a few, and a key per row and column would then take most of the memory.
-    Rows {
+    SparseRows {
         /// The end of each row in `cells`.
-        ends: Vec<u32>,
+        row_ends: Vec<u32>,
         /// The name and the slot in `values` of each label, by name within a row.
         cells: Vec<(u32, u32)>,
         values: StringArray,
@@ -222,7 +236,7 @@ enum BatchCells {
 pub struct SeriesLabelBatch {
     names: LabelNames,
     rows: usize,
-    cells: BatchCells,
+    layout: BatchLayout,
     _owner: Arc<dyn Any + Send + Sync>,
 }
 
@@ -262,14 +276,14 @@ impl SeriesLabelBatch {
         if labels.windows(2).any(|pair| pair[0].name == pair[1].name) {
             return invalid_series("duplicate batch label column");
         }
-        let cells = match label_rows(&labels, rows) {
-            Some(cells) => cells,
-            None => BatchCells::Columns(labels),
+        let layout = match try_build_sparse_rows(&labels, rows) {
+            Some(layout) => layout,
+            None => BatchLayout::Columnar(labels),
         };
         Ok(Self {
             names,
             rows,
-            cells,
+            layout,
             _owner: owner,
         })
     }
@@ -281,17 +295,17 @@ impl SeriesLabelBatch {
     /// This is a reservation estimate, not an allocator-exact accounting contract.
     pub fn estimated_size(&self) -> usize {
         let arc_header = 2 * std::mem::size_of::<usize>();
-        let retained = match &self.cells {
-            BatchCells::Columns(columns) => columns.iter().fold(0, |bytes: usize, column| {
+        let retained = match &self.layout {
+            BatchLayout::Columnar(columns) => columns.iter().fold(0, |bytes: usize, column| {
                 bytes
                     .saturating_add(std::mem::size_of::<LabelColumn>())
                     .saturating_add(column.memory_size())
             }),
-            BatchCells::Rows {
-                ends,
+            BatchLayout::SparseRows {
+                row_ends,
                 cells,
                 values,
-            } => std::mem::size_of_val(ends.as_slice())
+            } => std::mem::size_of_val(row_ends.as_slice())
                 .saturating_add(std::mem::size_of_val(cells.as_slice()))
                 .saturating_add(values.get_array_memory_size()),
         };
@@ -315,20 +329,20 @@ impl SeriesLabelBatch {
 
     fn value(&self, name: usize, row: usize) -> Option<&str> {
         let name = name as u32;
-        match &self.cells {
-            BatchCells::Columns(columns) => {
+        match &self.layout {
+            BatchLayout::Columnar(columns) => {
                 let index = columns
                     .binary_search_by_key(&name, |column| column.name)
                     .ok()?;
                 let column = &columns[index];
                 column.slot(row).map(|slot| column.values.value(slot))
             }
-            BatchCells::Rows {
-                ends,
+            BatchLayout::SparseRows {
+                row_ends,
                 cells,
                 values,
             } => {
-                let cells = &cells[row_range(ends, row)];
+                let cells = &cells[row_range(row_ends, row)];
                 let index = cells.binary_search_by_key(&name, |cell| cell.0).ok()?;
                 Some(values.value(cells[index].1 as usize))
             }
@@ -337,20 +351,20 @@ impl SeriesLabelBatch {
 
     /// Visits the labels of a row in name order, each with its position in the names.
     fn for_each<'a>(&'a self, row: usize, mut f: impl FnMut(usize, &'a str)) {
-        match &self.cells {
-            BatchCells::Columns(columns) => {
+        match &self.layout {
+            BatchLayout::Columnar(columns) => {
                 for column in columns {
                     if let Some(slot) = column.slot(row) {
                         f(column.name as usize, column.values.value(slot));
                     }
                 }
             }
-            BatchCells::Rows {
-                ends,
+            BatchLayout::SparseRows {
+                row_ends,
                 cells,
                 values,
             } => {
-                for (name, slot) in &cells[row_range(ends, row)] {
+                for (name, slot) in &cells[row_range(row_ends, row)] {
                     f(*name as usize, values.value(*slot as usize));
                 }
             }
@@ -365,7 +379,7 @@ fn row_range(ends: &[u32], row: usize) -> std::ops::Range<usize> {
 
 /// Gathers the labels of each row when they take at most half the memory of a key per row and
 /// column. Otherwise the columns keep sharing their dictionaries.
-fn label_rows(columns: &[LabelColumn], rows: usize) -> Option<BatchCells> {
+fn try_build_sparse_rows(columns: &[LabelColumn], rows: usize) -> Option<BatchLayout> {
     /// Buffers and array headers that a column has besides its keys.
     const COLUMN_OVERHEAD: usize = 256;
     let count = columns
@@ -392,8 +406,8 @@ fn label_rows(columns: &[LabelColumn], rows: usize) -> Option<BatchCells> {
     // Counts shifted by one row become the start, and then the end, of each row.
     let mut ends = vec![0_u32; rows + 1];
     for column in columns {
-        for row in 0..rows {
-            ends[row + 1] += u32::from(column.slot(row).is_some());
+        for (row, _) in column.slots() {
+            ends[row + 1] += 1;
         }
     }
     for row in 0..rows {
@@ -406,10 +420,7 @@ fn label_rows(columns: &[LabelColumn], rows: usize) -> Option<BatchCells> {
     for column in columns {
         slots.clear();
         slots.resize(column.values.len(), None);
-        for (row, next) in ends.iter_mut().take(rows).enumerate() {
-            let Some(slot) = column.slot(row) else {
-                continue;
-            };
+        for (row, slot) in column.slots() {
             let value = match slots[slot] {
                 Some(value) => value,
                 None => {
@@ -420,6 +431,7 @@ fn label_rows(columns: &[LabelColumn], rows: usize) -> Option<BatchCells> {
                     value
                 }
             };
+            let next = &mut ends[row];
             cells[*next as usize] = (column.name, value);
             *next += 1;
         }
@@ -433,8 +445,8 @@ fn label_rows(columns: &[LabelColumn], rows: usize) -> Option<BatchCells> {
         None,
     )
     .ok()?;
-    Some(BatchCells::Rows {
-        ends,
+    Some(BatchLayout::SparseRows {
+        row_ends: ends,
         cells,
         values,
     })
@@ -586,7 +598,7 @@ impl SeriesLabels {
     /// The digest of the labels whose names pass `included`, `__name__` among them. Empty values are
     /// absent labels, as in Prometheus.
     ///
-    /// Two label sets are equal when their digests are. [`UNREAD_LABELS`] adds the digest of the
+    /// Two label sets are equal when their digests are. [`OMITTED_LABELS_DIGEST`] adds the digest of the
     /// labels it stands for, so a series that keeps only some labels has the digest of them all.
     pub fn digest(&self, included: impl Fn(&str) -> bool) -> u128 {
         let mut digest = 0_u128;
@@ -595,7 +607,7 @@ impl SeriesLabels {
                 return;
             }
             let label = match name {
-                UNREAD_LABELS => unread_labels_digest(value),
+                OMITTED_LABELS_DIGEST => parse_omitted_labels_digest(value),
                 _ => None,
             };
             digest = digest.wrapping_add(label.unwrap_or_else(|| label_digest(name, value)));
