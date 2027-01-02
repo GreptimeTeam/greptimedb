@@ -443,6 +443,19 @@ impl StatementExecutor {
             .map(|v| v.into_inner()))
     }
 
+    fn apply_schema_options(
+        table_options: &mut HashMap<String, String>,
+        schema_options: Option<&common_meta::key::schema_name::SchemaNameValue>,
+    ) -> PreparedSchema {
+        match schema_options {
+            Some(schema_options) => {
+                Self::inherit_schema_table_options(table_options, schema_options);
+                PreparedSchema::Inherited
+            }
+            None => PreparedSchema::Missing,
+        }
+    }
+
     async fn prepare_create_table(
         &self,
         stmt: &CreateTable,
@@ -455,13 +468,8 @@ impl StatementExecutor {
         let schema_options = self.get_schema_options(&catalog, &schema).await?;
 
         let mut create_expr = expr_helper::create_to_expr(stmt, ctx)?;
-        let prepared_schema = match schema_options {
-            Some(schema_options) => {
-                Self::inherit_schema_table_options(&mut create_expr.table_options, &schema_options);
-                PreparedSchema::Inherited
-            }
-            None => PreparedSchema::Missing,
-        };
+        let prepared_schema =
+            Self::apply_schema_options(&mut create_expr.table_options, schema_options.as_ref());
 
         Ok((create_expr, prepared_schema))
     }
@@ -532,18 +540,17 @@ impl StatementExecutor {
         Ok(())
     }
 
-    #[tracing::instrument(skip_all)]
-    pub async fn create_table_like(
+    async fn prepare_create_table_like(
         &self,
         stmt: CreateTableLike,
-        ctx: QueryContextRef,
-    ) -> Result<TableRef> {
-        let (catalog, schema, table) = table_idents_to_full_name(&stmt.source_name, &ctx)
+        ctx: &QueryContextRef,
+    ) -> Result<(CreateTableExpr, Option<Partitions>, PreparedSchema)> {
+        let (catalog, schema, table) = table_idents_to_full_name(&stmt.source_name, ctx)
             .map_err(BoxedError::new)
             .context(error::ExternalSnafu)?;
         let table_ref = self
             .catalog_manager
-            .table(&catalog, &schema, &table, Some(&ctx))
+            .table(&catalog, &schema, &table, Some(ctx))
             .await
             .context(CatalogSnafu)?
             .context(TableNotFoundSnafu { table_name: &table })?;
@@ -564,14 +571,39 @@ impl StatementExecutor {
             validate_create_like(&table_info, partitions)?;
             partitions.set_quote(quote_style);
         }
-        let mut create_stmt = create_table_stmt(&table_info, schema_options, quote_style)
+        let mut create_stmt = create_table_stmt(&table_info, schema_options.clone(), quote_style)
             .context(error::ParseQuerySnafu)?;
         create_stmt.name = stmt.table_name;
         create_stmt.if_not_exists = stmt.if_not_exists;
 
-        let create_expr = &mut expr_helper::create_to_expr(&create_stmt, &ctx)?;
-        self.create_table_inner(create_expr, partitions, ctx, TriggerReason::Manual)
-            .await
+        let mut create_expr = expr_helper::create_to_expr(&create_stmt, ctx)?;
+        let prepared_schema =
+            if create_expr.catalog_name == catalog && create_expr.schema_name == schema {
+                Self::apply_schema_options(&mut create_expr.table_options, schema_options.as_ref())
+            } else {
+                PreparedSchema::Unloaded
+            };
+
+        Ok((create_expr, partitions, prepared_schema))
+    }
+
+    #[tracing::instrument(skip_all)]
+    pub async fn create_table_like(
+        &self,
+        stmt: CreateTableLike,
+        ctx: QueryContextRef,
+    ) -> Result<TableRef> {
+        let (mut create_expr, partitions, prepared_schema) =
+            self.prepare_create_table_like(stmt, &ctx).await?;
+        self.create_table_with_options(
+            &mut create_expr,
+            partitions,
+            ctx,
+            TriggerReason::Manual,
+            None,
+            prepared_schema,
+        )
+        .await
     }
 
     #[tracing::instrument(skip_all)]
@@ -5441,5 +5473,192 @@ WITH ('repartition.column.hint' = 'host')",
             Some("last_non_null")
         );
         assert!(!direct_opts.contains_key(APPEND_MODE_KEY));
+    }
+
+    #[tokio::test]
+    async fn test_create_table_like_reuses_schema_options_snapshot() {
+        use common_meta::key::TableMetadataManager;
+        use common_meta::key::table_route::TableRouteValue;
+        use common_time::TimeToLive;
+        use store_api::mito_engine_options::MERGE_MODE_KEY;
+
+        let (_, executor, _, catalog, kv_backend) =
+            crate::insert::tests::make_ddl_test_harness(&[], false).await;
+        let schema_name = "like_snapshot_db";
+        let other_schema = "like_other_db";
+        let schema_key = SchemaNameKey::new(DEFAULT_CATALOG_NAME, schema_name);
+        let other_key = SchemaNameKey::new(DEFAULT_CATALOG_NAME, other_schema);
+        let schema_manager = SchemaManager::new(kv_backend.clone());
+        schema_manager
+            .create(
+                schema_key,
+                Some(common_meta::key::schema_name::SchemaNameValue::default()),
+                false,
+            )
+            .await
+            .unwrap();
+        schema_manager
+            .create(
+                other_key,
+                Some(common_meta::key::schema_name::SchemaNameValue {
+                    ttl: None,
+                    extra_options: std::collections::BTreeMap::from([(
+                        MERGE_MODE_KEY.to_string(),
+                        "last_row".to_string(),
+                    )]),
+                    create_procedure_id: None,
+                }),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let ctx = Arc::new(
+            session::context::QueryContextBuilder::default()
+                .current_catalog(DEFAULT_CATALOG_NAME.to_string())
+                .current_schema(schema_name.to_string())
+                .build(),
+        );
+        let src_stmts = ParserContext::create_with_dialect(
+            "CREATE TABLE t_src (ts TIMESTAMP TIME INDEX, v INT);",
+            &GreptimeDbDialect {},
+            ParseOptions::default(),
+        )
+        .unwrap();
+        let Statement::CreateTable(src_stmt) = src_stmts.into_iter().next().unwrap() else {
+            unreachable!();
+        };
+        let src_table = executor.create_table(src_stmt, ctx.clone()).await.unwrap();
+        catalog
+            .register_schema_sync(catalog::RegisterSchemaRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: schema_name.to_string(),
+            })
+            .unwrap();
+        catalog
+            .register_table_sync(catalog::RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: schema_name.to_string(),
+                table_name: "t_src".to_string(),
+                table_id: src_table.table_info().table_id(),
+                table: src_table.clone(),
+            })
+            .unwrap();
+        TableMetadataManager::new(kv_backend)
+            .create_table_metadata(
+                src_table.table_info().as_ref().clone(),
+                TableRouteValue::physical(vec![]),
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+
+        // Set initial database options after t_src exists so t_src carries none explicitly.
+        let initial_ttl = TimeToLive::from_humantime_or_str("1d").unwrap();
+        let current = schema_manager.get(schema_key).await.unwrap().unwrap();
+        schema_manager
+            .update(
+                schema_key,
+                &current,
+                &common_meta::key::schema_name::SchemaNameValue {
+                    ttl: Some(initial_ttl.try_into().unwrap()),
+                    extra_options: std::collections::BTreeMap::from([(
+                        APPEND_MODE_KEY.to_string(),
+                        "true".to_string(),
+                    )]),
+                    create_procedure_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let like_stmts = ParserContext::create_with_dialect(
+            "CREATE TABLE t_like LIKE t_src;",
+            &GreptimeDbDialect {},
+            ParseOptions::default(),
+        )
+        .unwrap();
+        let Statement::CreateTableLike(like_stmt) = like_stmts.into_iter().next().unwrap() else {
+            unreachable!();
+        };
+        let (mut like_expr, partitions, prepared_schema) = executor
+            .prepare_create_table_like(like_stmt, &ctx)
+            .await
+            .unwrap();
+        assert!(matches!(prepared_schema, PreparedSchema::Inherited));
+
+        // Simulate an ALTER DATABASE between prepare_create_table_like and table creation.
+        let updated_ttl = TimeToLive::from_humantime_or_str("7d").unwrap();
+        let current = schema_manager.get(schema_key).await.unwrap().unwrap();
+        schema_manager
+            .update(
+                schema_key,
+                &current,
+                &common_meta::key::schema_name::SchemaNameValue {
+                    ttl: Some(updated_ttl.try_into().unwrap()),
+                    extra_options: std::collections::BTreeMap::from([(
+                        MERGE_MODE_KEY.to_string(),
+                        "last_non_null".to_string(),
+                    )]),
+                    create_procedure_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let like_table = executor
+            .create_table_with_options(
+                &mut like_expr,
+                partitions,
+                ctx.clone(),
+                TriggerReason::Manual,
+                None,
+                prepared_schema,
+            )
+            .await
+            .unwrap();
+        let like_opts = &like_table.table_info().meta.options;
+        assert_eq!(like_opts.ttl, Some(initial_ttl));
+        assert_eq!(
+            like_opts
+                .extra_options
+                .get(APPEND_MODE_KEY)
+                .map(String::as_str),
+            Some("true")
+        );
+        assert!(!like_opts.extra_options.contains_key(MERGE_MODE_KEY));
+
+        // Cross-schema CREATE TABLE LIKE must still validate and inherit the destination schema.
+        let cross_stmts = ParserContext::create_with_dialect(
+            &format!("CREATE TABLE {other_schema}.t_cross LIKE {schema_name}.t_src;"),
+            &GreptimeDbDialect {},
+            ParseOptions::default(),
+        )
+        .unwrap();
+        let Statement::CreateTableLike(cross_stmt) = cross_stmts.into_iter().next().unwrap() else {
+            unreachable!();
+        };
+        let (mut cross_expr, cross_partitions, cross_prepared) = executor
+            .prepare_create_table_like(cross_stmt, &ctx)
+            .await
+            .unwrap();
+        assert!(matches!(cross_prepared, PreparedSchema::Unloaded));
+        let cross_table = executor
+            .create_table_with_options(
+                &mut cross_expr,
+                cross_partitions,
+                ctx,
+                TriggerReason::Manual,
+                None,
+                cross_prepared,
+            )
+            .await
+            .unwrap();
+        let cross_opts = &cross_table.table_info().meta.options.extra_options;
+        assert_eq!(
+            cross_opts.get(MERGE_MODE_KEY).map(String::as_str),
+            Some("last_row")
+        );
+        assert!(!cross_opts.contains_key(APPEND_MODE_KEY));
     }
 }
