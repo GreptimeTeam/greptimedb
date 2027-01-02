@@ -24,8 +24,8 @@ use datatypes::series::time::GridRange;
 /// there), and its rows need not be adjacent; read them
 /// through [`TimeAxis::positions`](datatypes::series::time::TimeAxis::positions). A position no
 /// chunk carries is either empty or not decided yet, so only `is_last` says the series is
-/// complete. A series closes exactly once, and a closing chunk is emitted even when it holds no
-/// values.
+/// complete. A series handed over in part closes exactly once, on a chunk that may hold no values. A
+/// series without any value may close on such a chunk or not be handed over at all.
 #[derive(Clone, Debug)]
 pub struct EvaluatedChunk {
     pub series: Series,

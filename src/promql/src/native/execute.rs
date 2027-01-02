@@ -2046,6 +2046,8 @@ struct BroadcastRuntime {
     scalar_bytes: usize,
     /// Vector chunks pulled before the dynamic value arrived.
     held: HeldInput,
+    /// Whether a part of the open input series has been handed over.
+    handed_over: bool,
     annotations: Option<PromqlAnnotationCollector>,
 }
 
@@ -2138,7 +2140,7 @@ impl BroadcastRuntime {
 
     /// Applies the operation to one vector chunk. `None` means every position was emptied and the
     /// chunk does not close its series; a closing chunk always yields a series, possibly with no
-    /// rows, so the close reaches the consumer.
+    /// rows, which [`NodeState::broadcast`] hands over only to close a series it handed over.
     fn apply(&self, chunk: &EvaluatedChunk) -> Result<Option<Series>> {
         let output = match &self.scalar {
             BroadcastScalar::Literal(operand) => match self.op {
@@ -4897,7 +4899,7 @@ impl NodeState {
     /// [`BroadcastRuntime::apply`].
     fn broadcast(
         &mut self,
-        broadcast: &BroadcastRuntime,
+        broadcast: &mut BroadcastRuntime,
         chunk: NativeChunk,
     ) -> Result<Option<EvaluatedChunk>> {
         let NativeChunk::Evaluated(chunk) = chunk else {
@@ -4941,9 +4943,11 @@ impl NodeState {
             }
         };
         let output = match output {
+            Some(series) if closing && series.time.is_empty() && !broadcast.handed_over => None,
             Some(series) => Some(EvaluatedChunk::try_new(series, closing)?),
             None => None,
         };
+        broadcast.handed_over = !closing && (broadcast.handed_over || output.is_some());
         if let Some(output) = &output {
             metrics.record_grid_points(output.series.time.len());
             metrics.record_output(1, valid_values(output));
@@ -6022,6 +6026,7 @@ fn broadcast_runtime(
         sample_schema,
         scalar_bytes: 0,
         held: HeldInput::default(),
+        handed_over: false,
         annotations: None,
     })
 }
