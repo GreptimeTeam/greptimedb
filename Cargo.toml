@@ -197,7 +197,7 @@ indicatif = "0.17"
 influxdb_line_protocol = { git = "https://github.com/evenyag/influxdb_iox", branch = "feat/line-protocol" }
 intern-arc = "0.6.2"
 itertools = "0.14"
-jsonb = { git = "https://github.com/GreptimeTeam/jsonb", rev = "ae1ca9a26c65902dac9b53864bf502843c312ea5", default-features = false, features = [
+jsonb = { git = "https://github.com/GreptimeTeam/jsonb", rev = "5baf922aafcb0596aa52579b972b4b68549240d2", default-features = false, features = [
     "databend",
 ] }
 lazy_static = "1.4"

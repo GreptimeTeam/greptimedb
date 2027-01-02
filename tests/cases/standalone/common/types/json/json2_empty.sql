@@ -171,3 +171,35 @@ admin compact_table('json_empty_null_forms');
 select ts, j, j is null from json_empty_null_forms order by ts;
 
 drop table json_empty_null_forms;
+
+-- An empty key selects a field, while an empty path selects the root.
+create table json_empty_key (
+    ts timestamp time index,
+    j json2
+) with (
+    'append_mode' = 'true',
+    'sst_format' = 'flat'
+);
+
+insert into json_empty_key values (1, '{"": 1, "a": {"": 2}}'), (2, '{"a": {"b": 3}}');
+
+select ts, j."" as empty_key, json_get(j, '$.""') as dot_key,
+       json_get(j, '$[""]') as bracket_key, j.a."" as nested_key,
+       j."" is null as missing_key, json_get(j, '') as root
+from json_empty_key order by ts;
+
+admin flush_table('json_empty_key');
+
+select ts, j."" as empty_key, json_get(j, '$.""') as dot_key, j.a."" as nested_key
+from json_empty_key order by ts;
+
+insert into json_empty_key values (3, '{"": 4}');
+
+admin flush_table('json_empty_key');
+
+admin compact_table('json_empty_key');
+
+select ts, j."" as empty_key, json_get(j, '$.""') as dot_key, j.a."" as nested_key
+from json_empty_key order by ts;
+
+drop table json_empty_key;

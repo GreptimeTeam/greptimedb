@@ -77,7 +77,13 @@ mod tests {
         for path in ["a.b", "$.a.b", r#"$ ."a"."b""#, r#"["a"]["b"]"#] {
             assert_eq!(json_object_path(path)?, Some(vec!["a".into(), "b".into()]));
         }
+        assert_eq!(
+            json_object_path(r#"$.a."""#)?,
+            Some(vec!["a".into(), "".into()])
+        );
         for (path, field) in [
+            (r#"$."""#, ""),
+            (r#"$[""]"#, ""),
             (r#"$."a.b""#, "a.b"),
             (r#"$."a\"b""#, "a\"b"),
             (r#"$."a\\b""#, "a\\b"),
@@ -129,9 +135,6 @@ mod tests {
             r#""a\\b""#,
             r#"$["a\"b"]"#,
             r#"["a\\b"]"#,
-            r#"$.a."""#,
-            r#"$."""#,
-            r#"$[""]"#,
         ] {
             assert_eq!(
                 parse_json_get_path(path),

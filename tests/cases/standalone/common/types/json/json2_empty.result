@@ -443,3 +443,83 @@ drop table json_empty_null_forms;
 
 Affected Rows: 0
 
+-- An empty key selects a field, while an empty path selects the root.
+create table json_empty_key (
+    ts timestamp time index,
+    j json2
+) with (
+    'append_mode' = 'true',
+    'sst_format' = 'flat'
+);
+
+Affected Rows: 0
+
+insert into json_empty_key values (1, '{"": 1, "a": {"": 2}}'), (2, '{"a": {"b": 3}}');
+
+Affected Rows: 2
+
+select ts, j."" as empty_key, json_get(j, '$.""') as dot_key,
+       json_get(j, '$[""]') as bracket_key, j.a."" as nested_key,
+       j."" is null as missing_key, json_get(j, '') as root
+from json_empty_key order by ts;
+
++-------------------------+-----------+---------+-------------+------------+-------------+-------------------+
+| ts                      | empty_key | dot_key | bracket_key | nested_key | missing_key | root              |
++-------------------------+-----------+---------+-------------+------------+-------------+-------------------+
+| 1970-01-01T00:00:00.001 | 1         | 1       | 1           | 2          | false       | {"":1,"a":{"":2}} |
+| 1970-01-01T00:00:00.002 |           |         |             |            | true        | {"a":{"b":3}}     |
++-------------------------+-----------+---------+-------------+------------+-------------+-------------------+
+
+admin flush_table('json_empty_key');
+
++-------------------------------------+
+| ADMIN flush_table('json_empty_key') |
++-------------------------------------+
+| 0                                   |
++-------------------------------------+
+
+select ts, j."" as empty_key, json_get(j, '$.""') as dot_key, j.a."" as nested_key
+from json_empty_key order by ts;
+
++-------------------------+-----------+---------+------------+
+| ts                      | empty_key | dot_key | nested_key |
++-------------------------+-----------+---------+------------+
+| 1970-01-01T00:00:00.001 | 1         | 1       | 2          |
+| 1970-01-01T00:00:00.002 |           |         |            |
++-------------------------+-----------+---------+------------+
+
+insert into json_empty_key values (3, '{"": 4}');
+
+Affected Rows: 1
+
+admin flush_table('json_empty_key');
+
++-------------------------------------+
+| ADMIN flush_table('json_empty_key') |
++-------------------------------------+
+| 0                                   |
++-------------------------------------+
+
+admin compact_table('json_empty_key');
+
++---------------------------------------+
+| ADMIN compact_table('json_empty_key') |
++---------------------------------------+
+| 0                                     |
++---------------------------------------+
+
+select ts, j."" as empty_key, json_get(j, '$.""') as dot_key, j.a."" as nested_key
+from json_empty_key order by ts;
+
++-------------------------+-----------+---------+------------+
+| ts                      | empty_key | dot_key | nested_key |
++-------------------------+-----------+---------+------------+
+| 1970-01-01T00:00:00.001 | 1         | 1       | 2          |
+| 1970-01-01T00:00:00.002 |           |         |            |
+| 1970-01-01T00:00:00.003 | 4         | 4       |            |
++-------------------------+-----------+---------+------------+
+
+drop table json_empty_key;
+
+Affected Rows: 0
+
