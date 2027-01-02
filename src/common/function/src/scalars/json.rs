@@ -19,6 +19,7 @@ mod json_object;
 mod json_object_keys;
 mod json_path_exists;
 mod json_path_match;
+mod json_path_query;
 mod json_to_string;
 mod parse_json;
 
@@ -59,6 +60,8 @@ impl JsonFunction {
         registry.register_scalar(json_object_keys::JsonObjectKeysFunction::default());
         registry.register_scalar(json_path_exists::JsonPathExistsFunction::default());
         registry.register_scalar(json_path_match::JsonPathMatchFunction::default());
+        registry.register_scalar(json_path_query::JsonPathQuery::Array);
+        registry.register_scalar(json_path_query::JsonPathQuery::First);
 
         registry.register_function_rewrite(JsonGetRewriter);
     }
