@@ -50,8 +50,9 @@ use crate::extension::{ExtensionRange, NarthexReadRequest, NarthexReader};
 use crate::read::range::RowGroupIndex;
 use crate::read::scan_region::{ScanInput, StreamContext};
 use crate::read::scan_util::PartitionMetrics;
-use crate::read::series_scan::prepared::{PreparedSamplesSource, SeriesDiscovery, invalid};
-use crate::series_index::ROW_COUNT_COLUMN;
+use crate::read::series_scan::prepared::{
+    Candidate, PreparedSamplesSource, SeriesDiscovery, invalid,
+};
 use crate::series_index::columnar::reader::ColumnarReader;
 use crate::series_index::format::{
     FormatReader, MergeSamples, PutSequence, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
@@ -59,6 +60,7 @@ use crate::series_index::format::{
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::reader::SamplesReader;
+use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
 use crate::sst::file::{FileTimeRange, overlaps};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME as TABLE_ID_COLUMN,
@@ -775,6 +777,7 @@ pub(super) async fn open_series(
     context: &StreamContext,
     ranges: &[PartitionRange],
     table_id: TableId,
+    candidates: &Arc<Vec<Candidate>>,
     columns: &HashSet<String>,
     metrics: Option<&PartitionMetrics>,
     pool: &Arc<dyn MemoryPool>,
@@ -800,8 +803,9 @@ pub(super) async fn open_series(
             keys: Arc::new(RawSeriesKeys {
                 table_id,
                 memtables: raw.into_iter().map(|reader| reader.samples).collect(),
+                candidates: candidates.clone(),
                 pool: pool.clone(),
-                keys: OnceCell::new(),
+                slots: OnceCell::new(),
             }),
         }));
     }
@@ -1291,7 +1295,6 @@ impl FormatReader for MemtableSeriesReader {
     }
 }
 
-/// Finds series of raw memtables by ID.
 struct RawSeriesLookup {
     schema: SchemaRef,
     keys: Arc<RawSeriesKeys>,
@@ -1305,18 +1308,19 @@ impl FormatReader for RawSeriesLookup {
     fn read(&self, request: SeriesReadRequest) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let (schema, tags) = sparse_projection(&self.schema, &request)?;
         let keys = self.keys.clone();
-        let table_id = keys.table_id;
         Ok(Box::pin(async_stream::try_stream! {
             let ids = request
                 .ids
                 .as_ref()
                 .ok_or_else(|| invalid("a series lookup without IDs"))?;
-            let keys = keys.get(request.metrics.clone()).await?;
+            let (slots, _) = keys
+                .slots
+                .get_or_try_init(|| keys.read(request.metrics.clone()))
+                .await?;
             let found = ids
                 .iter()
-                .filter(|id| id.table_id == table_id)
                 .filter_map(|id| {
-                    let key = keys.by_tsid.get(&id.tsid)?;
+                    let key = slots[keys.slot(*id)?].as_ref()?;
                     Some(ExactSeriesKey::from_encoded(*id, key.clone()))
                 })
                 .collect::<Vec<_>>();
@@ -1327,32 +1331,34 @@ impl FormatReader for RawSeriesLookup {
     }
 }
 
-/// The keys of one table in raw memtables, which have no order to find a series by. The first lookup
-/// reads them all, so that lookups in many small batches do not.
+/// The keys that raw memtables have for the series of a scan. Raw memtables have no order to find a
+/// series by. The first lookup reads all their keys, so that lookups in many small batches do not.
 struct RawSeriesKeys {
     table_id: TableId,
     memtables: Vec<Arc<NarthexMemtableReader>>,
+    /// The series that the scan selected, in ID order.
+    candidates: Arc<Vec<Candidate>>,
     pool: Arc<dyn MemoryPool>,
-    keys: OnceCell<KeysByTsid>,
-}
-
-struct KeysByTsid {
-    /// The keys borrow the buffers of the memtables.
-    by_tsid: HashMap<u64, Bytes>,
-    _reservation: MemoryReservation,
+    /// The key of each candidate that a raw memtable has. It borrows the buffer of the memtable.
+    slots: OnceCell<(Vec<Option<Bytes>>, MemoryReservation)>,
 }
 
 impl RawSeriesKeys {
-    /// Upper bound of the heap per slot of the map: an entry and its control byte, at a load of 7/8.
-    const SLOT_BYTES: usize = (size_of::<(u64, Bytes)>() + 1) * 8 / 7 + 1;
-
-    async fn get(&self, metrics: Option<PartitionMetrics>) -> Result<&KeysByTsid> {
-        self.keys.get_or_try_init(|| self.read(metrics)).await
+    fn slot(&self, id: MetricSeriesId) -> Option<usize> {
+        self.candidates
+            .binary_search_by_key(&id, |candidate| candidate.key)
+            .ok()
     }
 
-    async fn read(&self, metrics: Option<PartitionMetrics>) -> Result<KeysByTsid> {
+    async fn read(
+        &self,
+        metrics: Option<PartitionMetrics>,
+    ) -> Result<(Vec<Option<Bytes>>, MemoryReservation)> {
         let reservation = MemoryConsumer::new("RawSeriesKeys").register(&self.pool);
-        let mut by_tsid = HashMap::<u64, Bytes>::new();
+        reservation
+            .try_grow(self.candidates.len() * size_of::<Option<Bytes>>())
+            .context(ScanMemoryExhaustedSnafu)?;
+        let mut slots = vec![None; self.candidates.len()];
         for memtable in &self.memtables {
             let mut keys = memtable.read_series_keys(
                 TableIdSelection::Singleton(self.table_id),
@@ -1360,25 +1366,12 @@ impl RawSeriesKeys {
                 metrics.clone(),
             )?;
             while let Some(key) = keys.try_next().await? {
-                if by_tsid.len() == by_tsid.capacity() {
-                    let additional = by_tsid.len().max(1024);
-                    reservation
-                        .try_grow(additional * Self::SLOT_BYTES)
-                        .context(ScanMemoryExhaustedSnafu)?;
-                    by_tsid.reserve(additional);
-                    reservation
-                        .try_resize(by_tsid.capacity() * Self::SLOT_BYTES)
-                        .context(ScanMemoryExhaustedSnafu)?;
+                if let Some(slot) = self.slot(key.id()) {
+                    slots[slot].get_or_insert_with(|| key.into_bytes());
                 }
-                by_tsid
-                    .entry(key.id().tsid)
-                    .or_insert_with(|| key.into_bytes());
             }
         }
-        Ok(KeysByTsid {
-            by_tsid,
-            _reservation: reservation,
-        })
+        Ok((slots, reservation))
     }
 }
 

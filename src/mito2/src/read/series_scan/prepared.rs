@@ -102,7 +102,8 @@ fn invalid(reason: impl Into<String>) -> Error {
 #[derive(Default)]
 pub(crate) struct Preparation {
     source: OnceCell<std::result::Result<Arc<PreparedData>, Arc<Error>>>,
-    label_sources: Arc<labels::LabelSources>,
+    /// The series sources that the label readers of the scan share, opened by the first read.
+    label_sources: OnceCell<Vec<Box<dyn FormatReader>>>,
 }
 
 impl Preparation {

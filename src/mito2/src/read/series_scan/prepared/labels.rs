@@ -32,7 +32,6 @@ use store_api::metric_engine_consts::{
 use store_api::region_engine::{PartitionRange, RawLabelSource, SeriesLabelReader};
 use store_api::storage::TableId;
 use store_api::storage::consts::ReservedColumnId;
-use tokio::sync::OnceCell;
 
 use crate::error::{Result, ScanMemoryExhaustedSnafu};
 use crate::read::scan_region::StreamContext;
@@ -41,7 +40,7 @@ use crate::read::series_scan::prepared::{
     Preparation, invalid, label_columns, narthex, predicate_conjuncts, series_read_request,
 };
 use crate::series_index::MetricSeriesId;
-use crate::series_index::format::{FormatReader, SeriesReadRequest, TableIdSelection};
+use crate::series_index::format::{SeriesReadRequest, TableIdSelection};
 
 pub(crate) struct PreparedLabelReader {
     context: Arc<StreamContext>,
@@ -54,17 +53,14 @@ pub(crate) struct PreparedLabelReader {
     /// The metrics of the scan, which starts before the first read.
     metrics: (Arc<PartitionMetricsList>, usize),
     pool: Arc<dyn MemoryPool>,
-    sources: Arc<LabelSources>,
+    preparation: Arc<Preparation>,
 }
-
-/// The series sources that the label readers of one scan share, opened by the first read.
-pub(super) type LabelSources = OnceCell<Vec<Box<dyn FormatReader>>>;
 
 impl PreparedLabelReader {
     /// Returns `None` when a TSID does not identify a series of this scan, or `labels` are not
     /// stored tags.
     pub(crate) fn try_new(
-        preparation: &Preparation,
+        preparation: Arc<Preparation>,
         context: Arc<StreamContext>,
         ranges: Vec<PartitionRange>,
         labels: &RawLabelSource,
@@ -123,20 +119,26 @@ impl PreparedLabelReader {
             ranges,
             metrics,
             pool,
-            sources: preparation.label_sources.clone(),
+            preparation,
         }))
     }
 
     async fn read(&self, tsids: &[u64]) -> Result<Vec<SeriesLabels>> {
         let metrics = self.metrics.0.get(self.metrics.1);
+        let candidates = match self.preparation.source.get() {
+            Some(Ok(data)) => &data.candidates,
+            _ => return Err(invalid("read the labels of series before the series")),
+        };
         let sources = self
-            .sources
+            .preparation
+            .label_sources
             .get_or_try_init(|| async {
                 let columns = self.projection[2..].iter().cloned().collect();
                 narthex::open_series(
                     &self.context,
                     &self.ranges,
                     self.table_id,
+                    candidates,
                     &columns,
                     metrics.as_ref(),
                     &self.pool,

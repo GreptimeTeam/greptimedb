@@ -1009,7 +1009,7 @@ impl RegionScanner for SeriesScan {
         }
         let ranges = self.properties.partitions.iter().flatten().copied();
         let reader = prepared::PreparedLabelReader::try_new(
-            &self.prepared,
+            self.prepared.clone(),
             self.stream_ctx.clone(),
             ranges.collect(),
             label_source,

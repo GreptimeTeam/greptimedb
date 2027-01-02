@@ -361,9 +361,16 @@ async fn series_sources_skip_discovered_series(#[case] flush: bool) {
     }
 }
 
-/// The label readers of a scan share one index of the keys in raw memtables.
+/// The label readers of a scan share the keys that raw memtables have for the selected series.
+#[rstest::rstest]
+#[case::all_series(vec![], vec![vec![3], vec![1, 2]], 4)]
+#[case::one_of_many(vec![col("tag_0").eq(lit("a3"))], vec![vec![3], vec![3]], 2)]
 #[tokio::test]
-async fn label_readers_look_up_raw_memtable_series() {
+async fn label_readers_look_up_selected_raw_memtable_series(
+    #[case] filters: Vec<datafusion_expr::Expr>,
+    #[case] batches: Vec<Vec<u64>>,
+    #[case] missing: u64,
+) {
     use datafusion::execution::memory_pool::GreedyMemoryPool;
 
     let (_env, engine, region) = authoritative_fixture("last_row").await;
@@ -373,37 +380,47 @@ async fn label_readers_look_up_raw_memtable_series() {
             write_with_tags(&engine, &region, tsid, timestamp, Some(1.0), &[&tag, "x"]).await;
         }
     }
-    let mut input = scan_input(&region, vec![]);
+    let selected = batches.concat().into_iter().collect::<BTreeSet<_>>();
+    let mut input = scan_input(
+        &region,
+        (0..region.metadata().column_metadatas.len()).collect(),
+    );
     input.memtables = mem_ranges(&region);
-    input.predicate = PredicateGroup::new(
-        &region.metadata(),
-        &[col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(lit(10_u32))],
-    )
-    .unwrap();
+    let table = col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(lit(10_u32));
+    let filters = std::iter::once(table).chain(filters).collect::<Vec<_>>();
+    input.predicate = PredicateGroup::new(&region.metadata(), &filters).unwrap();
     let scan = SeriesScan::new(input);
+    let binding = labels(scan.metadata());
     let ctx = QueryScanContext {
         explain_verbose: false,
         memory_pool: Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024)),
     };
+    let source = scan
+        .prepare_series(&ctx, &ExecutionPlanMetricsSet::new(), &binding)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.len(), source.num_series());
+    let prepared = ctx.memory_pool.reserved();
 
-    let mut reserved = Vec::new();
-    for tsids in [&[3][..], &[1, 2]] {
+    let mut readers = Vec::new();
+    for tsids in batches {
         let reader = scan
-            .series_label_reader(&ctx, 0, &labels(scan.metadata()))
+            .series_label_reader(&ctx, 0, &binding)
             .unwrap()
             .unwrap();
-        let found = reader.read_labels(tsids).await.unwrap();
-        for (tsid, labels) in tsids.iter().zip(&found) {
+        for (tsid, labels) in tsids.iter().zip(reader.read_labels(&tsids).await.unwrap()) {
             assert_eq!(Some(format!("a{tsid}").as_str()), labels.get("tag_0"));
             assert_eq!(Some("x"), labels.get("tag_1"));
         }
-        drop(found);
-        reserved.push(ctx.memory_pool.reserved());
-        assert!(reader.read_labels(&[4]).await.is_err());
+        assert!(reader.read_labels(&[missing]).await.is_err());
+        readers.push(reader);
+        assert_eq!(
+            prepared + selected.len() * size_of::<Option<bytes::Bytes>>(),
+            ctx.memory_pool.reserved()
+        );
     }
-    assert!(reserved[0] > 0);
-    assert_eq!(reserved[0], reserved[1]);
-    drop(scan);
+    drop((readers, source, scan));
     assert_eq!(0, ctx.memory_pool.reserved());
     engine.stop().await.unwrap();
 }
@@ -5480,6 +5497,15 @@ async fn narrowed_series_keep_their_identity_and_late_labels() {
         }
     }
 
+    // A scan returns series before their labels are read.
+    scan.prepare_series(
+        &ctx,
+        &ExecutionPlanMetricsSet::new(),
+        &labels(metadata.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let reader = scan
         .series_label_reader(&ctx, 0, &labels(metadata.clone()))
         .unwrap()
