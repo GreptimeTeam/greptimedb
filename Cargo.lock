@@ -5525,6 +5525,7 @@ dependencies = [
  "common-memory-manager",
  "common-meta",
  "common-options",
+ "common-pprof",
  "common-query",
  "common-recordbatch",
  "common-runtime",
@@ -11096,7 +11097,7 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 [[package]]
 name = "pprof"
 version = "0.15.0"
-source = "git+https://github.com/tikv/pprof-rs?rev=01cff82dbe6fe110a707bf2b38d8ebb1d14a18f8#01cff82dbe6fe110a707bf2b38d8ebb1d14a18f8"
+source = "git+https://github.com/GreptimeTeam/pprof-rs?rev=8c5156c4e43534da67da30f512f7c9169e5af1b1#8c5156c4e43534da67da30f512f7c9169e5af1b1"
 dependencies = [
  "aligned-vec",
  "backtrace",
