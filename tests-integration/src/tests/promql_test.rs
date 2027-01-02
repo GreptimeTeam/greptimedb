@@ -23909,30 +23909,25 @@ async fn setup_wide_label_database(instance: &Arc<Instance>, db: &str, narthex: 
     }
 }
 
-/// Queries over the two series of `wide_empty`, and whether their results keep its empty label.
+/// Queries over the two series of `wide_empty`, and whether their results keep its empty label, and
+/// whether `>= 0` on them runs in the region, which then reads the labels after evaluation.
 /// A window drops only the metric name, while a function on a vector drops empty labels too.
-const EMPTY_LABEL_QUERIES: [(&str, bool); 15] = [
-    ("wide_empty", true),
-    ("last_over_time(wide_empty[2m])", true),
-    ("sum_over_time(wide_empty[2m])", true),
-    ("rate(wide_empty[2m])", true),
-    (
-        "quantile_over_time(scalar(wide_info{pod=\"p0\"}), wide_empty[2m])",
-        true,
-    ),
-    ("abs(wide_empty)", false),
-    ("timestamp(wide_empty)", false),
-    ("wide_empty * 2", false),
-    ("wide_empty * scalar(wide_info{pod=\"p0\"})", false),
-    ("wide_empty > bool 0", false),
-    (
-        "clamp_min(wide_empty, scalar(wide_info{pod=\"p0\"}))",
-        false,
-    ),
-    ("abs(sum_over_time(wide_empty[2m]))", false),
-    ("rate(wide_empty[2m]) * 2", false),
-    ("timestamp(sum_over_time(wide_empty[2m]))", false),
-    ("sum_over_time(abs(wide_empty)[2m:1m])", false),
+const EMPTY_LABEL_QUERIES: [(&str, bool, bool); 15] = [
+    ("wide_empty", true, true),
+    ("last_over_time(wide_empty[2m])", true, true),
+    ("sum_over_time(wide_empty[2m])", true, true),
+    ("rate(wide_empty[2m])", true, true),
+    ("quantile_over_time(time(), wide_empty[2m])", true, false),
+    ("abs(wide_empty)", false, true),
+    ("timestamp(wide_empty)", false, true),
+    ("wide_empty * 2", false, true),
+    ("wide_empty * time()", false, true),
+    ("wide_empty > bool 0", false, true),
+    ("clamp_min(wide_empty, time())", false, true),
+    ("abs(sum_over_time(wide_empty[2m]))", false, true),
+    ("rate(wide_empty[2m]) * 2", false, true),
+    ("timestamp(sum_over_time(wide_empty[2m]))", false, true),
+    ("sum_over_time(abs(wide_empty)[2m:1m])", false, false),
 ];
 
 /// The rows of a native `TQL EVAL`, sorted, with an empty label distinct from a missing one.
@@ -24052,17 +24047,17 @@ async fn assert_wide_label_queries_match_reference(instance: &Arc<Instance>) {
             assert_eq!(actual, name, "{query}: {labels:?}");
         }
     }
-    // A comparison that keeps every sample reads the labels after evaluation and changes nothing.
+    // A comparison that keeps every sample changes nothing, whenever it reads the labels.
     // The ranges evaluate flushed rows, memtable rows, and both.
-    for (query, keeps_empty) in EMPTY_LABEL_QUERIES {
+    for (query, keeps_empty, _) in EMPTY_LABEL_QUERIES {
         for range in ["120, 120, '60s'", "600, 600, '60s'", "60, 600, '60s'"] {
             let rows = native_rows_with_empty_labels(instance, range, query).await;
-            let has_empty = rows
-                .iter()
-                .flatten()
-                .any(|cell| cell.as_deref() == Some(""));
+            let cells = rows.iter().flatten();
+            let empty = cells.filter(|cell| cell.as_deref() == Some("")).count();
+            // One of the two series has the empty label.
+            let expected = if keeps_empty { rows.len() / 2 } else { 0 };
             assert!(!rows.is_empty(), "{query} over {range}");
-            assert_eq!(has_empty, keeps_empty, "{query} over {range}: {rows:?}");
+            assert_eq!(empty, expected, "{query} over {range}: {rows:?}");
             let filtered = format!("{query} >= 0");
             let late = native_rows_with_empty_labels(instance, range, &filtered).await;
             assert_eq!(late, rows, "{filtered} over {range}");
@@ -24150,7 +24145,8 @@ async fn native_promql_over_wide_labels_matches_reference() {
         .await;
     assert_wide_label_queries_match_reference(standalone.fe_instance()).await;
     // The region reads the labels after evaluation when it can drop series itself.
-    let late_queries = EMPTY_LABEL_QUERIES.map(|(query, _)| (format!("{query} >= 0"), true));
+    let empty_label_queries =
+        EMPTY_LABEL_QUERIES.map(|(query, _, late)| (format!("{query} >= 0"), late));
     for (query, late) in [
         ("wide_a > 20", true),
         ("wide_a unless on(pod) wide_info", false),
@@ -24160,7 +24156,7 @@ async fn native_promql_over_wide_labels_matches_reference() {
     ]
     .map(|(query, late)| (query.to_string(), late))
     .into_iter()
-    .chain(late_queries)
+    .chain(empty_label_queries)
     {
         let mut ctx = QueryContext::with_db_name(Some("wide_narthex"));
         ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
