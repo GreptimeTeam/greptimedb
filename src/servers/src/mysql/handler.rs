@@ -144,6 +144,10 @@ impl MysqlInstanceShim {
             crate::mysql::federated::check(query, query_ctx.clone(), self.session.clone())
         {
             vec![Ok(output)]
+        } else if is_comment_only_query(query) {
+            // MySQL accepts queries containing only comments (`OPTION_FOUND_COMMENT`) with an OK
+            // packet, while blank or semicolon-only queries still return an empty-query error.
+            vec![Ok(Output::new_with_affected_rows(0))]
         } else {
             self.query_handler.do_query(query, query_ctx.clone()).await
         }
@@ -1021,6 +1025,25 @@ fn replace_plan_params<P>(
         .context(DataFrameSnafu)
 }
 
+/// Returns `true` if `query` contains at least one valid, terminated MySQL comment and no
+/// executable statement.
+///
+/// Matches MySQL's `OPTION_FOUND_COMMENT` behavior: comment-only queries (including `-- c`,
+/// `# c`, `/* c */`, `/*+ ... */`, and comments followed by `;`) are answered with an OK packet,
+/// while blank or semicolon-only queries, leading `;` before a comment, executable `/*!...*/`
+/// comments, invalid `--` sequences, and unterminated block comments fall through to the SQL
+/// parser.
+fn is_comment_only_query(query: &str) -> bool {
+    let mut rest = crate::mysql::federated::strip_leading_comments(query);
+    if rest.len() == query.trim_start().len() {
+        return false;
+    }
+    while let Some(tail) = rest.strip_prefix(';') {
+        rest = crate::mysql::federated::strip_leading_comments(tail);
+    }
+    rest.is_empty()
+}
+
 async fn validate_query(query: &str) -> Result<Statement> {
     let statement =
         ParserContext::create_with_dialect(query, &MySqlDialect {}, ParseOptions::default());
@@ -1543,6 +1566,73 @@ mod tests {
                 assert_eq!(total_rows, 0);
             }
             other => panic!("Expected RecordBatches, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_is_comment_only_query() {
+        for query in [
+            "-- c",
+            "-- c\n",
+            "-- c\r\n",
+            "--",
+            "--\tc",
+            "--\x0bc",
+            "\x0b-- c",
+            "/* c */\x0b",
+            "-- c\rSELECT 1",
+            "# c",
+            "#",
+            "# c\n# d",
+            "/* c */",
+            "/**/",
+            "/* a */ /* b */",
+            "/*+ MAX_EXECUTION_TIME(1000) */",
+            "/*+ */",
+            "/* c */ /*+ BKA(t1) */",
+            "-- c\n# d\n/* e */",
+            "  \t\n-- c",
+            "      -- -----  ;",
+            "-- --------\n;",
+            "/* c */;",
+            "/* c */ ; -- d",
+            "-- /* unterminated",
+            "# /* unterminated",
+            "/* -- */",
+            "/* # */",
+            "/* a ; */",
+            "/* 你好 */",
+            "-- 你好",
+        ] {
+            assert!(is_comment_only_query(query), "expected true for {query:?}");
+        }
+
+        for query in [
+            "",
+            "   \t\r\n",
+            ";",
+            "        ;",
+            "    \n    ;",
+            "; -- c",
+            "--x",
+            "--1",
+            "---",
+            "/*/",
+            "/* unterminated",
+            "/* a */ /* unterminated",
+            "/*!40101 SELECT 1 */",
+            "/*!40101 */",
+            "/* c */ /*!40101 SELECT 1 */",
+            "/* c */ SELECT 1",
+            "-- c\nSELECT 1",
+            "/* c */\n; SELECT 1",
+            "/* outer /* inner */ tail",
+            "SELECT 1",
+        ] {
+            assert!(
+                !is_comment_only_query(query),
+                "expected false for {query:?}"
+            );
         }
     }
 }
