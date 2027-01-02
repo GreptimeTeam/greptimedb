@@ -560,6 +560,49 @@ fn bind_scalar_binary(
     Ok(broadcast(left, right, op, binary.return_bool()))
 }
 
+/// Peel constant-parameter math calls until reaching a vector match or a scalar broadcast.
+/// The outermost call is first; binding reverses this order.
+pub(crate) fn composed_binary(expr: &PromExpr) -> Option<(&BinaryExpr, Vec<MathOp>)> {
+    let mut inner = unparen(expr);
+    let mut ops = Vec::new();
+    while let PromExpr::Call(call) = inner {
+        let (op, vector) = math_op(call.func.name, &call.args.args).ok()??;
+        ops.push(op);
+        inner = unparen(vector);
+    }
+    let PromExpr::Binary(binary) = inner else {
+        return None;
+    };
+    // An unwrapped binary keeps its existing binder (including its refusal reason).
+    // A new math suffix is only for a match or a broadcast over a match.
+    if !ops.is_empty() {
+        let mut pair = binary;
+        loop {
+            if pair.op.is_set_operator() {
+                return None;
+            }
+            let vector = match (pair.lhs.value_type(), pair.rhs.value_type()) {
+                (ValueType::Vector, ValueType::Vector) => break,
+                (ValueType::Scalar, ValueType::Vector) => &pair.rhs,
+                (ValueType::Vector, ValueType::Scalar) => &pair.lhs,
+                _ => return None,
+            };
+            let PromExpr::Binary(next) = unparen(vector) else {
+                return None;
+            };
+            pair = next;
+        }
+    }
+    Some((binary, ops))
+}
+
+pub(crate) fn map_evaluated_match(tree: &NativeTree, ops: &[MathOp]) -> Result<NativeTree> {
+    let root = ops.iter().rev().fold(tree.root().clone(), |node, &op| {
+        bind_map(node, MapOp::Math(op))
+    });
+    NativeTree::try_new(root)
+}
+
 /// Uses the ordinary binary binder for two evaluated frame inputs.
 pub(crate) fn bind_evaluated_binary(
     binary: &BinaryExpr,
@@ -1674,9 +1717,12 @@ fn map_call(context: &Context, name: &str, op: MapOp, vector: &PromExpr) -> Resu
             vector.value_type()
         )));
     }
-    let input = compile_expr(context, vector)?;
+    Ok(bind_map(compile_expr(context, vector)?, op))
+}
+
+fn bind_map(input: NativeNode, op: MapOp) -> NativeNode {
     let output = input.output.clone();
-    Ok(NativeNode {
+    NativeNode {
         expr: NativeExpr::Map {
             input: Box::new(input),
             op: BoundMap {
@@ -1684,7 +1730,7 @@ fn map_call(context: &Context, name: &str, op: MapOp, vector: &PromExpr) -> Resu
             },
         },
         output,
-    })
+    }
 }
 
 /// Wraps the vector operation `op` over `vector`; the output layout is the input's.

@@ -7333,29 +7333,111 @@ pub async fn test_remote_write_v2_histogram_native_composition(store_type: Stora
             );
         }
 
-        // The two operands of this binary read different kinds - a histogram count and a float
-        // column - so no one tree composes them. The route was asked for and refuses the statement
-        // by name; it is not planned another way.
-        let query = "ceil(clamp(histogram_count(native_comp_h @ end() offset 1m), 1, 2) + on(job) native_comp_f{job=~\"api|anchor\"} @ start())";
-        let response = client
-            .get(&format!(
-                "/v1/prometheus/api/v1/query_range?start=61&end=121&step=60s&query={}",
-                encode(query)
-            ))
-            .header("x-greptime-hints", "query.experimental_native_promql=true")
-            .send()
+        // The 121s end minus 1m reads the 61s histogram; @ start() reads the 61s float.
+        // Both are 2 after clamp, at both points. A 121s float of 9 exposes a lost @ start().
+        // The `anchor` job also exposes a lost @ end() at the first point; both jobs expose a
+        // lost offset at the second point. Neither expected series carries its metric name.
+        let matched = r#"clamp(histogram_count(native_comp_h @ end() offset 1m), 1, 2) + on(job) native_comp_f{job=~"api|anchor"} @ start()"#;
+        // sqrt changes the matched value, so skipping the outer call cannot pass.
+        for (query, value) in [
+            (format!("ceil({matched})"), "4.0"),
+            (format!("sqrt({matched})"), "2.0"),
+            (format!("sqrt(abs(({matched}) - 8))"), "2.0"),
+            (format!("sqrt(4 * ({matched}))"), "4.0"),
+        ] {
+            let (status, body) = native_histogram_composition_query(
+                &client,
+                &observer,
+                &route,
+                &query,
+                "query_range?start=61&end=121&step=60s",
+            )
             .await;
-        let status = response.status();
-        let body: Value = response.json().await;
-        assert!(!status.is_success(), "{phase}: {query}: {body}");
-        assert_eq!(body["status"], "error", "{phase}: {query}: {body}");
-        let error = body["error"].as_str().expect("a named refusal");
+            assert_eq!(status, StatusCode::OK, "{phase}: {query}: {body}");
+            assert_eq!(body["status"], "success", "{phase}: {query}: {body}");
+            assert_eq!(
+                body["data"]["resultType"], "matrix",
+                "{phase}: {query}: {body}"
+            );
+            let results = body["data"]["result"].as_array().expect("range result");
+            assert_eq!(results.len(), 2, "{phase}: {query}: {body}");
+            for job in ["api", "anchor"] {
+                let expected = json!({
+                    "metric": {"job": job}, "values": [[61.0, value], [121.0, value]]
+                });
+                assert_eq!(
+                    results.iter().filter(|result| **result == expected).count(),
+                    1,
+                    "{phase}: {query}: {body}"
+                );
+            }
+            assert!(body.get("infos").is_none(), "{phase}: {query}: {body}");
+            assert!(body.get("warnings").is_none(), "{phase}: {query}: {body}");
+        }
+
+        // The unwrapped comparison answers both filled results as separate series, one named.
+        let bare = r#"histogram_count(native_comp_h{job="api"}) != on(__name__, job) fill(0) native_comp_f{job="api"}"#;
+        let (status, body) =
+            native_histogram_composition_query(&client, &observer, &route, bare, "query?time=1")
+                .await;
+        assert_eq!(status, StatusCode::OK, "{phase}: {bare}: {body}");
+        assert_eq!(body["status"], "success", "{phase}: {bare}: {body}");
+        let results = body["data"]["result"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{phase}: {bare}: no vector result in {body}"));
+        assert_eq!(results.len(), 2, "{phase}: {bare}: {body}");
         assert!(
-            error.contains(
-                "Native PromQL route declined this expression: selectors_disagree_on_field_kind"
-            ),
-            "{phase}: {query}: {body}"
+            results.contains(&json!({"metric":{"job":"api"}, "value":[1.0,"10.0"]})),
+            "{body}"
         );
+        assert!(
+            results.contains(
+                &json!({"metric":{"__name__":"native_comp_f","job":"api"}, "value":[1.0,"0.0"]})
+            ),
+            "{body}"
+        );
+
+        // Filtering first leaves just one sample for the name-dropping map.
+        let filtered = format!("ceil(({bare}) > 1)");
+        let (status, body) = native_histogram_composition_query(
+            &client,
+            &observer,
+            &route,
+            &filtered,
+            "query?time=1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{phase}: {filtered}: {body}");
+        assert_eq!(
+            body["data"]["result"],
+            json!([{"metric":{"job":"api"}, "value":[1.0,"10.0"]}])
+        );
+
+        // Dropping the only distinguishing label must report a collision, not lose a sample.
+        for query in [
+            format!("ceil({bare})"),
+            format!("ceil(({bare}) >= 0)"),
+            format!("clamp(ceil({bare}), 2, 1)"),
+            format!("({bare}) * 1"),
+            format!("1 * ({bare})"),
+            format!("({bare}) > bool 1"),
+        ] {
+            let (status, body) = native_histogram_composition_query(
+                &client,
+                &observer,
+                &route,
+                &query,
+                "query?time=1",
+            )
+            .await;
+            assert!(
+                !status.is_success()
+                    && body
+                        .to_string()
+                        .contains("vector cannot contain metrics with the same labelset"),
+                "{phase}: {query}: {body}"
+            );
+        }
 
         // The same two windows asked with the route explicitly off, so the legacy route answers
         // them and the observer proves it did. The engine option is a default here (this instance

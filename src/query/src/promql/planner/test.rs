@@ -9359,20 +9359,134 @@ async fn native_histogram_binary_fill_declares_possible_payload_kind() {
     }
 }
 
-/// A pair of selectors that answer different kinds is refused, whatever the wrapper above it.
+/// A same-grid wrapper composes a mixed-kind binary by compiling over its evaluated frame.
+///
+/// `histogram_count(hist)` answers a float, so the wrapper only reads one kind from its operand;
+/// the two raw selectors still plan as separate frames below it. The anchors in the second
+/// statement stay inside those operand frames rather than moving onto the wrapper.
 #[tokio::test]
-async fn native_fused_binary_inside_legacy_math_is_declined() {
+async fn native_fused_binary_inside_legacy_math_preserves_anchors() {
     for query in [
         "ceil(clamp(histogram_count(hist), 1, 2) + on(tag_0) floats)",
         "ceil((clamp(histogram_count(hist @ end() offset 1m), 1, 2) + on(tag_0) floats @ start()))",
     ] {
-        // The two selectors answer different kinds, so the statement is not one this route reads.
+        let plan =
+            build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
+                .await;
+        let display = plan.display_indent().to_string();
+        assert!(!display.contains("Join:"), "{query}: {display}");
+        let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("{query}: {display}"));
         assert_eq!(
+            &ArrowDataType::Float64,
+            native_value_field(fused, &format!("{query}: {display}")).data_type(),
+            "`{query}` names a float answer: {display}"
+        );
+        let NativeExpr::Map { input, .. } = &fused.tree().root().expr else {
+            panic!("expected a math map over the vector match: {display}")
+        };
+        assert!(matches!(input.expr, NativeExpr::Binary { .. }), "{display}");
+        assert_eq!(2, fused.children().len(), "{query}: {display}");
+        let expected_value = parser::parse(query).unwrap().to_string();
+        let mut expected = vec![
+            expected_value,
+            "tag_0".to_string(),
+            "timestamp".to_string(),
+            "__name__".to_string(),
+        ];
+        expected.sort();
+        assert_eq!(expected, sorted_column_names(&plan), "{query}: {display}");
+        if query.contains("@ end()") {
+            let left_tree = find_fused_series(&fused.children()[0])
+                .unwrap()
+                .tree()
+                .to_string();
+            let right_tree = find_fused_series(&fused.children()[1])
+                .unwrap()
+                .tree()
+                .to_string();
+            assert!(
+                left_tree.contains("@ 100000000ms") && left_tree.contains("offset 60000"),
+                "{query}: {left_tree}"
+            );
+            assert!(right_tree.contains("@ 0ms"), "{query}: {right_tree}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_mixed_math_preserves_broadcast_order() {
+    for query in [
+        "ceil((histogram_count(hist) + on(tag_0) floats) * 1)",
+        "sqrt(abs((histogram_count(hist) + on(tag_0) floats) - 8))",
+        "sqrt(4 * (histogram_count(hist) + on(tag_0) floats))",
+    ] {
+        let plan =
+            build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
+                .await;
+        assert_eq!(2, table_scans(&plan).len(), "{query}: {plan}");
+        assert_eq!(
+            expected_native_column_names(query, &["tag_0", "__name__"]),
+            sorted_column_names(&plan),
+            "{query}: {plan}"
+        );
+    }
+}
+
+/// A wrapper over a mixed-kind shape whose type or grid cannot compose keeps its named refusal.
+#[tokio::test]
+async fn native_fused_unsupported_wrapped_mixed_shape_is_declined() {
+    for (query, reason) in [
+        // Set operators have no composed kernel, whatever wrapper holds them.
+        ("sum(hist or floats)", "selectors_disagree_on_field_kind"),
+        ("ceil(hist or floats)", "selectors_disagree_on_field_kind"),
+        // A parameter that reads data is a second source rather than a same-grid wrapper.
+        (
+            "clamp(histogram_count(hist) + on(tag_0) floats, scalar(floats), 2)",
             "selectors_disagree_on_field_kind",
+        ),
+        // A subquery changes the grid, so the wrapper is not compiled over the evaluated frame.
+        (
+            "ceil(rate((hist * on(tag_0) floats)[5m:]))",
+            "selectors_disagree_on_field_kind",
+        ),
+        ("ceil(hist * on(tag_0) floats)", "math_requires_float_match"),
+        // The composed pair itself has no single output kind for these fills.
+        (
+            "ceil(hist * on(tag_0) fill(0) floats)",
+            "no_output_kind_for_the_pair",
+        ),
+    ] {
+        assert_eq!(
+            reason,
             native_decline_reason(query, native_mixed_kind_provider().await).await,
             "{query}"
         );
     }
+}
+
+/// A typed empty selector still composes as the float answer `histogram_count` gives it.
+#[tokio::test]
+async fn native_fused_wrapped_mixed_binary_keeps_an_empty_input() {
+    let query = r#"ceil(clamp(histogram_count(hist{absent=~".+"}), 1, 2) + on(tag_0) floats)"#;
+    let plan =
+        build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
+            .await;
+    let display = plan.display_indent().to_string();
+    let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("{query}: {display}"));
+    assert!(
+        matches!(fused.tree().root().expr, NativeExpr::Map { .. }),
+        "{query}: {display}"
+    );
+    assert_eq!(
+        &ArrowDataType::Float64,
+        native_value_field(fused, &format!("{query}: {display}")).data_type(),
+        "{query}: {display}"
+    );
+    assert!(
+        contains_typed_empty_input(&plan),
+        "`{query}` must keep the typed empty selector: {display}"
+    );
+    assert!(!display.contains("Join:"), "{query}: {display}");
 }
 
 /// A window over an evaluated input enters the native route, and only when it is asked for.
