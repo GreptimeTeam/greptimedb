@@ -24,6 +24,11 @@ use crate::inverted_index::FstMap;
 /// associated values.
 #[cfg_attr(test, mockall::automock)]
 pub trait FstApplier: Send + Sync {
+    /// Returns false only if no key in the inclusive byte range can match.
+    fn may_match_range(&self, _min: &[u8], _max: &[u8]) -> bool {
+        true
+    }
+
     /// Retrieves values from an FstMap.
     ///
     /// * `fst`: A reference to the FstMap from which the values will be fetched.

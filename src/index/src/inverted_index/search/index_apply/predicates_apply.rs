@@ -57,7 +57,6 @@ impl IndexApplier for PredicatesIndexApplier {
             segment_row_count: metadata.segment_row_count as _,
         };
 
-        // TODO(zhongzc): optimize the order of applying to make it quicker to return empty.
         let mut appliers = Vec::with_capacity(self.fst_appliers.len());
         let mut fst_ranges = Vec::with_capacity(self.fst_appliers.len());
 
@@ -84,6 +83,21 @@ impl IndexApplier for PredicatesIndexApplier {
         if fst_ranges.is_empty() {
             output.matched_segment_ids = Self::bitmap_full_range(&metadata);
             return Ok(output);
+        }
+
+        // Resolve all missing indexes before pruning. The writer records the
+        // first and last encoded FST keys, so one disjoint conjunct rules out
+        // the whole file without fetching any of the FSTs.
+        for (applier, meta) in &appliers {
+            if let Some(stats) = &meta.stats
+                && stats.distinct_count > 0
+                && !stats.max_value.is_empty()
+                && stats.min_value <= stats.max_value
+                && (stats.distinct_count == 1) == (stats.min_value == stats.max_value)
+                && !applier.may_match_range(&stats.min_value, &stats.max_value)
+            {
+                return Ok(output);
+            }
         }
 
         let fsts = reader.fst_vec(&fst_ranges, metrics.as_deref_mut()).await?;
@@ -174,7 +188,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
 
-    use greptime_proto::v1::index::{BitmapType, InvertedIndexMeta};
+    use greptime_proto::v1::index::{BitmapType, InvertedIndexMeta, InvertedIndexStats};
 
     use super::*;
     use crate::bitmap::Bitmap;
@@ -182,6 +196,7 @@ mod tests {
     use crate::inverted_index::error::Error;
     use crate::inverted_index::format::reader::MockInvertedIndexReader;
     use crate::inverted_index::search::fst_apply::MockFstApplier;
+    use crate::inverted_index::search::predicate::InListPredicate;
 
     fn s(s: &'static str) -> String {
         s.to_owned()
@@ -215,6 +230,103 @@ mod tests {
 
     fn fst_value(offset: u32, size: u32) -> u64 {
         bytemuck::cast::<_, u64>([offset, size])
+    }
+
+    fn in_list() -> Predicate {
+        Predicate::InList(InListPredicate {
+            list: [b"a".to_vec(), b"z".to_vec()].into(),
+        })
+    }
+
+    fn bounds(min: &[u8], max: &[u8]) -> InvertedIndexStats {
+        InvertedIndexStats {
+            min_value: min.to_vec(),
+            max_value: max.to_vec(),
+            distinct_count: 2,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_disjoint_in_list_skips_all_reads_after_metadata() {
+        let applier = PredicatesIndexApplier::try_from(vec![
+            (s("first"), vec![in_list()]),
+            (s("second"), vec![in_list()]),
+        ])
+        .unwrap();
+        let mut reader = MockInvertedIndexReader::new();
+        reader.expect_metadata().returning(|_| {
+            let mut metas = mock_metas([("first", 0), ("second", 1)]);
+            let meta = Arc::make_mut(&mut metas).metas.get_mut("second").unwrap();
+            meta.stats = Some(bounds(b"b", b"y"));
+            Ok(metas)
+        });
+        reader.expect_fst_vec().never();
+        reader.expect_bitmap_deque().never();
+        let result = applier
+            .apply(SearchContext::default(), &mut reader, None)
+            .await
+            .unwrap();
+        assert!(result.matched_segment_ids.is_empty());
+        assert_eq!(result.total_row_count, 8);
+        assert_eq!(result.segment_row_count, 1);
+    }
+
+    #[tokio::test]
+    async fn test_disjoint_keys_do_not_hide_a_missing_index() {
+        let applier = PredicatesIndexApplier::try_from(vec![
+            (s("present"), vec![in_list()]),
+            (s("missing"), vec![in_list()]),
+        ])
+        .unwrap();
+        let mut reader = MockInvertedIndexReader::new();
+        reader.expect_metadata().returning(|_| {
+            let mut metas = mock_metas([("present", 0)]);
+            let meta = Arc::make_mut(&mut metas).metas.get_mut("present").unwrap();
+            meta.stats = Some(bounds(b"b", b"y"));
+            Ok(metas)
+        });
+        let context = SearchContext {
+            index_not_found_strategy: IndexNotFoundStrategy::ThrowError,
+        };
+        let result = applier.apply(context, &mut reader, None).await;
+        assert!(matches!(result, Err(Error::IndexNotFound { .. })));
+    }
+
+    #[tokio::test]
+    async fn test_in_list_reads_fst_for_possible_matches_or_unknown_bounds() {
+        let applier = PredicatesIndexApplier::try_from(vec![(s("tag"), vec![in_list()])]).unwrap();
+        for (stats, key) in [
+            (None, b"a"),
+            (Some(InvertedIndexStats::default()), b"z"),
+            (Some(bounds(b"z", b"a")), b"a"),
+            (Some(bounds(b"b", b"b")), b"z"),
+            (Some(bounds(b"a", b"y")), b"a"),
+            (Some(bounds(b"b", b"z")), b"z"),
+        ] {
+            let mut reader = MockInvertedIndexReader::new();
+            reader.expect_metadata().return_once(move |_| {
+                let mut metas = mock_metas([("tag", 0)]);
+                Arc::make_mut(&mut metas)
+                    .metas
+                    .get_mut("tag")
+                    .unwrap()
+                    .stats = stats;
+                Ok(metas)
+            });
+            reader.expect_fst_vec().once().returning(move |_, _| {
+                Ok(vec![FstMap::from_iter([(key, fst_value(0, 1))]).unwrap()])
+            });
+            reader
+                .expect_bitmap_deque()
+                .once()
+                .returning(|_, _| Ok(VecDeque::from([Bitmap::full_bitvec(8)])));
+            let result = applier
+                .apply(SearchContext::default(), &mut reader, None)
+                .await
+                .unwrap();
+            assert_eq!(result.matched_segment_ids.count_ones(), 8);
+        }
     }
 
     #[tokio::test]

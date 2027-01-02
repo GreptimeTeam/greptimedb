@@ -29,11 +29,18 @@ use crate::inverted_index::search::predicate::Predicate;
 /// `KeysFstApplier` is responsible for applying a search using a set of predefined keys
 /// against an FstMap to fetch associated values.
 pub struct KeysFstApplier {
-    /// A list of keys to be fetched directly from the FstMap.
+    /// Keys in byte order, preserved by intersecting and filtering sorted sets.
     keys: Vec<Bytes>,
 }
 
 impl FstApplier for KeysFstApplier {
+    fn may_match_range(&self, min: &[u8], max: &[u8]) -> bool {
+        let first = self.keys.partition_point(|key| key.as_slice() < min);
+        self.keys
+            .get(first)
+            .is_some_and(|key| key.as_slice() <= max)
+    }
+
     fn apply(&self, fst: &FstMap) -> Vec<u64> {
         self.keys.iter().filter_map(|k| fst.get(k)).collect()
     }
@@ -192,6 +199,19 @@ mod tests {
 
     fn b(s: &str) -> Vec<u8> {
         s.as_bytes().to_vec()
+    }
+
+    #[test]
+    fn test_may_match_range() {
+        let applier = KeysFstApplier {
+            keys: vec![vec![], b("b"), b("x"), vec![0xff]],
+        };
+        assert!(applier.may_match_range(b"", b""));
+        assert!(applier.may_match_range(b"a", b"b"));
+        assert!(applier.may_match_range(b"x", b"z"));
+        assert!(applier.may_match_range(&[0xff], &[0xff]));
+        assert!(!applier.may_match_range(b"c", b"w"));
+        assert!(!applier.may_match_range(&[0xff, 0], &[0xff, 1]));
     }
 
     #[test]
