@@ -1,5 +1,5 @@
 ---
-Feature Name: Narthex Migration and Compatibility
+Feature Name: PromQL Routing and Narthex Storage Binding
 Date: 2026-12-18
 Status: Draft for discussion
 ---
@@ -13,9 +13,8 @@ cross-version compatibility guarantee for experimental data.
 
 [PR #11315](https://github.com/GreptimeTeam/greptimedb/pull/11315) proposes
 routing PromQL without requiring clients to know a metric's storage format.
-The proposal also changes discovery queries on Flat-only deployments. Native
-must support discovery across float and native histogram tables before we
-can enable that route by default.
+Automatic routing also applies to discovery on Flat-only deployments, where
+support for mixed sample kinds depends on the operator.
 
 # Proposed PromQL routing
 
@@ -49,8 +48,12 @@ a discovery target.
 
 For HTTP instant and range queries, Native and automatic modes plan the
 original expression once, even for a bare selector like `{__name__=~"api_.+"}`
-or `{__name__=~"api_.+"}[5m]`. Discovery excludes metrics the caller cannot
-read. A bare selector with no readable matches returns an empty result.
+or `{__name__=~"api_.+"}[5m]`. Discovery matches only logical metric tables
+that the caller can read. A bare HTTP selector with no readable matches
+returns an empty result. For example, if `test` is an ordinary time-series
+table, `{__name__=~"test"}` returns no series over HTTP, while `test` reads
+the table directly.
+
 Permission checks for explicitly named tables and the operation itself can
 still fail the request.
 
@@ -68,8 +71,10 @@ single result of `2`. Counting each metric separately would instead produce
 two independent counts.
 
 Support depends on the operator. `count` and `group` only need to know
-which samples are present. Native still rejects `sum({__name__=~"api_.+"})`
-over this mixed input rather than falling back to Legacy.
+which samples are present. A window function such as `rate` can process
+each series according to its sample kind. Native still rejects mixed input
+for `sum`, `avg`, arithmetic and expressions combining multiple selectors
+rather than falling back to Legacy.
 
 # Storage and write binding
 
