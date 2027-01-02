@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::str::FromStr;
 use std::sync::Arc;
 
 use client::{Output, OutputData, OutputMeta};
@@ -35,8 +34,8 @@ use tokio::time::Instant;
 use crate::error;
 use crate::statement::StatementExecutor;
 use crate::statement::database_copy::{
-    database_import_source, parse_parallelism_from_option_map, prepare_database_export_files,
-    validate_database_directory, validate_database_export_layout,
+    database_import_source, parse_bool_from_option_map, parse_parallelism_from_option_map,
+    prepare_database_export_files, validate_database_directory, validate_database_export_layout,
 };
 use crate::statement::export_timing::{format_export_summary, idle_parallelism_warning};
 
@@ -66,7 +65,7 @@ impl StatementExecutor {
     ) -> error::Result<Output> {
         validate_database_export_layout(&req.with)?;
         validate_database_directory(&req.location)?;
-        let parallelism = parse_parallelism_from_option_map(&req.with);
+        let parallelism = parse_parallelism_from_option_map(&req.with)?;
         info!(
             "Copy database {}.{} to dir: {}, time: {:?}, parallelism: {}",
             req.catalog_name, req.schema_name, req.location, req.time_range, parallelism
@@ -169,6 +168,7 @@ impl StatementExecutor {
             .fail();
         }
         validate_database_directory(&req.location)?;
+        let continue_on_error = parse_bool_from_option_map(&req.with, CONTINUE_ON_ERROR_KEY)?;
 
         let suffix = Format::try_from(&req.with)
             .context(error::ParseFileFormatSnafu)?
@@ -181,12 +181,6 @@ impl StatementExecutor {
             &self.remote_storage_access,
         )
         .await?;
-
-        let continue_on_error = req
-            .with
-            .get(CONTINUE_ON_ERROR_KEY)
-            .and_then(|v| bool::from_str(v).ok())
-            .unwrap_or(false);
 
         let mut requests = Vec::with_capacity(entries.len());
 
@@ -226,16 +220,12 @@ impl StatementExecutor {
         requests: Vec<CopyTableRequest>,
         ctx: QueryContextRef,
     ) -> error::Result<Output> {
-        let parallelism = parse_parallelism_from_option_map(&req.with);
+        let parallelism = parse_parallelism_from_option_map(&req.with)?;
         info!(
             "Copy database {}.{} from dir: {}, time: {:?}, parallelism: {}",
             req.catalog_name, req.schema_name, req.location, req.time_range, parallelism
         );
-        let continue_on_error = req
-            .with
-            .get(CONTINUE_ON_ERROR_KEY)
-            .and_then(|v| bool::from_str(v).ok())
-            .unwrap_or(false);
+        let continue_on_error = parse_bool_from_option_map(&req.with, CONTINUE_ON_ERROR_KEY)?;
         let mut tasks = Vec::with_capacity(requests.len());
         let semaphore = Arc::new(Semaphore::new(parallelism));
         for req in requests {

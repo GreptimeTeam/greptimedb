@@ -34,7 +34,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{self, Result};
 use crate::statement::StatementExecutor;
-use crate::statement::database_copy::validate_database_directory;
+use crate::statement::copy_database::CONTINUE_ON_ERROR_KEY;
+use crate::statement::database_copy::{
+    parse_bool_from_option_map, parse_parallelism_from_option_map, validate_database_directory,
+};
 
 /// All table identities are resolved before the frontend authorizes any write.
 pub struct PreparedPackedImport {
@@ -51,15 +54,14 @@ impl StatementExecutor {
         ctx: &QueryContextRef,
     ) -> Result<PreparedPackedImport> {
         validate_database_directory(&req.location)?;
+        let continue_on_error = parse_bool_from_option_map(&req.with, CONTINUE_ON_ERROR_KEY)?;
+        let parallelism = parse_parallelism_from_option_map(&req.with)?;
         if req.with.get("metric_data_layout").map(String::as_str) != Some("packed")
             || !matches!(
                 Format::try_from(&req.with).context(error::ParseFileFormatSnafu)?,
                 Format::Parquet(_)
             )
-            || req
-                .with
-                .get("continue_on_error")
-                .is_some_and(|v| v != "false")
+            || continue_on_error
         {
             return error::InvalidCopyParameterSnafu {
                 key: "metric_data_layout",
@@ -156,9 +158,7 @@ impl StatementExecutor {
             backend,
             index,
             tables,
-            parallelism: crate::statement::database_copy::parse_parallelism_from_option_map(
-                &req.with,
-            ),
+            parallelism,
         })
     }
 

@@ -3512,7 +3512,7 @@ pub(crate) mod tests {
     use crate::insert::Inserter;
 
     #[derive(Default)]
-    struct RecordingProcedureExecutor {
+    pub(crate) struct RecordingProcedureExecutor {
         backend: Arc<MemoryKvBackend<common_meta::error::Error>>,
         requests: Mutex<Vec<SubmitDdlTaskRequest>>,
         contexts: Mutex<Vec<ExecutorContext>>,
@@ -3590,7 +3590,7 @@ pub(crate) mod tests {
         schema: "mydb",
     };
 
-    async fn database_ddl_fixture() -> (
+    pub(crate) async fn database_ddl_fixture() -> (
         StatementExecutor,
         Arc<CachedKvBackend>,
         Arc<RecordingProcedureExecutor>,

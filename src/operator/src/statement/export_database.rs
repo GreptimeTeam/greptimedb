@@ -212,7 +212,7 @@ impl StatementExecutor {
         }
         output_files.sort();
         let req = &plan.request;
-        let parallelism = parse_parallelism_from_option_map(&req.with);
+        let parallelism = parse_parallelism_from_option_map(&req.with)?;
         if let Some(warning) =
             idle_parallelism_warning(&req.location, &req.with, parallelism, plan.jobs.len())
         {
@@ -434,9 +434,11 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use session::context::QueryContext;
     use tokio::sync::{Semaphore, mpsc};
 
     use super::*;
+    use crate::statement::ddl::tests::database_ddl_fixture;
 
     #[tokio::test]
     async fn bounded_admission_and_drain() {
@@ -529,5 +531,30 @@ mod tests {
         .unwrap();
         assert_eq!(result.into_iter().sum::<usize>(), 21);
         assert_eq!(started.load(Ordering::SeqCst), 7);
+    }
+
+    #[tokio::test]
+    async fn export_database_rejects_invalid_parallelism() {
+        let (executor, _, _) = database_ddl_fixture().await;
+        let plan = PreparedDatabaseExport {
+            request: CopyDatabaseRequest {
+                catalog_name: "greptime".to_string(),
+                schema_name: "mydb".to_string(),
+                location: "/unused/".to_string(),
+                with: HashMap::from([("parallelism".to_string(), "abc".to_string())]),
+                connection: HashMap::new(),
+                time_range: None,
+            },
+            jobs: vec![],
+        };
+
+        let result = executor
+            .export_database(plan, &CancellationToken::new(), QueryContext::arc())
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(error::Error::InvalidCopyParameter { key, .. }) if key == "parallelism"
+        ));
     }
 }
