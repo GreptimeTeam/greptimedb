@@ -14,7 +14,7 @@
 
 use std::mem::size_of;
 
-use fst::map::OpBuilder;
+use fst::map::{OpBuilder, StreamBuilder};
 use fst::{IntoStreamer, Streamer};
 use regex_automata::Anchored;
 use regex_automata::dfa::Automaton;
@@ -32,8 +32,8 @@ use crate::inverted_index::search::predicate::{Predicate, Range};
 
 /// `IntersectionFstApplier` applies intersection operations on an FstMap using specified ranges and regex patterns.
 pub struct IntersectionFstApplier {
-    /// A list of `Range` which define inclusive or exclusive ranges for keys to be queried in the FstMap.
-    ranges: Vec<Range>,
+    /// The intersection of all key ranges for this column.
+    range: Range,
 
     /// A list of `Dfa` compiled from regular expression patterns.
     dfas: Vec<DfaFstAutomaton>,
@@ -96,38 +96,58 @@ impl fst::Automaton for DfaFstAutomaton {
 }
 
 impl IntersectionFstApplier {
-    fn new(ranges: Vec<Range>, dfas: Vec<DFA<Vec<u32>>>) -> Self {
-        let dfas = dfas.into_iter().map(DfaFstAutomaton::new).collect();
-        Self { ranges, dfas }
+    // Separate comparisons on one column can each cover most of the FST.
+    // Seek to the tightest bounds once, preferring exclusive bounds on ties.
+    fn intersect_range(&mut self, range: Range) {
+        if let Some(lower) = range.lower
+            && self.range.lower.as_ref().is_none_or(|old| {
+                lower.value > old.value || (lower.value == old.value && !lower.inclusive)
+            })
+        {
+            self.range.lower = Some(lower);
+        }
+        if let Some(upper) = range.upper
+            && self.range.upper.as_ref().is_none_or(|old| {
+                upper.value < old.value || (upper.value == old.value && !upper.inclusive)
+            })
+        {
+            self.range.upper = Some(upper);
+        }
+    }
+
+    fn bounded<'a, A: fst::Automaton>(
+        &self,
+        mut stream: StreamBuilder<'a, A>,
+    ) -> StreamBuilder<'a, A> {
+        if let Some(lower) = &self.range.lower {
+            stream = if lower.inclusive {
+                stream.ge(&lower.value)
+            } else {
+                stream.gt(&lower.value)
+            };
+        }
+        if let Some(upper) = &self.range.upper {
+            stream = if upper.inclusive {
+                stream.le(&upper.value)
+            } else {
+                stream.lt(&upper.value)
+            };
+        }
+        stream
     }
 }
 
 impl FstApplier for IntersectionFstApplier {
     fn apply(&self, fst: &FstMap) -> Vec<u64> {
-        let mut op = OpBuilder::new();
-
-        for range in &self.ranges {
-            match (range.lower.as_ref(), range.upper.as_ref()) {
-                (Some(lower), Some(upper)) => match (lower.inclusive, upper.inclusive) {
-                    (true, true) => op.push(fst.range().ge(&lower.value).le(&upper.value)),
-                    (true, false) => op.push(fst.range().ge(&lower.value).lt(&upper.value)),
-                    (false, true) => op.push(fst.range().gt(&lower.value).le(&upper.value)),
-                    (false, false) => op.push(fst.range().gt(&lower.value).lt(&upper.value)),
-                },
-                (Some(lower), None) => match lower.inclusive {
-                    true => op.push(fst.range().ge(&lower.value)),
-                    false => op.push(fst.range().gt(&lower.value)),
-                },
-                (None, Some(upper)) => match upper.inclusive {
-                    true => op.push(fst.range().le(&upper.value)),
-                    false => op.push(fst.range().lt(&upper.value)),
-                },
-                (None, None) => op.push(fst),
-            }
+        match self.dfas.as_slice() {
+            [] => return self.bounded(fst.range()).into_stream().into_values(),
+            [dfa] => return self.bounded(fst.search(dfa)).into_stream().into_values(),
+            _ => {}
         }
 
+        let mut op = OpBuilder::new();
         for dfa in &self.dfas {
-            op.push(fst.search(dfa));
+            op.push(self.bounded(fst.search(dfa)));
         }
 
         let mut stream = op.intersection().into_stream();
@@ -139,19 +159,10 @@ impl FstApplier for IntersectionFstApplier {
     }
 
     fn memory_usage(&self) -> usize {
-        let mut size = self.ranges.capacity() * size_of::<Range>();
-        for range in &self.ranges {
-            size += range
-                .lower
-                .as_ref()
-                .map_or(0, |bound| bound.value.capacity());
-            size += range
-                .upper
-                .as_ref()
-                .map_or(0, |bound| bound.value.capacity());
+        let mut size = self.dfas.capacity() * size_of::<DfaFstAutomaton>();
+        for bound in [&self.range.lower, &self.range.upper].into_iter().flatten() {
+            size += bound.value.capacity();
         }
-
-        size += self.dfas.capacity() * size_of::<DfaFstAutomaton>();
         for automaton in &self.dfas {
             size += automaton.dfa.memory_usage();
         }
@@ -168,16 +179,25 @@ impl IntersectionFstApplier {
     pub fn try_from(predicates: Vec<Predicate>) -> Result<Self> {
         ensure!(!predicates.is_empty(), EmptyPredicatesSnafu);
 
-        let mut dfas = Vec::with_capacity(predicates.len());
-        let mut ranges = Vec::with_capacity(predicates.len());
+        let num_regexes = predicates
+            .iter()
+            .filter(|p| matches!(p, Predicate::RegexMatch(_)))
+            .count();
+        let mut applier = Self {
+            range: Range {
+                lower: None,
+                upper: None,
+            },
+            dfas: Vec::with_capacity(num_regexes),
+        };
 
         for predicate in predicates {
             match predicate {
-                Predicate::Range(range) => ranges.push(range.range),
+                Predicate::Range(range) => applier.intersect_range(range.range),
                 Predicate::RegexMatch(regex) => {
                     let dfa = DFA::new(&regex.pattern);
                     let dfa = dfa.map_err(Box::new).context(ParseDFASnafu)?;
-                    dfas.push(dfa);
+                    applier.dfas.push(DfaFstAutomaton::new(dfa));
                 }
                 // Rejection of `InList` predicates is enforced here.
                 Predicate::InList(_) => {
@@ -186,7 +206,7 @@ impl IntersectionFstApplier {
             }
         }
 
-        Ok(Self::new(ranges, dfas))
+        Ok(applier)
     }
 }
 
@@ -293,6 +313,55 @@ mod tests {
         .unwrap();
         let results = applier_exclusive_bounds.apply(&test_fst);
         assert_eq!(results, vec![2]);
+    }
+
+    #[test]
+    fn test_intersect_ranges_before_search() {
+        let fst = FstMap::from_iter([("", 1), ("a", 2), ("aa", 3), ("ab", 4), ("b", 5)]).unwrap();
+        let bound = |key: &str, inclusive| {
+            Some(Bound {
+                value: key.as_bytes().to_vec(),
+                inclusive,
+            })
+        };
+        let range = |lower, upper| {
+            Predicate::Range(RangePredicate {
+                range: Range { lower, upper },
+            })
+        };
+        let regex = |pattern: &str| {
+            Predicate::RegexMatch(RegexMatchPredicate {
+                pattern: pattern.to_owned(),
+            })
+        };
+        let apply = |predicates| {
+            IntersectionFstApplier::try_from(predicates)
+                .unwrap()
+                .apply(&fst)
+        };
+
+        let mut predicates = vec![
+            range(bound("a", true), None),
+            range(None, bound("b", false)),
+            range(bound("a", false), bound("b", true)),
+        ];
+        assert_eq!(apply(predicates.clone()), vec![3, 4]);
+        predicates.reverse();
+        assert_eq!(apply(predicates.clone()), vec![3, 4]);
+        predicates.push(regex("^a"));
+        predicates.push(regex("a$"));
+        assert_eq!(apply(predicates), vec![3]);
+
+        let lower = range(bound("a", true), None);
+        assert_eq!(
+            apply(vec![lower.clone(), range(None, bound("a", true))]),
+            vec![2]
+        );
+        assert!(apply(vec![lower, range(None, bound("a", false))]).is_empty());
+        assert_eq!(
+            apply(vec![range(None, None), range(None, bound("", true))]),
+            vec![1]
+        );
     }
 
     #[test]
@@ -459,29 +528,37 @@ mod tests {
 
     #[test]
     fn test_intersection_fst_applier_memory_usage() {
-        let applier = IntersectionFstApplier::new(vec![], vec![]);
-
+        let applier = create_applier_from_range(Range {
+            lower: None,
+            upper: None,
+        })
+        .unwrap();
         assert_eq!(applier.memory_usage(), 0);
 
         let dfa = DFA::new("^abc$").unwrap();
         assert_eq!(dfa.memory_usage(), 320);
 
-        let applier = IntersectionFstApplier::new(
-            vec![Range {
-                lower: Some(Bound {
-                    value: b"aa".to_vec(),
-                    inclusive: true,
-                }),
-                upper: Some(Bound {
-                    value: b"cc".to_vec(),
-                    inclusive: true,
-                }),
-            }],
-            vec![dfa],
-        );
+        let applier = IntersectionFstApplier::try_from(vec![
+            Predicate::Range(RangePredicate {
+                range: Range {
+                    lower: Some(Bound {
+                        value: b"aa".to_vec(),
+                        inclusive: true,
+                    }),
+                    upper: Some(Bound {
+                        value: b"cc".to_vec(),
+                        inclusive: true,
+                    }),
+                },
+            }),
+            Predicate::RegexMatch(RegexMatchPredicate {
+                pattern: "^abc$".to_string(),
+            }),
+        ])
+        .unwrap();
         assert_eq!(
             applier.memory_usage(),
-            size_of::<Range>() + 4 + size_of::<DfaFstAutomaton>() + 320
+            4 + size_of::<DfaFstAutomaton>() + 320
         );
     }
 }
