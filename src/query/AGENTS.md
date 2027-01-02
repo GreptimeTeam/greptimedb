@@ -29,7 +29,8 @@ side effects live in `operator`.
   together (`dist_plan/dyn_filter_bridge.rs`).
 - `CountWildcardToTimeIndexRule` (`optimizer/count_wildcard.rs`) keeps `count(1)`
   for simple single-table aggregates with filters or grouping keys that
-  reference input columns. `COUNT(DISTINCT *)` counts distinct time
+  reference input columns. Grouped counts reuse the time index if a grouping
+  key or aggregate already references it. `COUNT(DISTINCT *)` counts distinct time
   index values: `CountDistinctWildcardPlanner` plans it with
   `CountDistinctWildcard` (common-query), and `plan_sql` resolves that before
   returning, since substrait encoding (`CREATE VIEW`) keeps only the function
