@@ -26,7 +26,7 @@ use session::session_config::{PGByteaOutputValue, PGDateOrder, PGDateTimeStyle, 
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use sql::ast::{Expr, Ident, Value};
 use sql::statements::set_variables::SetVariables;
-use sqlparser::ast::ValueWithSpan;
+use sqlparser::ast::{UnaryOperator, ValueWithSpan};
 
 use crate::error::{Error, InvalidConfigValueSnafu, InvalidSqlSnafu, NotSupportedSnafu, Result};
 
@@ -384,6 +384,14 @@ pub fn set_datestyle(exprs: Vec<Expr>, ctx: QueryContextRef) -> Result<()> {
     Ok(())
 }
 
+fn query_timeout_param_name(ctx: &QueryContextRef) -> &'static str {
+    if ctx.channel() == Postgres {
+        "statement_timeout"
+    } else {
+        "max_execution_time"
+    }
+}
+
 pub fn set_query_timeout(exprs: Vec<Expr>, ctx: QueryContextRef) -> Result<()> {
     let timeout_expr = exprs.first().context(NotSupportedSnafu {
         feat: "No timeout value find in set query timeout statement",
@@ -396,19 +404,31 @@ pub fn set_query_timeout(exprs: Vec<Expr>, ctx: QueryContextRef) -> Result<()> {
             match timeout.parse::<u64>() {
                 Ok(timeout) => ctx.set_query_timeout(Duration::from_millis(timeout)),
                 Err(_) => {
-                    let name = if ctx.channel() == Postgres {
-                        "statement_timeout"
-                    } else {
-                        "max_execution_time"
-                    };
                     return Err(invalid_config_value(
-                        name,
+                        query_timeout_param_name(&ctx),
                         timeout,
                         format!("Timeout must be an integer between 0 and {}", u64::MAX),
                     ));
                 }
             }
             Ok(())
+        }
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } if matches!(
+            expr.as_ref(),
+            Expr::Value(ValueWithSpan {
+                value: Value::Number(_, _),
+                ..
+            })
+        ) =>
+        {
+            Err(invalid_config_value(
+                query_timeout_param_name(&ctx),
+                timeout_expr.to_string(),
+                format!("Timeout must be an integer between 0 and {}", u64::MAX),
+            ))
         }
         // postgres support time units i.e. SET STATEMENT_TIMEOUT = '50ms';
         Expr::Value(ValueWithSpan {
@@ -486,7 +506,7 @@ fn parse_pg_query_timeout_input(input: &str) -> Result<u64> {
 mod test {
     use session::Session;
     use session::context::{Channel, QueryContext};
-    use sql::ast::{Expr, Value};
+    use sql::ast::{Expr, Ident, Value};
 
     use super::set_skip_wal;
     use crate::error::Error;
@@ -677,8 +697,43 @@ mod test {
         assert!(matches!(
             set_query_timeout(
                 vec![Expr::Value(Value::SingleQuotedString("50ms".into()).into())],
-                mysql_ctx,
+                mysql_ctx.clone(),
             ),
+            Err(Error::NotSupported { .. })
+        ));
+        let neg_expr = Expr::UnaryOp {
+            op: sqlparser::ast::UnaryOperator::Minus,
+            expr: Box::new(Expr::Value(Value::Number("1".into(), false).into())),
+        };
+        let mysql_neg = set_query_timeout(vec![neg_expr.clone()], mysql_ctx.clone()).unwrap_err();
+        assert!(
+            matches!(mysql_neg, Error::InvalidConfigValue { .. }),
+            "{mysql_neg:?}"
+        );
+        assert_eq!(mysql_neg.status_code(), StatusCode::InvalidArguments);
+        assert!(
+            mysql_neg.output_msg().contains("\"max_execution_time\"")
+                && mysql_neg.output_msg().contains(": -1\n"),
+            "{}",
+            mysql_neg.output_msg()
+        );
+        let pg_neg = set_query_timeout(vec![neg_expr], pg_ctx).unwrap_err();
+        assert!(
+            matches!(pg_neg, Error::InvalidConfigValue { .. }),
+            "{pg_neg:?}"
+        );
+        assert_eq!(pg_neg.status_code(), StatusCode::InvalidArguments);
+        assert!(
+            pg_neg.output_msg().contains("\"statement_timeout\""),
+            "{}",
+            pg_neg.output_msg()
+        );
+        let neg_ident = Expr::UnaryOp {
+            op: sqlparser::ast::UnaryOperator::Minus,
+            expr: Box::new(Expr::Identifier(Ident::new("timeout_var"))),
+        };
+        assert!(matches!(
+            set_query_timeout(vec![neg_ident], mysql_ctx),
             Err(Error::NotSupported { .. })
         ));
     }

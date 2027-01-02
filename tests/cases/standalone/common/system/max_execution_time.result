@@ -168,7 +168,8 @@ SELECT @@MAX_EXECUTION_TIME;
 -- SQLNESS PROTOCOL MYSQL
 SET max_execution_time = -1;
 
-Failed to execute query, err: MySqlError { ERROR 1235 (42000): (Unsupported): Not supported: Unsupported timeout expr -1 in set variable statement }
+Failed to execute query, err: MySqlError { ERROR 1210 (HY000): (InvalidArguments): Invalid value for parameter "max_execution_time": -1
+Hint: Timeout must be an integer between 0 and 18446744073709551615 }
 
 -- Maximum value for u64
 -- SQLNESS PROTOCOL MYSQL
