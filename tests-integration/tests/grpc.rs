@@ -1015,6 +1015,7 @@ pub async fn test_otel_arrow_auth(store_type: StorageType) {
 }
 
 pub async fn test_otel_arrow_terminal_error_is_non_retryable(store_type: StorageType) {
+    use futures::FutureExt;
     use servers::interceptor::{
         OpenTelemetryProtocolInterceptor, OpenTelemetryProtocolInterceptorRef,
     };
@@ -1026,7 +1027,11 @@ pub async fn test_otel_arrow_terminal_error_is_non_retryable(store_type: Storage
         type Error = servers::error::Error;
 
         fn pre_execute(&self, _: session::context::QueryContextRef) -> servers::error::Result<()> {
-            self.0.check_request_fits(2048, 0)
+            self.0
+                .acquire(512)
+                .now_or_never()
+                .expect("the fail policy must not wait for capacity")
+                .map(drop)
         }
     }
 
@@ -1067,8 +1072,10 @@ pub async fn test_otel_arrow_terminal_error_is_non_retryable(store_type: Storage
     assert_eq!(first.batch_id, 20);
     assert_eq!(first.status_code, ArrowStatusCode::Ok as i32);
 
-    // Fail the next write with a normally retryable error after batch 20 was acknowledged.
+    // Hold the quota so a write that would fit on its own fails with retryable
+    // contention. An oversized write would already be non-retryable.
     let limiter = ServerMemoryLimiter::new(1024, OnExhaustedPolicy::Fail);
+    let _held = limiter.try_acquire(1024).unwrap();
     db.fe_instance()
         .plugins()
         .insert::<OpenTelemetryProtocolInterceptorRef<servers::error::Error>>(Arc::new(
@@ -1088,7 +1095,7 @@ pub async fn test_otel_arrow_terminal_error_is_non_retryable(store_type: Storage
             &error,
             tonic::Code::ResourceExhausted,
             "6001",
-            "Memory limit exceeded: requested 2048 bytes, limit 1024 bytes",
+            "Memory limit exceeded: requested 512 bytes, limit 1024 bytes",
         );
     }
     server.shutdown().await.unwrap();
