@@ -526,6 +526,13 @@ fn a_digest_ignores_empty_values_and_follows_dropped_labels() {
         complete.digest(all),
         series(&[("a", "1"), ("b", "2"), ("c", "3"), ("d", "")]).digest(all)
     );
+    // A query can write this label too. A value the scan does not write is digested as text.
+    let digest = omitted_labels_value(dropped, None);
+    let written = ["-a", "-b"].map(|suffix| {
+        let value = format!("{digest}{suffix}");
+        series(&[(OMITTED_LABELS_DIGEST, &value)]).digest(all)
+    });
+    assert_ne!(written[0], written[1]);
     for other in [
         series(&[("a", "2"), ("b", "1"), ("c", "3")]),
         series(&[("a", "1"), ("b", "2")]),

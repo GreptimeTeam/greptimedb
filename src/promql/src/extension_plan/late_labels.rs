@@ -33,6 +33,7 @@ use table::table::scan::SeriesScanExec;
 use crate::evaluated::EvaluatedChunk;
 use crate::extension_plan::FusedSeriesExec;
 use crate::grid_series::{METADATA_LABELS, series_bytes};
+use crate::map::drop_metric_name;
 use crate::native::label_demand::{
     LabelDemand, SERIES_ID_LABEL, result_series_source, source_label_demands,
 };
@@ -142,11 +143,12 @@ pub(super) fn with_late_labels(
                 }
                 let labels: HashMap<u64, SeriesLabels> = ids.into_iter().zip(labels).collect();
                 for (id, chunk) in &mut batch {
-                    let mut metric = labels[id].clone();
-                    if chunk.series.metric.name().is_none() {
-                        metric.remove("__name__");
-                    }
-                    chunk.series.metric = metric;
+                    let labels = &labels[id];
+                    chunk.series.metric = match chunk.series.metric.name() {
+                        Some(_) => labels.clone(),
+                        // An operator dropped the name, and the empty labels with it.
+                        None => drop_metric_name(labels)?,
+                    };
                 }
                 let chunks = batch.into_iter().map(|(_, chunk)| Ok(chunk));
                 Ok(futures::stream::iter(chunks))

@@ -91,8 +91,14 @@ pub fn omitted_labels_value(digest: u128, series_id: Option<u64>) -> String {
     }
 }
 
+/// Reads only what [`omitted_labels_value`] writes. Any other value is that of an ordinary label.
 fn parse_omitted_labels_digest(value: &str) -> Option<u128> {
-    u128::from_str_radix(value.get(..32)?, 16).ok()
+    let (digest, id) = match value.split_once(' ') {
+        Some((digest, id)) => (digest, Some(id.parse().ok()?)),
+        None => (value, None),
+    };
+    let digest = u128::from_str_radix(digest, 16).ok()?;
+    (omitted_labels_value(digest, id) == value).then_some(digest)
 }
 
 /// The PromQL-visible labels of one series: an optional metric name (`__name__`)

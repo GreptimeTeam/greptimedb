@@ -23986,6 +23986,35 @@ async fn assert_wide_label_queries_match_reference(instance: &Arc<Instance>) {
             assert_eq!(actual, name, "{query}: {labels:?}");
         }
     }
+    // `abs` drops empty labels with the metric name, also when labels are read after evaluation.
+    for (query, keeps_empty) in [
+        ("wide_empty", true),
+        ("wide_empty > 0", true),
+        ("abs(wide_empty)", false),
+        ("abs(wide_empty) > 0", false),
+    ] {
+        let mut ctx = QueryContext::with_db_name(Some("wide_narthex"));
+        ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+        let output = instance
+            .do_query(&format!("TQL EVAL (60, 60, '60s') {query}"), Arc::new(ctx))
+            .await
+            .remove(0)
+            .unwrap();
+        let OutputData::Stream(stream) = output.data else {
+            panic!("{query}: expected a stream")
+        };
+        let batches = collect_batches(stream).await.unwrap();
+        let labels = batches
+            .iter()
+            .filter_map(|batch| batch.df_record_batch().column_by_name("label_00"))
+            .map(|column| cast(column.as_ref(), &DataType::Utf8).unwrap())
+            .collect::<Vec<_>>();
+        let empty = labels
+            .iter()
+            .flat_map(|column| column.as_any().downcast_ref::<StringArray>().unwrap())
+            .any(|value| value == Some(""));
+        assert_eq!(empty, keeps_empty, "{query}: {labels:?}");
+    }
     // Both series of one label set count, on whichever side of a region boundary.
     for (query, expected) in [
         ("count(sum without (label_01) (wide_empty))", 1.0),
@@ -24070,6 +24099,7 @@ async fn native_promql_over_wide_labels_matches_reference() {
     // The region reads the labels after evaluation when it can drop series itself.
     for (query, late) in [
         ("wide_a > 20", true),
+        ("abs(wide_empty) > 0", true),
         ("wide_a unless on(pod) wide_info", false),
         ("wide_a", false),
         ("wide_a and wide_b", false),
