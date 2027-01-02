@@ -18,7 +18,6 @@
 pub mod overlap;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use common_base::term_token::has_whole_edge_tokens;
@@ -47,6 +46,7 @@ use store_api::storage::{ColumnId, ColumnStatFlags, FileId, MetadataAggrHint, Sc
 use tokio::sync::OnceCell;
 
 use crate::access_layer::AccessLayerRef;
+use crate::cache::index::result_cache::TermRowsKey;
 use crate::cache::{CacheStrategy, CachedSstMeta};
 use crate::read::scan_region::aggr::overlap::{Extent, find_overlaps};
 use crate::read::scan_region::{ScanInput, TermSelectionPlan, request_preserves_rows};
@@ -258,34 +258,31 @@ async fn count_term_rows(
 }
 
 /// Returns the rows of `file` that match `terms`, or `None` if its native
-/// postings can't decide them. That verdict depends only on the file's index,
-/// so it is cached: deciding a phrase may read the postings of all its words
-/// only to give up. A stale or colliding entry only sends the file to the
-/// residual scan, which applies the full predicate.
+/// postings can't decide them. Both depend only on the physical index and the
+/// file's row count, so they are cached: repeated queries would otherwise
+/// decode the same postings, and positions for a phrase.
 async fn exact_term_rows(
     applier: &FulltextIndexApplierRef,
     cache_strategy: &CacheStrategy,
     file: &FileHandle,
     column_id: ColumnId,
     terms: &TermFormula,
-) -> crate::error::Result<Option<RoaringBitmap>> {
+) -> crate::error::Result<Option<Arc<RoaringBitmap>>> {
     let cache = cache_strategy.index_result_cache();
     let index_id = file.index_id();
-    let file_id = index_id.file_id.file_id();
-    let mut hasher = DefaultHasher::new();
-    // A rebuild writes a new index version.
-    (
-        index_id.version,
-        column_id,
-        &terms.clauses,
-        &terms.negatives,
-    )
-        .hash(&mut hasher);
-    let key = hasher.finish();
-    if let Some(cache) = cache
-        && cache.has_undecided_terms(file_id, key).await
+    let key = cache.map(|_| {
+        Arc::new(TermRowsKey {
+            index_id,
+            num_rows: file.num_rows(),
+            column_id,
+            clauses: terms.clauses.clone(),
+            negatives: terms.negatives.clone(),
+        })
+    });
+    if let (Some(cache), Some(key)) = (cache, &key)
+        && let Some(rows) = cache.get_term_rows(key).await
     {
-        return Ok(None);
+        return Ok(rows);
     }
     let rows = applier
         .exact_term_rows(
@@ -297,12 +294,10 @@ async fn exact_term_rows(
             &terms.negatives,
         )
         .await?;
-    if rows.is_none()
-        && let Some(cache) = cache
-    {
-        cache.put_undecided_terms(file_id, key).await;
-    }
-    Ok(rows)
+    Ok(match (cache, key) {
+        (Some(cache), Some(key)) => cache.put_term_rows(key, rows).await,
+        _ => rows.map(Arc::new),
+    })
 }
 
 /// Which files' native postings prove the rows matching a scan's term
@@ -438,7 +433,6 @@ impl TermDecision {
             warn!(err; "Failed to read term postings of {}", file.file_id());
             None
         })
-        .map(Arc::new)
     }
 }
 

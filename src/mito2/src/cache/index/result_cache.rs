@@ -24,12 +24,14 @@ use index::bloom_filter::applier::InListPredicate;
 use index::inverted_index::search::predicate::{Predicate, RangePredicate};
 use index::target::IndexTarget;
 use prometheus::IntGauge;
+use roaring::RoaringBitmap;
 use snafu::IntoError;
-use store_api::storage::FileId;
+use store_api::storage::{ColumnId, FileId};
 
 use crate::error::{Error, Result, ScanSeriesSnafu};
 use crate::metrics::{CACHE_BYTES, CACHE_EVICTION, CACHE_HIT, CACHE_MISS, cache_loading_metrics};
 use crate::series_index::columnar::reader::{Decoded, DecodedProjection};
+use crate::sst::file::RegionIndexId;
 use crate::sst::index::fulltext_index::applier::builder::{
     FulltextLike, FulltextRegex, FulltextRequest, FulltextTerm, OrBranch, OrBranchLeaf,
 };
@@ -37,7 +39,7 @@ use crate::sst::parquet::json_leaf::JsonFilterBinding;
 use crate::sst::parquet::row_selection::RowGroupSelection;
 
 const INDEX_RESULT_TYPE: &str = "index_result";
-const UNDECIDED_TERMS_TYPE: &str = "index_result_undecided_terms";
+const TERM_ROWS_TYPE: &str = "index_result_term_rows";
 const SERIES_COLUMN_TYPE: &str = "index_result_series_column";
 const SERIES_BLOCK_TYPE: &str = "index_result_series_block";
 
@@ -52,8 +54,8 @@ pub(crate) struct SeriesIndexKey {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum IndexResultKey {
     Parquet(PredicateKey, FileId),
-    /// Term filters, by their hash, that the native postings of a file can't decide.
-    UndecidedTerms(FileId, u64),
+    /// The rows of a file that term filters select, decided from its native postings.
+    TermRows(Arc<TermRowsKey>),
     SeriesColumn(SeriesIndexKey),
     SeriesBlock(SeriesIndexKey),
 }
@@ -62,7 +64,7 @@ impl IndexResultKey {
     fn metric_type(&self) -> &'static str {
         match self {
             Self::Parquet(..) => INDEX_RESULT_TYPE,
-            Self::UndecidedTerms(..) => UNDECIDED_TERMS_TYPE,
+            Self::TermRows(..) => TERM_ROWS_TYPE,
             Self::SeriesColumn(_) => SERIES_COLUMN_TYPE,
             Self::SeriesBlock(_) => SERIES_BLOCK_TYPE,
         }
@@ -71,7 +73,8 @@ impl IndexResultKey {
 
 enum IndexResultValue {
     Parquet(Arc<RowGroupSelection>),
-    UndecidedTerms,
+    /// `None` if the postings can't decide the filters.
+    TermRows(Option<Arc<RoaringBitmap>>),
     SeriesColumn(Arc<Decoded>),
     SeriesBlock(Arc<DecodedProjection>),
 }
@@ -107,6 +110,42 @@ const ENTRY_OVERHEAD: usize =
 enum Uncached<T> {
     Oversized(Arc<T>),
     Error(Arc<Error>),
+}
+
+/// Term filters on a column, read from one physical index of a file.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TermRowsKey {
+    /// A copied region keeps the file id under another region.
+    pub(crate) index_id: RegionIndexId,
+    /// The index is only valid for the file's row count.
+    pub(crate) num_rows: usize,
+    pub(crate) column_id: ColumnId,
+    /// Each clause is a disjunction of terms.
+    pub(crate) clauses: Vec<Vec<String>>,
+    pub(crate) negatives: Vec<String>,
+}
+
+impl TermRowsKey {
+    fn mem_usage(&self) -> usize {
+        size_of::<Self>()
+            + self
+                .clauses
+                .iter()
+                .map(|clause| {
+                    size_of::<Vec<String>>()
+                        + clause.iter().map(|term| term_size(term)).sum::<usize>()
+                })
+                .sum::<usize>()
+            + self
+                .negatives
+                .iter()
+                .map(|term| term_size(term))
+                .sum::<usize>()
+    }
+}
+
+fn term_size(term: &str) -> usize {
+    size_of::<String>() + term.len()
 }
 
 fn series_column(value: &IndexResultValue) -> Arc<Decoded> {
@@ -184,23 +223,40 @@ impl IndexResultCache {
         Some(result.clone())
     }
 
-    /// Records that the native postings of `file_id` can't decide the term
-    /// filters hashed to `terms`.
-    pub(crate) async fn put_undecided_terms(&self, file_id: FileId, terms: u64) {
-        let key = IndexResultKey::UndecidedTerms(file_id, terms);
-        let entry = IndexResultEntry::new(
-            &key,
-            IndexResultValue::UndecidedTerms,
-            ENTRY_OVERHEAD as u32,
-        );
-        self.cache.insert(key, entry).await;
+    /// Records the rows that the term filters of `key` select, or `None` if
+    /// the native postings can't decide them, and returns the cached rows.
+    pub(crate) async fn put_term_rows(
+        &self,
+        key: Arc<TermRowsKey>,
+        rows: Option<RoaringBitmap>,
+    ) -> Option<Arc<RoaringBitmap>> {
+        // An in-place difference leaves spare capacity in array containers,
+        // which the weight estimate can't see. The clone drops it.
+        let rows = rows.map(|rows| Arc::new(rows.clone()));
+        let retained = ENTRY_OVERHEAD
+            .saturating_add(key.mem_usage())
+            .saturating_add(rows.as_ref().map_or(0, |rows| rows.serialized_size()));
+        if let Ok(weight) = u32::try_from(retained)
+            && u64::from(weight) <= self.cache.capacity()
+        {
+            let key = IndexResultKey::TermRows(key);
+            let entry =
+                IndexResultEntry::new(&key, IndexResultValue::TermRows(rows.clone()), weight);
+            self.cache.insert(key, entry).await;
+        }
+        rows
     }
 
-    /// Whether [`Self::put_undecided_terms`] recorded `terms` for `file_id`.
-    pub(crate) async fn has_undecided_terms(&self, file_id: FileId, terms: u64) -> bool {
-        self.lookup(&IndexResultKey::UndecidedTerms(file_id, terms))
-            .await
-            .is_some()
+    /// Returns `None` on a miss, or what [`Self::put_term_rows`] recorded for `key`.
+    pub(crate) async fn get_term_rows(
+        &self,
+        key: &Arc<TermRowsKey>,
+    ) -> Option<Option<Arc<RoaringBitmap>>> {
+        let entry = self.lookup(&IndexResultKey::TermRows(key.clone())).await?;
+        let IndexResultValue::TermRows(rows) = &entry.value else {
+            unreachable!("term rows key contains a different payload");
+        };
+        Some(rows.clone())
     }
 
     /// Returns a cached column without loading one. A caller that loads after this miss
@@ -284,8 +340,10 @@ impl IndexResultCache {
     /// Removes cached results for the given file.
     pub fn invalidate_file(&self, file_id: FileId) {
         self.cache
-            .invalidate_if(move |key, _| {
-                matches!(key, IndexResultKey::Parquet(_, cached) | IndexResultKey::UndecidedTerms(cached, _) if *cached == file_id)
+            .invalidate_if(move |key, _| match key {
+                IndexResultKey::Parquet(_, cached) => *cached == file_id,
+                IndexResultKey::TermRows(terms) => terms.index_id.file_id() == file_id,
+                _ => false,
             })
             .expect("cache should support invalidation closures");
     }
