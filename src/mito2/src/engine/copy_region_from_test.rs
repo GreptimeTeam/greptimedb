@@ -98,7 +98,7 @@ async fn test_copy_region_from_drops_the_row_sequence_proof() {
     assert_eq!(target_id, copy.region_id);
     assert_eq!(None, copy.row_sequence_provenance);
     assert!(!copy.has_original_row_sequences());
-    let manifest = target.manifest_ctx.manifest().await;
+    let manifest = target.region_ctx.manifest().await;
     assert_eq!(
         None,
         manifest.files[&source_file.file_id].row_sequence_provenance
@@ -206,7 +206,7 @@ async fn test_reimport_of_copied_file_id_replaces_the_copy_handle() {
         source_id,
         version.ssts.levels()[0].files[&source_file.file_id].region_id()
     );
-    let manifest = target.manifest_ctx.manifest().await;
+    let manifest = target.region_ctx.manifest().await;
     assert_eq!(
         source_id, manifest.files[&source_file.file_id].region_id,
         "the re-imported creator is what the manifest commits"
@@ -229,7 +229,7 @@ async fn test_reimport_of_copied_file_id_replaces_the_copy_handle() {
         target_id,
         target.version().ssts.levels()[0].files[&source_file.file_id].region_id()
     );
-    let manifest = target.manifest_ctx.manifest().await;
+    let manifest = target.region_ctx.manifest().await;
     assert_eq!(target_id, manifest.files[&source_file.file_id].region_id);
 }
 
@@ -304,7 +304,7 @@ async fn test_engine_copy_region_from_with_format(flat_format: bool, with_index:
     let manifest = engine
         .get_region(target_region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(manifest.owner, None);
@@ -567,7 +567,7 @@ async fn test_copy_region_from_installs_edit_after_downgrade() {
     let copied = copy.await.unwrap().unwrap();
     assert_eq!(1, copied.copied_file_ids.len());
     let target = engine.get_region(target_region_id).unwrap();
-    let manifest = target.manifest_ctx.manifest().await;
+    let manifest = target.region_ctx.manifest().await;
     assert!(manifest.files.contains_key(&copied.copied_file_ids[0]));
     assert!(
         target.version().ssts.levels()[0]
@@ -706,7 +706,7 @@ async fn test_copy_region_from_clears_preserve_row_sequence_marker() {
     let source_manifest = engine
         .get_region(source_region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(1, source_manifest.files.len());
@@ -742,7 +742,7 @@ async fn test_copy_region_from_clears_preserve_row_sequence_marker() {
     let target_manifest = engine
         .get_region(target_region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(1, target_manifest.files.len());
@@ -891,7 +891,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
     }
     let owner = engine.get_region(source).unwrap();
     let source_dir = owner.access_layer.build_region_dir(source);
-    let before = owner.manifest_ctx.manifest().await;
+    let before = owner.region_ctx.manifest().await;
     assert_eq!(before.series_indexes.len(), 2);
     if fail_copy {
         let missing = before
@@ -919,7 +919,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
                 .is_err()
         );
         let destination = engine.get_region(target).unwrap();
-        let failed = destination.manifest_ctx.manifest().await;
+        let failed = destination.region_ctx.manifest().await;
         assert!(failed.files.is_empty());
         assert!(failed.series_indexes.is_empty());
         let from = owner.access_layer.build_region_dir(source);
@@ -1011,7 +1011,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         }
     }
     let destination = engine.get_region(target).unwrap();
-    let after = destination.manifest_ctx.manifest().await;
+    let after = destination.region_ctx.manifest().await;
     assert_eq!(after.files.len(), 2);
     assert_eq!(after.committed_sequence, Some(if remap { 1 } else { 2 }));
     for file in after.files.values() {
@@ -1064,7 +1064,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
                 )
                 .await
                 .unwrap();
-            let manifest = destination.manifest_ctx.manifest().await;
+            let manifest = destination.region_ctx.manifest().await;
             assert_eq!(manifest.series_indexes[&index.file_id], *incoming);
             assert_eq!(
                 destination.version().ssts.series_indexes()[&index.file_id].file_id(),
@@ -1319,12 +1319,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             .unwrap();
         let result = copy().await.unwrap();
         assert!(result.copied_file_ids.contains(&sample.file_id().file_id()));
-        let copied = engine
-            .get_region(next)
-            .unwrap()
-            .manifest_ctx
-            .manifest()
-            .await;
+        let copied = engine.get_region(next).unwrap().region_ctx.manifest().await;
         assert_eq!(copied.series_indexes[&index_id].region_id, next);
     }
     if remap {
@@ -1349,9 +1344,9 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
                 // The two split targets still share the original indexes. A new overlap
                 // in the first target must not force COPY to relabel those shared files.
                 let first = engine.get_region(target).unwrap();
-                let first_before = first.manifest_ctx.manifest().await;
+                let first_before = first.region_ctx.manifest().await;
                 flush_region(&engine, target, None).await;
-                let first_after = first.manifest_ctx.manifest().await;
+                let first_after = first.region_ctx.manifest().await;
                 let new_sample = first_after
                     .files
                     .values()
@@ -1369,7 +1364,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
                     .await
                     .unwrap();
                 let other = engine.get_region(peer).unwrap();
-                let copied = other.manifest_ctx.manifest().await;
+                let copied = other.region_ctx.manifest().await;
                 assert!(copied.files.contains_key(&new_sample.file_id));
                 for (id, index) in &before.series_indexes {
                     assert_eq!(copied.series_indexes[id], *index);
@@ -1468,7 +1463,7 @@ async fn test_region_storage_format_admission(
             .unwrap();
     }
     let region = engine.get_region(target).unwrap();
-    let before = region.manifest_ctx.manifest().await;
+    let before = region.region_ctx.manifest().await;
     let sequence = region.version_control.current().last_sequence;
 
     let error = engine
@@ -1577,7 +1572,7 @@ async fn test_region_storage_format_admission(
             .contains("Series indexes require Narthex"),
         "{error}"
     );
-    let after = region.manifest_ctx.manifest().await;
+    let after = region.region_ctx.manifest().await;
     assert_eq!(before.manifest_version, after.manifest_version);
     assert_eq!(before.sst_format, after.sst_format);
     assert!(after.files.is_empty());

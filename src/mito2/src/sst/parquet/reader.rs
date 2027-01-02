@@ -680,7 +680,7 @@ impl ParquetReaderBuilder {
             );
         }
         let file_meta = self.file_handle.meta_ref();
-        let override_sequence = if is_foreign {
+        let override_sequence = if !file_meta.uses_local_sequence(expected_region_id) {
             file_meta.sequence.map(|sequence| sequence.get())
         } else if file_meta.preserve_row_sequence {
             None
@@ -2183,7 +2183,12 @@ impl RowGroupReaderBuilder {
         let schema = self.arrow_metadata.schema();
         let root = schema.field_with_name(name).ok()?;
         let leaf = super::json_leaf::resolve_leaf_field(root, segments)?;
-        if leaf.data_type() != &*datatypes::schema::STRING_DICTIONARY_TYPE {
+        // Flat tags use unsigned keys. A tag synthesized from __primary_key
+        // cannot match the named Parquet leaf and projection below.
+        let tag = segments.is_empty()
+            && matches!(leaf.data_type(), ArrowDataType::Dictionary(k, v)
+                if **k == ArrowDataType::UInt32 && **v == ArrowDataType::Utf8);
+        if !tag && leaf.data_type() != &*datatypes::schema::STRING_DICTIONARY_TYPE {
             return None;
         }
         let schema = self.parquet_meta.file_metadata().schema_descr();
@@ -2212,8 +2217,16 @@ impl RowGroupReaderBuilder {
             return Ok(None);
         };
         let group = self.parquet_meta.row_group(row_group);
+        let column = group.column(index);
+        // TODO(fengys1996): Skip read-ahead for groups that statistics can count
+        // without reading the column chunk.
+        if path.len() == 1
+            && let Some(counts) = super::dictionary_count::constant_counts(column, group.num_rows())
+        {
+            return Ok(Some(counts));
+        }
         self.range_fetcher(metrics)
-            .dictionary_counts(group.column(index), group.num_rows(), prefetched)
+            .dictionary_counts(column, group.num_rows(), prefetched)
             .await
     }
 

@@ -25,6 +25,7 @@ use clap::ValueEnum;
 use common_base::Plugins;
 use common_base::readable_size::ReadableSize;
 use common_base::secrets::SecretString;
+use common_catalog::consts::{MAX_USER_TABLE_ID, MIN_USER_TABLE_ID};
 use common_config::{Configurable, DEFAULT_DATA_HOME};
 use common_event_recorder::EventRecorderOptions;
 use common_greptimedb_telemetry::GreptimeDBTelemetryTask;
@@ -35,6 +36,7 @@ use common_meta::ddl_manager::DdlManagerRef;
 use common_meta::distributed_time_constants::{
     self, BASE_HEARTBEAT_INTERVAL, default_distributed_time_constants, frontend_heartbeat_interval,
 };
+use common_meta::dropped_table_gc::DroppedTableGcRef;
 use common_meta::election::LeaderChangeMessage;
 pub use common_meta::election::{ElectionRef, MetasrvNodeInfo};
 use common_meta::key::TableMetadataManagerRef;
@@ -48,6 +50,7 @@ use common_meta::peer::{Peer, PeerDiscoveryRef};
 use common_meta::reconciliation::manager::ReconciliationManagerRef;
 use common_meta::region_keeper::MemoryRegionKeeperRef;
 use common_meta::region_registry::LeaderRegionRegistryRef;
+use common_meta::sequence::{Sequence, SequenceBuilder};
 use common_meta::stats::topic::TopicStatsRegistryRef;
 use common_meta::wal_provider::WalProviderRef;
 use common_options::datanode::DatanodeClientOptions;
@@ -100,6 +103,17 @@ use crate::utils::database::DatabaseOperatorRef;
 pub const TABLE_ID_SEQ: &str = "table_id";
 pub const FLOW_ID_SEQ: &str = "flow_id";
 pub const METASRV_DATA_DIR: &str = "metasrv";
+
+/// Builds the table ID sequence shared by standalone, metasrv, and the integration harness.
+///
+/// The sequence allocates IDs in `[MIN_USER_TABLE_ID, MAX_USER_TABLE_ID]`.
+pub fn table_id_sequence(kv_backend: KvBackendRef) -> Sequence {
+    SequenceBuilder::new(TABLE_ID_SEQ, kv_backend)
+        .initial(u64::from(MIN_USER_TABLE_ID))
+        .max(u64::from(MAX_USER_TABLE_ID) + 1)
+        .step(10)
+        .build()
+}
 
 // The datastores that implements metadata kvbackend.
 #[derive(Clone, Debug, PartialEq, Serialize, Default, Deserialize, ValueEnum)]
@@ -861,6 +875,7 @@ pub struct Metasrv {
     reconciliation_manager: ReconciliationManagerRef,
     resource_stat: ResourceStatRef,
     gc_ticker: Option<GcTickerRef>,
+    dropped_table_gc: DroppedTableGcRef,
     database_operator: DatabaseOperatorRef,
     node_scheduling_manager: NodeSchedulingManagerRef,
 
@@ -997,6 +1012,12 @@ impl Metasrv {
             self.add_leader_only_listeners(&mut leadership_change_notifier);
             leadership_change_notifier.notify_on_leader_start().await;
             *self.leadership_change_notifier.lock().unwrap() = Some(leadership_change_notifier);
+
+            // Enable reporting before starting so the first, immediate tick reports.
+            self.greptimedb_telemetry_task.should_report(true);
+            self.greptimedb_telemetry_task
+                .start()
+                .context(StartTelemetryTaskSnafu)?;
         }
 
         info!("Metasrv started");
@@ -1017,6 +1038,7 @@ impl Metasrv {
         if let Some(gc_ticker) = &self.gc_ticker {
             notifier.add_listener(gc_ticker.clone() as _);
         }
+        notifier.add_listener(self.dropped_table_gc.clone() as _);
         if let Some(customizer) = self.plugins.get::<LeadershipChangeNotifierCustomizerRef>() {
             customizer.customize(notifier);
         }
@@ -1037,6 +1059,9 @@ impl Metasrv {
             leadership_change_notifier.notify_on_leader_stop().await;
         }
 
+        if let Err(e) = self.greptimedb_telemetry_task.stop().await {
+            error!(e; "Failed to stop telemetry task");
+        }
         self.node_expiry_listener.stop();
         self.procedure_manager
             .stop()
@@ -1252,6 +1277,17 @@ mod tests {
 
     use super::*;
     use crate::metasrv::MetasrvNodeInfo;
+
+    #[tokio::test]
+    async fn test_table_id_sequence_bounds() {
+        let sequence = table_id_sequence(Arc::new(
+            common_meta::kv_backend::memory::MemoryKvBackend::new(),
+        ));
+        assert_eq!(
+            u64::from(MIN_USER_TABLE_ID)..u64::from(MAX_USER_TABLE_ID) + 1,
+            sequence.min_max().await
+        );
+    }
 
     #[test]
     fn test_election_retry_delay() {
@@ -1481,6 +1517,26 @@ mod tests {
         }
     }
 
+    /// Signals each call made while reporting is enabled, like the real task's gate.
+    struct ReportProbe {
+        should_report: Arc<AtomicBool>,
+        reported: tokio::sync::mpsc::Sender<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl common_runtime::TaskFunction<common_runtime::error::Error> for ReportProbe {
+        fn name(&self) -> &str {
+            "ReportProbe"
+        }
+
+        async fn call(&mut self) -> common_runtime::error::Result<()> {
+            if self.should_report.load(Ordering::SeqCst) {
+                let _ = self.reported.try_send(());
+            }
+            Ok(())
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_re_election_interrupts_cache_load() {
         use common_meta::kv_backend::test_util::MockKvBackendBuilder;
@@ -1576,6 +1632,22 @@ mod tests {
         let region_supervisor_ticker = metasrv.region_supervisor_ticker.clone().unwrap();
         let gc_ticker = metasrv.gc_ticker.clone().unwrap();
 
+        let should_report = Arc::new(AtomicBool::new(false));
+        let (reported_tx, mut reported_rx) = tokio::sync::mpsc::channel(1);
+        let telemetry_task = Arc::new(GreptimeDBTelemetryTask::enable(
+            Duration::from_secs(3600),
+            Box::new(ReportProbe {
+                should_report: should_report.clone(),
+                reported: reported_tx,
+            }),
+            should_report.clone(),
+        ));
+        metasrv.greptimedb_telemetry_task = telemetry_task.clone();
+        let GreptimeDBTelemetryTask::Enable((telemetry_repeated_task, _)) = telemetry_task.as_ref()
+        else {
+            unreachable!()
+        };
+
         let listener = Arc::new(RecordingListener::default());
         let customizer: LeadershipChangeNotifierCustomizerRef =
             Arc::new(DefaultLeadershipChangeNotifierCustomizer::new());
@@ -1588,6 +1660,7 @@ mod tests {
         assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
         assert_eq!(listener.starts.load(Ordering::SeqCst), 0);
         assert_eq!(listener.stops.load(Ordering::SeqCst), 0);
+        assert!(!should_report.load(Ordering::SeqCst));
 
         metasrv.try_start().await.unwrap();
 
@@ -1597,6 +1670,10 @@ mod tests {
         assert!(gc_ticker.tick_handle.lock().unwrap().is_some());
         assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
         assert_eq!(listener.stops.load(Ordering::SeqCst), 0);
+        tokio::time::timeout(Duration::from_secs(5), reported_rx.recv())
+            .await
+            .expect("the first report runs right after start")
+            .unwrap();
 
         metasrv.shutdown().await.unwrap();
 
@@ -1606,5 +1683,28 @@ mod tests {
         assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
         assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
         assert_eq!(listener.stops.load(Ordering::SeqCst), 1);
+        assert!(!telemetry_repeated_task.started());
+    }
+
+    #[tokio::test]
+    async fn test_dropped_table_gc_runs_without_region_gc() {
+        let options = MetasrvOptions {
+            enable_telemetry: false,
+            ..Default::default()
+        };
+        assert!(!options.gc.enable);
+        let metasrv = crate::metasrv::builder::MetasrvBuilder::new()
+            .options(options)
+            .build()
+            .await
+            .unwrap();
+        let dropped_table_gc = metasrv.dropped_table_gc.clone();
+        assert!(!dropped_table_gc.is_started());
+
+        metasrv.try_start().await.unwrap();
+        assert!(dropped_table_gc.is_started());
+
+        metasrv.shutdown().await.unwrap();
+        assert!(!dropped_table_gc.is_started());
     }
 }

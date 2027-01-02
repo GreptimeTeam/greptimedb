@@ -364,10 +364,12 @@ fn dictionary_rejects_malformed_entries() {
 #[test]
 fn references_beyond_four_gib_and_bounded_decode() {
     let offset = (1u64 << 32) + 19;
+    let decoded = [42u8; metadata::MIN_ZSTD_COLUMN_BYTES];
     for compression in [Compression::None, Compression::Zstd] {
         let (reference, bytes) =
-            metadata::pack(&[2, 4, 1], offset, 1, compression, 9, false).unwrap();
-        assert_eq!(reference.unpack(&bytes).unwrap(), [2, 4, 1]);
+            metadata::pack(&decoded, offset, 1, compression, 9, false).unwrap();
+        assert_eq!(reference.compression, compression as u16);
+        assert_eq!(reference.unpack(&bytes).unwrap(), decoded);
         reference
             .validate(metadata::HEADER_SIZE, reference.end().unwrap(), false)
             .unwrap();
@@ -393,9 +395,30 @@ fn references_beyond_four_gib_and_bounded_decode() {
         invalid.compression = 42;
         assert!(invalid.unpack(&bytes).is_err());
     }
+
     let bomb = codec::compress(&vec![0; 1024 * 1024], Compression::Zstd, 3).unwrap();
     assert_eq!(bomb[4] & 4, 0, "Zstd frame content checksum flag");
     assert!(codec::decompress(&bomb, 1, 16).is_err());
+}
+
+#[test]
+fn zstd_threshold_applies_to_columns_but_not_pages() {
+    for (len, expected) in [
+        (191, Compression::None),
+        (192, Compression::Zstd),
+        (193, Compression::Zstd),
+    ] {
+        let decoded = vec![7; len];
+        for (page, compression) in [(false, expected), (true, Compression::Zstd)] {
+            let (reference, bytes) =
+                metadata::pack(&decoded, 0, 1, Compression::Zstd, 1, page).unwrap();
+            assert_eq!(
+                reference.compression, compression as u16,
+                "len {len}, page {page}"
+            );
+            assert_eq!(reference.unpack(&bytes).unwrap(), decoded);
+        }
+    }
 }
 
 #[tokio::test]
@@ -816,6 +839,279 @@ async fn wide_projection_handles_sparse_tags_filters_and_cache_keys() {
             assert_eq!(rows, 2);
         }
     }
+}
+
+/// Extra sparse tags appended to [`metadata`], so one series block stores 129 tag
+/// columns: two full 64-column groups and a single-tag tail group.
+const WIDE_EXTRA_TAGS: u32 = 128;
+
+/// [`metadata`] plus [`WIDE_EXTRA_TAGS`] tags. `tag_1` stays in the catalog without
+/// being stored by any row, so the block's tag ordinals are sparse.
+fn wide_metadata() -> RegionMetadataRef {
+    let mut meta = metadata().as_ref().clone();
+    for id in 4..4 + WIDE_EXTRA_TAGS {
+        let name = format!("label_{id:03}");
+        let column = ColumnMetadata {
+            column_schema: ColumnSchema::new(name, ConcreteDataType::string_datatype(), true),
+            semantic_type: SemanticType::Tag,
+            column_id: id,
+        };
+        meta.column_metadatas.push(column);
+        meta.primary_key.push(id);
+    }
+    Arc::new(RegionMetadataBuilder::from_existing(meta).build().unwrap())
+}
+
+/// Tags row `row` stores as `(column id, value)`. One id in 32 is absent from each row,
+/// so every extra tag is still stored by another row of the block.
+fn wide_row(row: u32) -> Vec<(u32, String)> {
+    let mut tags = vec![(
+        0,
+        if row.is_multiple_of(2) {
+            "keep"
+        } else {
+            "drop"
+        }
+        .to_owned(),
+    )];
+    tags.extend(
+        (4..4 + WIDE_EXTRA_TAGS)
+            .filter(|id| !(id + 7 * row).is_multiple_of(32))
+            .map(|id| (id, format!("v{id:03}@{row}"))),
+    );
+    tags
+}
+
+/// Publishes the wide fixture as one series index with a single block. Row `row` keeps
+/// TSID `row + 1`.
+async fn wide_fixture(store: &ObjectStore) -> (Vec<Vec<(u32, String)>>, FileHandle) {
+    use datatypes::value::ValueRef;
+    use mito_codec::row_converter::SparsePrimaryKeyCodec;
+
+    let meta = wide_metadata();
+    let rows = (0..4).map(wide_row).collect::<Vec<_>>();
+    let codec = SparsePrimaryKeyCodec::new(&meta);
+    let encode = |row: usize, tags: &[(u32, String)]| {
+        let mut key = Vec::new();
+        codec.encode_internal(1, row as u64 + 1, &mut key).unwrap();
+        let tags = tags.iter().map(|(id, v)| (*id, ValueRef::String(v)));
+        codec.encode_to_vec(tags, &mut key).unwrap();
+        key
+    };
+    let keys = rows
+        .iter()
+        .enumerate()
+        .map(|(row, tags)| encode(row, tags))
+        .collect::<Vec<_>>();
+    let format = ColumnarSeriesFormat {
+        block_rows: rows.len(),
+        ..Default::default()
+    };
+    let entry = entry();
+    let mut writer = format.writer(meta, store.clone(), &entry).await.unwrap();
+    writer.write(&batch(&keys, false, 0)).await.unwrap();
+    (rows, handle_of(entry, writer).await)
+}
+
+/// Metadata pages and decoded tag slices stay cached, and without a page cache the
+/// recorded reads show the payloads the grouped caches fetched.
+fn wide_cache() -> Option<NarthexCache> {
+    let manager = CacheManager::builder()
+        .sst_meta_cache_size(1024 * 1024)
+        .index_result_cache_size(8 * 1024 * 1024)
+        .build();
+    CacheStrategy::EnableAll(Arc::new(manager)).narthex_cache()
+}
+
+/// Runs one read of the wide fixture and collects its batches.
+async fn wide_read(
+    reader: &super::reader::ColumnarReader,
+    req: SeriesReadRequest,
+) -> Vec<RecordBatch> {
+    reader.read(req).unwrap().try_collect().await.unwrap()
+}
+
+/// Column id of a projected tag name.
+fn tag_id(name: &str) -> u32 {
+    match name {
+        "tag_0" => 0,
+        "tag_1" => 1,
+        _ => name[6..].parse().unwrap(),
+    }
+}
+
+/// One projected column's values, expanding dictionary output.
+fn tag_strings(column: &ArrayRef) -> StringArray {
+    let cast = datatypes::arrow::compute::cast(column, &DataType::Utf8).unwrap();
+    let values = cast.as_any().downcast_ref::<StringArray>().unwrap();
+    values.clone()
+}
+
+/// Checks every cell of a wide read against `rows` and returns the selected TSIDs.
+fn check_wide_rows(
+    batches: &[RecordBatch],
+    rows: &[Vec<(u32, String)>],
+    projection: &[&str],
+) -> Vec<u64> {
+    let mut seen = Vec::new();
+    for batch in batches {
+        assert_eq!(batch.num_columns(), projection.len(), "{projection:?}");
+        let tsids = batch
+            .column_by_name(TSID_COLUMN)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let tags = batch.columns().iter().map(tag_strings).collect::<Vec<_>>();
+        for row in 0..batch.num_rows() {
+            let tsid = tsids.value(row);
+            let stored = &rows[tsid as usize - 1];
+            for (name, values) in projection.iter().zip(&tags) {
+                if *name == TSID_COLUMN {
+                    continue;
+                }
+                let expected = stored
+                    .iter()
+                    .find(|(id, _)| *id == tag_id(name))
+                    .map(|(_, value)| value.as_str());
+                let actual = (!values.is_null(row)).then(|| values.value(row));
+                assert_eq!(actual, expected, "{name} at TSID {tsid}");
+            }
+            seen.push(tsid);
+        }
+    }
+    seen
+}
+
+/// A block that stores more than 64 tags is cached in fixed 64-column groups, so a
+/// complete wide read warms every group, and cross-group partial projections, another
+/// predicate and dictionary output reuse them without new payload reads.
+#[tokio::test]
+async fn wide_grouped_projection_serves_shuffled_partial_reads() {
+    let store = store();
+    let (rows, handle) = wide_fixture(&store).await;
+    let catalog = manifest(&store, &handle).await;
+    // The catalog lists `tag_1` although no row stores it.
+    assert_eq!(catalog.tags.len(), WIDE_EXTRA_TAGS as usize + 2);
+    let (store, reads) = record_reads(store);
+    let reader = super::reader::ColumnarReader::open_cached(
+        store,
+        handle.clone(),
+        &region_dir(),
+        wide_cache(),
+    )
+    .await
+    .unwrap();
+    let complete = std::iter::once(TSID_COLUMN)
+        .chain(catalog.tags.iter().map(|tag| tag.name.as_ref()))
+        .collect::<Vec<_>>();
+    reads.clear();
+    let metrics = crate::read::scan_util::PartitionMetrics::new(
+        metadata().region_id,
+        0,
+        "test",
+        std::time::Instant::now(),
+        true,
+        &Default::default(),
+    );
+    let mut req = request(&complete);
+    req.metrics = Some(metrics.clone());
+    let batches = wide_read(&reader, req).await;
+    let report: serde_json::Value = serde_json::from_str(&format!("{metrics:?}")).unwrap();
+    let counts = &report["metrics"]["narthex_metrics"]["counts"];
+    // Include the single-column tail, TSID and the absent catalog tag.
+    assert_eq!(counts["series_projection_columns"], complete.len());
+    assert_eq!(counts["series_block_projection"], 1);
+    assert_eq!(check_wide_rows(&batches, &rows, &complete), [1, 2, 3, 4]);
+    // The complete read fetches its tags group by group, not once per tag.
+    let part = part_path(&handle, 0);
+    let part_reads = reads.take().iter().filter(|r| r.0 == part).count();
+    let groups = catalog.tags.len().div_ceil(64);
+    assert!(
+        (1..=groups + 4).contains(&part_reads),
+        "{groups} groups, {part_reads} reads"
+    );
+    // Cross-group subsets with a tag no row stores and tags one row omits.
+    for projection in [
+        vec!["label_131", "tag_1", "label_032", TSID_COLUMN],
+        vec!["label_099", "label_025", TSID_COLUMN],
+    ] {
+        let batches = wide_read(&reader, request(&projection)).await;
+        assert_eq!(check_wide_rows(&batches, &rows, &projection), [1, 2, 3, 4]);
+        assert!(reads.take().is_empty(), "{projection:?} read again");
+    }
+    // Another predicate selects rows from the same cached groups, including its filter
+    // column.
+    let predicate = [TSID_COLUMN, "label_100", "label_131"];
+    for (value, expected) in [("keep", [1, 3]), ("drop", [2, 4])] {
+        let mut req = request(&predicate);
+        req.filters
+            .push(SimpleFilterEvaluator::new("tag_0".into(), value, Operator::Eq).unwrap());
+        let batches = wide_read(&reader, req).await;
+        assert_eq!(check_wide_rows(&batches, &rows, &predicate), expected);
+        assert!(reads.take().is_empty(), "predicate {value} read again");
+    }
+    // Dictionary output comes from the same cached groups.
+    let dictionary = [TSID_COLUMN, "tag_0", "label_129", "label_131"];
+    let mut req = request(&dictionary);
+    req.dictionary_labels = true;
+    let batches = wide_read(&reader, req).await;
+    for batch in &batches {
+        let schema = batch.schema();
+        let mut types = schema
+            .fields()
+            .iter()
+            .map(|field| field.data_type().clone());
+        assert_eq!(types.next(), Some(DataType::UInt64));
+        assert!(types.all(|data_type| matches!(data_type, DataType::Dictionary(..))));
+    }
+    assert_eq!(check_wide_rows(&batches, &rows, &dictionary), [1, 2, 3, 4]);
+    assert!(reads.take().is_empty(), "the dictionary read again");
+}
+
+/// A partial projection that misses the tag cache reads only its own columns: a group
+/// the cache does not hold is not loaded, so an independent read keeps its narrow
+/// footprint and a repeat is served by the columns it cached.
+#[tokio::test]
+async fn independent_partial_read_does_not_load_uncached_groups() {
+    let store = store();
+    let (rows, handle) = wide_fixture(&store).await;
+    let end = manifest(&store, &handle).await.final_trailer.payload_end;
+    let (store, reads) = record_reads(store);
+    let reader = super::reader::ColumnarReader::open_cached(
+        store,
+        handle.clone(),
+        &region_dir(),
+        wide_cache(),
+    )
+    .await
+    .unwrap();
+    // Warm the metadata pages and the TSID entry, leaving the tags cold.
+    reads.clear();
+    wide_read(&reader, request(&[TSID_COLUMN])).await;
+    // The first column of the second group and the one tag of the tail group.
+    let partial = [TSID_COLUMN, "label_067", "label_131"];
+    reads.clear();
+    let batches = wide_read(&reader, request(&partial)).await;
+    assert_eq!(check_wide_rows(&batches, &rows, &partial), [1, 2, 3, 4]);
+    // Column payloads end at `payload_end`, so only the cold tags were fetched.
+    let payloads = reads.take().iter().filter(|r| r.1.offset() < end).count();
+    assert!(
+        payloads == 2,
+        "a cold read of two tags issued {payloads} payload reads"
+    );
+    // A tag of the same group stayed uncached: that read decoded no whole group.
+    let sibling = [TSID_COLUMN, "label_130"];
+    let batches = wide_read(&reader, request(&sibling)).await;
+    assert_eq!(check_wide_rows(&batches, &rows, &sibling), [1, 2, 3, 4]);
+    assert!(
+        !reads.take().is_empty(),
+        "the partial read warmed its whole group"
+    );
+    // The repeat is served by the columns the first read cached.
+    let batches = wide_read(&reader, request(&partial)).await;
+    assert_eq!(check_wide_rows(&batches, &rows, &partial), [1, 2, 3, 4]);
+    assert!(reads.take().is_empty(), "the repeat fetched payloads again");
 }
 
 /// Reads every series row as `(tsid, row count, tag_0)` in artifact order.
@@ -3812,6 +4108,119 @@ fn assert_reads_tile(
         cursor = range.end;
     }
     assert_eq!(cursor, area.end, "incomplete coverage: {ranges:?}");
+}
+
+#[tokio::test]
+async fn small_multi_table_blocks_use_uncompressed_columns_and_round_trip() {
+    let meta = metadata();
+    let store = store();
+    let format = ColumnarSeriesFormat::default();
+    let file = entry();
+    let dir = &region_dir();
+    let ts = Timestamp::new_millisecond(1_000);
+    let mut writer = format
+        .narthex_writer(meta.clone(), store.clone(), file.file_id, dir)
+        .unwrap();
+
+    // 40 tiny per-table micro-blocks (3 series each -> inline DictionaryBuilder + Compression::None)
+    // followed by 1 larger table block (200 series -> spills DictionaryBuilder + uses Compression::Zstd).
+    let mut expected_rows = Vec::new();
+    for table_id in 1..=40u32 {
+        for tsid in 1..=3u64 {
+            let tag0 = format!("h{tsid}");
+            let tag1 = format!("e{}", table_id % 5);
+            let key = new_sparse_primary_key(&[&tag0, &tag1], &meta, table_id, tsid);
+            writer.append_key(&key, 2, ts, ts).await.unwrap();
+            expected_rows.push((table_id, tsid, tag0, tag1));
+        }
+    }
+    for tsid in 1..=200u64 {
+        let tag0 = format!("host-large-{tsid:04}");
+        let tag1 = format!("env-large-{:02}", tsid % 16);
+        let key = new_sparse_primary_key(&[&tag0, &tag1], &meta, 100, tsid);
+        writer.append_key(&key, 5, ts, ts).await.unwrap();
+        expected_rows.push((100, tsid, tag0, tag1));
+    }
+
+    let handle = handle_of(file, writer).await;
+    let reader = super::reader::ColumnarReader::open(store.clone(), handle.clone(), dir)
+        .await
+        .unwrap();
+
+    // Tiny per-table blocks keep raw columns; the 200-series block crosses
+    // MIN_ZSTD_COLUMN_BYTES and keeps Zstd. Both are decoded from the same leaf.
+    let catalog = reader.catalog();
+    let bytes = store.read(&part_path(&handle, 0)).await.unwrap().to_bytes();
+    let trailer = catalog.final_trailer;
+    let root = trailer.root.payload;
+    let page = metadata::Page::decode(
+        &root
+            .unpack(&bytes[root.offset as usize..root.end().unwrap() as usize])
+            .unwrap(),
+        &trailer.root,
+        trailer.depth,
+        trailer.payload_end,
+        &catalog.tags,
+        catalog.time_bounds.is_some(),
+    )
+    .unwrap();
+    let blocks = page.blocks().unwrap();
+    assert_eq!(blocks.len(), 41);
+    for block in blocks {
+        let expected = if block.table_id == 100 {
+            Compression::Zstd
+        } else {
+            Compression::None
+        };
+        for column in &block.columns {
+            assert_eq!(
+                column.payload.compression, expected as u16,
+                "table {} column {}",
+                block.table_id, column.name
+            );
+        }
+    }
+
+    let mut actual_rows = Vec::new();
+    let mut stream = reader
+        .read(request(&[
+            crate::series_index::TABLE_ID_COLUMN,
+            TSID_COLUMN,
+            "tag_0",
+            "tag_1",
+        ]))
+        .unwrap();
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        let table_ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::UInt32Array>()
+            .unwrap();
+        let tsids = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::UInt64Array>()
+            .unwrap();
+        let tag0 = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::StringArray>()
+            .unwrap();
+        let tag1 = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::StringArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            actual_rows.push((
+                table_ids.value(row),
+                tsids.value(row),
+                tag0.value(row).to_string(),
+                tag1.value(row).to_string(),
+            ));
+        }
+    }
+    assert_eq!(actual_rows, expected_rows);
 }
 
 /// Synthetic tag-decode benchmark: four overlapping inputs with high-cardinality

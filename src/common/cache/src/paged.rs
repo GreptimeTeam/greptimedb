@@ -131,6 +131,16 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
         }
     }
 
+    /// Invalidates all resident entries. Existing readers may retain their values.
+    pub async fn invalidate_all(&self) {
+        self.cache.invalidate_all().await;
+    }
+
+    /// Samples cache occupancy without touching the admission policy.
+    pub fn stats(&self) -> crate::CacheStats {
+        self.cache.stats()
+    }
+
     /// Returns the logical page size in bytes.
     pub fn page_size(&self) -> u64 {
         self.page_size

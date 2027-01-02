@@ -873,15 +873,16 @@ async fn test_sparse_delete_rejects_invalid_time_index() {
     let RegionRequest::Put(put) = sparse_metric_put(key, 0, None) else {
         unreachable!()
     };
+    // The encoded primary key stays first, as a sparse write must have it there.
+    let mut misplaced_ts = put.rows.clone();
+    misplaced_ts.schema.swap(1, 2);
+    misplaced_ts.rows[0].values.swap(1, 2);
     let mut rows = put.rows;
     rows.schema.truncate(2);
     rows.rows[0].values.truncate(2);
 
-    let mut null_ts = rows.clone();
+    let mut null_ts = rows;
     null_ts.rows[0].values[1].value_data = None;
-    let mut misplaced_ts = rows;
-    misplaced_ts.schema.swap(0, 1);
-    misplaced_ts.rows[0].values.swap(0, 1);
     for (rows, reason) in [
         (null_ts, "column ts is not null but input has null"),
         (misplaced_ts, "time index column ts in the second column"),
@@ -1181,6 +1182,24 @@ async fn test_engine_with_write_cache_with_format(flat_format: bool) {
         .next()
         .expect("write-cache flushed SST")
         .clone();
+    let batches =
+        futures::StreamExt::collect::<Vec<_>>(engine.scan_ssts_cache(&[], 1, true, true)).await;
+    let [entry] = batches[0].as_slice() else {
+        panic!("expected a single flushed SST")
+    };
+    assert_eq!(entry.file_id, file.meta_ref().file_id);
+    assert!(entry.file_size > 0);
+    assert_eq!(entry.cached_size, entry.file_size);
+    assert_eq!(entry.cached_index_size, entry.index_file_size);
+    let budgets = engine.inspect_caches(&[]);
+    let data = budgets
+        .iter()
+        .find(|row| row.cache_name == "write_cache_data")
+        .unwrap();
+    assert_eq!(data.used, entry.file_size);
+    assert_eq!(data.entries, 1);
+    assert!(data.capacity >= data.used);
+
     let reader = region
         .access_layer
         .read_sst(file)
@@ -1490,13 +1509,13 @@ async fn test_all_region_infos() {
 async fn test_all_index_metas_list_all_types() {
     test_all_index_metas_list_all_types_with_format(false, r#"
 IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "bloom_filter", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: Some(751), meta_json: Some("{\"bloom\":{\"bloom_filter_size\":640,\"row_count\":20,\"rows_per_segment\":2,\"segment_count\":10}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
-IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_bloom", target_type: "column", target_key: "4", target_json: "{\"column\":4}", blob_size: Some(89), meta_json: Some("{\"bloom\":{\"bloom_filter_size\":64,\"row_count\":20,\"rows_per_segment\":4,\"segment_count\":5},\"fulltext\":{\"analyzer\":\"English\",\"bloom_version\":2,\"case_sensitive\":false}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
+IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_bloom", target_type: "column", target_key: "4", target_json: "{\"column\":4}", blob_size: Some(89), meta_json: Some("{\"bloom\":{\"bloom_filter_size\":64,\"row_count\":20,\"rows_per_segment\":4,\"segment_count\":5},\"fulltext\":{\"analyzer\":\"English\",\"bloom_version\":3,\"case_sensitive\":false}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
 IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_inverted", target_type: "column", target_key: "5", target_json: "{\"column\":5}", blob_size: Some(120), meta_json: Some("{\"fulltext\":{\"analyzer\":\"Chinese\",\"case_sensitive\":true}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
 IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "inverted", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: Some(518), meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":150,\"inverted_index_size\":518,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
 IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "inverted", target_type: "column", target_key: "2", target_json: "{\"column\":2}", blob_size: Some(515), meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":147,\"inverted_index_size\":515,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }"#).await;
     test_all_index_metas_list_all_types_with_format(true, r#"
 IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "bloom_filter", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: Some(751), meta_json: Some("{\"bloom\":{\"bloom_filter_size\":640,\"row_count\":20,\"rows_per_segment\":2,\"segment_count\":10}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
-IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_bloom", target_type: "column", target_key: "4", target_json: "{\"column\":4}", blob_size: Some(89), meta_json: Some("{\"bloom\":{\"bloom_filter_size\":64,\"row_count\":20,\"rows_per_segment\":4,\"segment_count\":5},\"fulltext\":{\"analyzer\":\"English\",\"bloom_version\":2,\"case_sensitive\":false}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
+IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_bloom", target_type: "column", target_key: "4", target_json: "{\"column\":4}", blob_size: Some(89), meta_json: Some("{\"bloom\":{\"bloom_filter_size\":64,\"row_count\":20,\"rows_per_segment\":4,\"segment_count\":5},\"fulltext\":{\"analyzer\":\"English\",\"bloom_version\":3,\"case_sensitive\":false}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
 IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_inverted", target_type: "column", target_key: "5", target_json: "{\"column\":5}", blob_size: Some(120), meta_json: Some("{\"fulltext\":{\"analyzer\":\"Chinese\",\"case_sensitive\":true}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
 IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "inverted", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: Some(518), meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":150,\"inverted_index_size\":518,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
 IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "inverted", target_type: "column", target_key: "2", target_json: "{\"column\":2}", blob_size: Some(515), meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":147,\"inverted_index_size\":515,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }"#).await;
@@ -2315,7 +2334,7 @@ async fn test_manifest_scan_region_filter() {
     // Region pruning must happen before acquiring a manifest snapshot. Holding
     // another region's write lock would deadlock an unpruned enumeration.
     let unrelated = engine.get_region(RegionId::new(11, 0)).unwrap();
-    let guard = unrelated.manifest_ctx.manifest_manager.write().await;
+    let guard = unrelated.region_ctx.manifest_lock_for_test().write().await;
     // Node and directory predicates also reject candidates before opening any
     // manifest; otherwise the locked region would block these empty scans.
     for predicate in [
@@ -2428,8 +2447,8 @@ async fn add_manifest_scan_region(
         ..Default::default()
     };
     region
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .write()
         .await
         .update(
@@ -2461,7 +2480,7 @@ async fn test_manifest_scan_table_filter() {
     // A table predicate must exclude other tables before locking their manifests,
     // while keeping every region of the selected table (including the same number).
     let unrelated = engine.get_region(unrelated_id).unwrap();
-    let guard = unrelated.manifest_ctx.manifest_manager.write().await;
+    let guard = unrelated.region_ctx.manifest_lock_for_test().write().await;
     let batches = tokio::time::timeout(
         Duration::from_secs(5),
         engine

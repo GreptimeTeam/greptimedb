@@ -1,0 +1,8 @@
+name = "fulltext_bloom_cjk_tokens"
+reason = "Verify matches_term and LIKE on kana, Hangul and non-ASCII words return every matching row from fulltext bloom SSTs written by older binaries, which store kana and Hangul runs as whole tokens, and that ADMIN BUILD_INDEX rewrites them with bigrams. A source that splits kana and Hangul into bigrams leaves no older SST, and the SST counts in verify.sql no longer match. The runner ignores pre-release suffixes, so the bound excludes v1.4.0 pre-releases and the current build."
+introduced_by = "feat(fulltext): decide CJK terms and phrases from native postings"
+topologies = ["distributed", "standalone"]
+from_range = ["<v1.4.0"]
+to_range = ["*"]
+features = ["table", "sst", "fulltext"]
+owner = "storage"

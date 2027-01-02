@@ -18122,35 +18122,36 @@ async fn native_answer(output: Output) -> Answer {
         OutputData::RecordBatches(batches) => batches,
         _ => unreachable!("TQL EVAL returns record batches"),
     };
-    let mut value_types: Option<Vec<DataType>> = None;
+    let declared = batches.schema();
+    let schema = declared.arrow_schema();
+    let mut time = None;
+    let mut labels = Vec::new();
+    let mut values = Vec::new();
+    for (index, field) in schema.fields().iter().enumerate() {
+        match field.data_type() {
+            DataType::Timestamp(..) => time = Some(index),
+            DataType::Utf8 | DataType::Dictionary(_, _) => {
+                if !datatypes::schema::is_metric_name_field(field) {
+                    labels.push((index, field.name().clone()));
+                }
+            }
+            _ => values.push(index),
+        }
+    }
+    let time = time.expect("the answer reports a time index");
+    assert!(!values.is_empty(), "the answer reports a value column");
+    let value_types = values
+        .iter()
+        .map(|index| schema.field(*index).data_type().clone())
+        .collect();
     let mut rows = Vec::new();
     for batch in batches.iter() {
         let batch = batch.df_record_batch();
-        let schema = batch.schema();
-        let mut time = None;
-        let mut labels = Vec::new();
-        let mut values = Vec::new();
-        for (index, (field, _)) in schema.fields().iter().zip(batch.columns()).enumerate() {
-            match field.data_type() {
-                DataType::Timestamp(..) => time = Some(index),
-                DataType::Utf8 | DataType::Dictionary(_, _) => {
-                    if !datatypes::schema::is_metric_name_field(field) {
-                        labels.push((index, field.name().clone()));
-                    }
-                }
-                _ => values.push(index),
-            }
-        }
-        let time = time.expect("the answer reports a time index");
-        assert!(!values.is_empty(), "the answer reports a value column");
-        let types = values
-            .iter()
-            .map(|index| schema.field(*index).data_type().clone())
-            .collect::<Vec<_>>();
-        match &value_types {
-            Some(seen) => assert_eq!(seen, &types, "every batch declares the same values"),
-            None => value_types = Some(types),
-        }
+        assert_eq!(
+            schema.fields(),
+            batch.schema().fields(),
+            "every batch declares the same fields"
+        );
         let timestamps = cast(batch.column(time).as_ref(), &DataType::Int64)
             .expect("the time index is a timestamp")
             .as_any()
@@ -18177,10 +18178,7 @@ async fn native_answer(output: Output) -> Answer {
         }
     }
     rows.sort();
-    Answer {
-        value_types: value_types.expect("the answer reports a value column"),
-        rows,
-    }
+    Answer { value_types, rows }
 }
 
 /// A numeric field is answered as `Float64` under every shape, with the existing plan's values.
@@ -18500,8 +18498,10 @@ async fn native_promql_answers_an_aliased_statement_in_the_existing_layout() {
         let _ = native_output_text(native_tql_output(&instance, sql, false).await).await;
     }
 
+    let ordered_absent = r#"(absent(sensor_readings{loc="A",sensor="missing"})) AS v"#;
     for query in [
         r#"{__name__="alias_metric"} AS test_series"#,
+        ordered_absent,
         "count by (k) (alias_metric) AS c",
         // `by` reports its labels in the order it names them.
         "sum by (l, k) (alias_metric) AS s",
@@ -18526,23 +18526,63 @@ async fn native_promql_answers_an_aliased_statement_in_the_existing_layout() {
             observer.answering_node(),
             "`{query}` must answer from the fused node, not the existing plan"
         );
+        if query == ordered_absent {
+            assert_eq!(native_columns, ["v", "sensor", "loc", "ts"], "`{query}`");
+        }
         let (legacy_columns, legacy) =
             native_columns_and_answer(native_tql_output(&instance, &sql, false).await).await;
         assert_eq!(native_columns, legacy_columns, "`{query}`: the columns");
-        let values = |answer: &Answer| {
-            answer
-                .rows
-                .iter()
-                .map(|(time, labels, values)| {
-                    let values = values
-                        .iter()
-                        .map(|value| value.parse::<f64>().unwrap())
-                        .collect::<Vec<_>>();
-                    (*time, labels.clone(), values)
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(values(&native), values(&legacy), "`{query}`: the rows");
+        assert_eq!(
+            numeric_rows(&native),
+            numeric_rows(&legacy),
+            "`{query}`: the rows"
+        );
+    }
+
+    let explain = r#"TQL EXPLAIN (0, 0, '1s') absent(alias_metric{k="missing"}) == 1 AS v"#;
+    let text = native_output_text(native_tql_output(&instance, explain, true).await).await;
+    assert!(
+        text.contains("FusedSeries") && text.contains(" AS v"),
+        "{text}"
+    );
+
+    // Equality matchers supply absent's labels; regex matchers do not.
+    let missing_rows = [0, 5000]
+        .into_iter()
+        .map(|time| {
+            (
+                time,
+                BTreeMap::from([("k".to_string(), "missing".to_string())]),
+                vec![1.0],
+            )
+        })
+        .collect::<Vec<_>>();
+    for (query, expected) in [
+        (
+            r#"absent(alias_metric{k="missing",l=~".+"}) AS v"#,
+            missing_rows.as_slice(),
+        ),
+        (
+            r#"absent_over_time(alias_metric{k="missing",l=~".+"}[5s]) AS v"#,
+            missing_rows.as_slice(),
+        ),
+        (r#"absent(alias_metric{k="a",l=~".+"}) AS v"#, &[]),
+        (
+            r#"absent_over_time(alias_metric{k="a",l=~".+"}[5s]) AS v"#,
+            &[],
+        ),
+    ] {
+        let sql = format!("TQL EVAL (0, 5, '5s') {query}");
+        observer.clear();
+        let (columns, answer) =
+            native_columns_and_answer(native_tql_output(&instance, &sql, true).await).await;
+        assert_eq!(
+            observer.answering_node().as_deref(),
+            Some("FusedSeriesExec"),
+            "`{query}` must answer from the fused node"
+        );
+        assert_eq!(columns, ["v", "k", "ts"], "`{query}`: the columns");
+        assert_eq!(numeric_rows(&answer), expected, "`{query}`: the rows");
     }
 }
 
@@ -20128,18 +20168,29 @@ async fn native_promql_cuts_segments_only_where_a_gather_would_swallow_them() {
         assert_eq!(native, legacy, "{query}: answers differ");
     }
 
-    // Each side of the division plans on its own: the nested `max` folds over its evaluated prefix
-    // in the frontend side, the `sum` side splits into a regional `Partial` and a frontend `Final`,
-    // and each side reads its own table's region.
+    // Only the inner max splits on the left; its complete outer sum runs before the division.
     let query = "sum(max by (host) (seg_a)) / sum(seg_b)";
     let sql = format!("TQL EVAL (0, 1, '1s') {query}");
     observer.clear();
-    let native = eval_text_nameless(native_tql_output(&instance, &sql, true).await);
+    let batches = rows_batches(native_tql_output(&instance, &sql, true).await).await;
+    let native = eval_text_nameless(Output::new_with_record_batches(
+        common_recordbatch::RecordBatches::try_new(
+            batches.schema(),
+            batches.iter().cloned().collect(),
+        )
+        .unwrap(),
+    ));
+    let values = native_scalar_rows(Output::new_with_record_batches(batches)).await;
     let root = observer.root_plan();
+    assert_eq!(
+        values,
+        vec![(0, 20.0 / 27.0), (1_000, 0.5)],
+        "{query}: the completed aggregates produce both grid points"
+    );
     let display = datafusion::physical_plan::displayable(root.as_ref())
         .indent(true)
         .to_string();
-    let sides = divided_fused_sides(&root, query);
+    let sides = divided_fused_sides_folding_an_operand(&root, query);
     let mut regions = 0;
     for plan in observer.region_plans() {
         regions += fused_nodes_in_root(&plan).len();
@@ -20148,30 +20199,52 @@ async fn native_promql_cuts_segments_only_where_a_gather_would_swallow_them() {
         regions >= 1,
         "{query}: each side's segment runs in a region:\n{display}"
     );
-    let nested_side = sides
-        .iter()
-        .find(|(_, scan)| scan.contains("seg_a"))
-        .unwrap_or_else(|| panic!("{query}: no fused side reads seg_a:\n{display}"));
-    let nested_tree = fused_node_tree(&nested_side.0);
+    let division = fused_nodes_in_root(&root)
+        .into_iter()
+        .find(|node| node.children().len() == 2)
+        .expect("the division must have two inputs");
+    let division_tree = fused_node_tree(&division);
+    let lines = division_tree.lines().collect::<Vec<_>>();
     assert!(
-        nested_tree.contains("Aggregate: sum by [] complete")
-            && nested_tree.contains("Aggregate: max by [host] complete"),
-        "{query}: the nested max folds in the frontend side over its evaluated prefix:\n{nested_tree}"
+        lines.len() == 6
+            && lines[0] == "native_tree=["
+            && lines[1].starts_with("Binary: / ignoring [] one-to-one")
+            && lines[2].starts_with("  Aggregate: sum by [] complete")
+            && lines[3].starts_with("    Input: evaluated samples source=0")
+            && lines[4].starts_with("  Input: evaluated samples source=1")
+            && lines[5] == "]",
+        "{query}: sum the max answers only on the left before division:\n{division_tree}"
     );
-    assert!(
-        !nested_tree.contains("Input: aggregate state"),
-        "{query}: the nested max side splits no state across the region boundary:\n{nested_tree}"
-    );
-    let summed_side = sides
-        .iter()
-        .find(|(_, scan)| scan.contains("seg_b"))
-        .unwrap_or_else(|| panic!("{query}: no fused side reads seg_b:\n{display}"));
-    let summed_tree = fused_node_tree(&summed_side.0);
-    assert!(
-        summed_tree.contains("Aggregate: sum by [] final")
-            && summed_tree.contains("Input: aggregate state"),
-        "{query}: the plain sum finishes its regional Partial in a frontend Final:\n{summed_tree}"
-    );
+    for ((side, scan), (metric, kind, group, final_aggregate)) in sides.iter().zip([
+        (
+            "seg_a",
+            "Max",
+            "[\"host\"]",
+            "Aggregate: max by [host] final",
+        ),
+        ("seg_b", "Sum", "[]", "Aggregate: sum by [] final"),
+    ]) {
+        let identity = format!("metric_name: Some(\"{metric}\")");
+        assert!(
+            scan.contains(&identity)
+                && scan.contains(&format!("kind: {kind}, group: By({group}), stage: Partial"))
+                && scan.contains("AggregateState")
+                && !scan.contains("stage: Final")
+                && !scan.contains("stage: Complete")
+                && !scan.contains("Binary {"),
+            "{query}: {metric} must export its own Partial state:\n{scan}"
+        );
+        let tree = fused_node_tree(side);
+        let lines = tree.lines().collect::<Vec<_>>();
+        assert!(
+            lines.len() == 4
+                && lines[0] == "native_tree=["
+                && lines[1].starts_with(final_aggregate)
+                && lines[2].starts_with("  Input: aggregate state")
+                && lines[3] == "]",
+            "{query}: {metric} must finalize its own state:\n{tree}"
+        );
+    }
     let legacy = eval_text(native_tql_output(&instance, &sql, false).await);
     assert_eq!(native, legacy, "{query}: answers differ");
 }
@@ -20578,6 +20651,26 @@ fn divided_fused_sides(
     root: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
     context: &str,
 ) -> [(Arc<dyn datafusion::physical_plan::ExecutionPlan>, String); 2] {
+    divided_fused_sides_with_division_fold(root, context, false)
+}
+
+/// [`divided_fused_sides`] for a statement whose division node also folds an operand in.
+///
+/// A fold above a region's `Partial` state boundary stays in the frontend tree, so the division
+/// runs it beside the match over the two answers it binds. The sides are the same two fused nodes,
+/// in the same source order.
+fn divided_fused_sides_folding_an_operand(
+    root: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    context: &str,
+) -> [(Arc<dyn datafusion::physical_plan::ExecutionPlan>, String); 2] {
+    divided_fused_sides_with_division_fold(root, context, true)
+}
+
+fn divided_fused_sides_with_division_fold(
+    root: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    context: &str,
+    division_folds: bool,
+) -> [(Arc<dyn datafusion::physical_plan::ExecutionPlan>, String); 2] {
     let display = datafusion::physical_plan::displayable(root.as_ref())
         .indent(true)
         .to_string();
@@ -20600,11 +20693,13 @@ fn divided_fused_sides(
             }),
         "{context}: the division matches each operand's evaluated answer:\n{division_tree}"
     );
-    assert!(
-        !division_tree.contains("Aggregate:"),
-        "{context}: the division must match the two finished answers without folding:\n\
-         {division_tree}"
-    );
+    if !division_folds {
+        assert!(
+            !division_tree.contains("Aggregate:"),
+            "{context}: the division must match the two finished answers without folding:\n\
+             {division_tree}"
+        );
+    }
     let mut sides: Vec<(Arc<dyn datafusion::physical_plan::ExecutionPlan>, String)> =
         Vec::with_capacity(2);
     for (index, child) in division.children().into_iter().enumerate() {
@@ -20819,6 +20914,11 @@ async fn native_promql_real_query_q07_throttled_periods() {
 }
 
 /// Reports native planning and labelled answers for corpus Q04 verbatim.
+///
+/// Each operand is a `Partial` fold in its region under a frontend `Final`. The division then
+/// matches a namespace's two answers one-to-one and folds the numerator's own `sum` over the
+/// merged `max` beside that match, while the denominator's finished answer enters as its right
+/// operand.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_real_query_q04_namespace_cpu_requests() {
     common_telemetry::init_default_ut_logging();
@@ -20828,8 +20928,9 @@ async fn native_promql_real_query_q04_namespace_cpu_requests() {
     // The right side has only `cluster` and `namespace`, so its namespaces are the series that can
     // be spread over the windows: one namespace per window puts the requests of each namespace in a
     // range of its own, while every namespace still holds a sample at both evaluation points. The
-    // usage series follow the same windows, so a namespace's two sides meet on one partition and
-    // the division keeps answering what the numbers say.
+    // usage series follow the same windows, so every series stays whole inside one range: each
+    // region folds its own partitions under a `Partial`, the frontend `Final` merges them, and the
+    // division meets a namespace's two answers above both.
     let mut fixture = String::from(
         r#"CREATE TABLE real_q04_phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
             ENGINE=metric WITH ("physical_metric_table" = "true", "metric_table_partitions" = "1");
@@ -20897,7 +20998,7 @@ async fn check_q04_grid(
         "{query}: the native route must answer this statement; it declined: {root_display}"
     );
     let frontend_fused = fused_nodes_in_root(&root);
-    let sides = divided_fused_sides(&root, query);
+    let sides = divided_fused_sides_folding_an_operand(&root, query);
     let child_debug = sides
         .iter()
         .map(|(_, scan)| scan.clone())
@@ -20947,45 +21048,88 @@ async fn check_q04_grid(
         3,
         "Q04: the division and its two frontend aggregate sides:\n{root_display}"
     );
-    for (index, (side, scan)) in sides.iter().enumerate() {
-        let side_tree = fused_node_tree(side);
-        if scan
-            .contains("node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m")
-        {
-            assert!(
-                side_tree.contains("Aggregate: sum by [namespace] complete")
-                    && side_tree.contains(
-                        "Aggregate: max by [cluster, namespace, pod, container] complete"
-                    )
-                    && !side_tree.contains("Input: aggregate state"),
-                "Q04: side {index} folds the nested max and its outer sum in the frontend without \
-                 a state boundary:\n{side_tree}"
-            );
-        } else {
-            assert!(
-                side_tree.contains("Aggregate: sum by [namespace] final")
-                    && side_tree.contains("Input: aggregate state"),
-                "Q04: side {index} folds its grouped regional Partial state in a frontend Final:\n\
-                 {side_tree}"
-            );
-            assert!(
-                scan.contains("stage: Partial"),
-                "Q04: side {index} folds its grouped Partial state in its region:\n{scan}"
-            );
-        }
-    }
-    assert!(child_debug.iter().any(|debug| {
-        debug.contains("node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m")
-    }));
+    let [(usage_side, usage_scan), (requests_side, requests_scan)] = &sides;
     assert!(
-        child_debug
-            .iter()
-            .any(|debug| debug.contains("namespace_cpu:kube_pod_container_resource_requests:sum"))
+        usage_scan
+            .contains("node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m"),
+        "Q04: the division's left operand reads the usage series:\n{root_display}"
     );
     assert!(
-        child_debug
-            .iter()
-            .all(|debug| debug.contains("FusedSeries"))
+        requests_scan.contains("namespace_cpu:kube_pod_container_resource_requests:sum"),
+        "Q04: the division's right operand reads the requests series:\n{root_display}"
+    );
+    for (index, scan) in [usage_scan, requests_scan].into_iter().enumerate() {
+        assert!(
+            scan.contains("FusedSeries"),
+            "Q04: operand {index} reads a region that runs fused work:\n{scan}"
+        );
+        assert!(
+            scan.contains("stage: Partial"),
+            "Q04: operand {index} folds the groups its region reads under a `Partial`:\n{scan}"
+        );
+        assert!(
+            !scan.contains("stage: Complete"),
+            "Q04: operand {index} leaves no complete fold to its region:\n{scan}"
+        );
+    }
+    let usage_tree = fused_node_tree(usage_side);
+    assert!(
+        usage_tree.contains("Aggregate: max by [cluster, namespace, pod, container] final")
+            && usage_tree.contains("Input: aggregate state"),
+        "Q04: the left side's `Final` merges the regions' per-partition `max` state:\n{usage_tree}"
+    );
+    assert!(
+        !usage_tree.contains("Aggregate: sum by [namespace]"),
+        "Q04: the `sum` over the merged `max` answers stays above the left side:\n{usage_tree}"
+    );
+    let requests_tree = fused_node_tree(requests_side);
+    assert!(
+        requests_tree.contains("Aggregate: sum by [namespace] final")
+            && requests_tree.contains("Input: aggregate state"),
+        "Q04: the right side's `Final` merges the regions' per-partition `sum` state:\n\
+         {requests_tree}"
+    );
+    let division = fused_nodes_in_root(&root)
+        .into_iter()
+        .find(|node| node.children().len() == 2)
+        .unwrap_or_else(|| panic!("Q04: no fused node divides the two answers:\n{root_display}"));
+    assert!(
+        Arc::ptr_eq(&division, &root),
+        "Q04: the division is the statement's own fused root:\n{root_display}"
+    );
+    let division_tree = fused_node_tree(&division);
+    assert!(
+        division_tree.contains("Binary: / ignoring [] one-to-one"),
+        "Q04: the division matches a namespace's two answers one-to-one:\n{division_tree}"
+    );
+    assert!(
+        division_tree.contains("Aggregate: sum by [namespace] complete")
+            && !division_tree.contains("Input: aggregate state"),
+        "Q04: the numerator's `sum` folds merged answers in the division, not region state:\n\
+         {division_tree}"
+    );
+    let division_lines = division_tree
+        .lines()
+        .map(str::trim_start)
+        .collect::<Vec<_>>();
+    let numerator_sum = division_lines
+        .iter()
+        .position(|line| line.starts_with("Aggregate: sum by [namespace] complete"))
+        .unwrap_or_else(|| {
+            panic!("Q04: the numerator's `sum` is a stage of the division:\n{division_tree}")
+        });
+    assert!(
+        division_lines.len() > numerator_sum + 2,
+        "Q04: the division binds both answers beside the numerator's `sum`:\n{division_tree}"
+    );
+    assert!(
+        division_lines[numerator_sum + 1].starts_with("Input: evaluated samples source=0"),
+        "Q04: the numerator's `sum` reads the left operand's finished answer:\n{division_tree}"
+    );
+    assert!(
+        division_lines[numerator_sum + 2].starts_with("Input: evaluated samples source=1"),
+        "Q04: the denominator's answer is the division's right operand, with no fold above \
+         it:\n{division_tree}"
     );
     // The two routes name the computed value column differently - the existing planner after its
     // own rewrite, the native route after the expression - and the labelled rows compared above
@@ -24295,17 +24439,18 @@ async fn distributed_native_promql_narthex_aggregate_ratio_finals_before_divisio
         merge_scan_debugs.len(),
         merge_scan_debugs.join("\n---\n")
     );
-
     assert_eq!(
         2,
         merge_scan_debugs.len(),
         "each side reads its region through a merge scan:\n{evidence}"
     );
+
     for metric in ["http_errors_total", "http_requests_total"] {
+        let identity = format!("metric_name: Some(\"{metric}\")");
         let partial = merge_scan_debugs
             .iter()
             .filter(|debug| {
-                debug.contains(metric)
+                debug.contains(&identity)
                     && debug.contains("FusedSeries")
                     && debug.contains("stage: Partial")
                     && debug.contains("AggregateState")
@@ -27237,7 +27382,9 @@ async fn rollup_cache_serves_a_sliding_request_like_the_original_plan() {
 /// does not need. A grouped aggregate keeps and projects only the label it groups by. A second
 /// label-partitioned table puts the same grouping label in two regions on the two datanodes, each
 /// holding a different matching series and a rejected one, and the frontend folds their partial
-/// counts and sums into one group.
+/// counts and sums into one group. A grouped match over that table leaves the matching side's
+/// aggregate exporting `Partial` state from both regions while the many side evaluates its instant
+/// prefix in each of them.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
     common_telemetry::init_default_ut_logging();
@@ -27650,6 +27797,128 @@ async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
             2,
             regions.len(),
             "{query}: the two datanodes scan two distinct regions"
+        );
+    }
+
+    execute_all(
+        &instance,
+        "INSERT INTO narthex_count_split (job, instance, pod_zone, ts, val) VALUES \
+         ('api', 'a', 'east', 240000, 5), ('api', 'a', 'east', 300000, 6), \
+         ('api', 'b', 'west', 210000, 50), ('api', 'b', 'west', 270000, 70), \
+         ('api', 'c', 'west', 270000, 17), ('web', 'a', 'east', 210000, 999), \
+         ('web', 'c', 'west', 270000, 9000)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    let query = r#"narthex_count_split{job=~"a.*", instance=~"a|b"} * on(job) group_left() max by(job) (narthex_count_split)"#;
+    clear();
+    let output = promql_output(&instance, query, "180", "300", "60s").await;
+    let plan = output.meta.plan.clone().expect("the grouped match plans");
+    let (_, rows) = native_labelled_rows(output).await;
+    let mut expected = Vec::new();
+    for (instance, zone, values) in [
+        ("a", "east", [800.0, 1000.0, 600.0]),
+        ("b", "west", [8000.0, 10000.0, 7000.0]),
+    ] {
+        let series = labels(&[("job", "api"), ("instance", instance), ("pod_zone", zone)]);
+        expected.extend(
+            [180_000, 240_000, 300_000]
+                .into_iter()
+                .zip(values)
+                .map(|(ts, value)| (ts, series.clone(), value)),
+        );
+    }
+    assert_eq!(expected, rows, "{query}: {rows:#?}");
+
+    let nodes = native_plan_nodes(&plan);
+    let trees = nodes
+        .iter()
+        .filter(|node| node.name() == "FusedSeriesExec")
+        .map(fused_node_tree)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        trees.contains("Binary: * on [job] many-to-one []"),
+        "{query}: the frontend matches the many side: {trees}"
+    );
+    assert!(
+        trees.contains("Aggregate: max by [job] final") && trees.contains("Input: aggregate state"),
+        "{query}: the frontend finalizes the right-hand aggregate: {trees}"
+    );
+    let scans = nodes
+        .iter()
+        .filter_map(|node| {
+            node.downcast_ref::<MergeScanExec>()
+                .map(|scan| (node, scan))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(2, scans.len(), "{query}: {plan:?}");
+    assert!(
+        scans.iter().all(|(_, scan)| scan.region_count() == 2),
+        "{query}: both scans use both regions: {plan:?}"
+    );
+    // The frame each scan publishes tells the two region producers apart: the matching side's
+    // aggregate exports Partial state, and the many side ships the instant prefix its regions
+    // evaluated.
+    let content = |scan: &MergeScanExec| {
+        SeriesFrameDeclaration::parse(scan.schema().as_ref())
+            .unwrap_or_else(|error| {
+                panic!("{query}: a merge scan publishes a series frame: {error}")
+            })
+            .content()
+    };
+    let mut state_scans = Vec::new();
+    let mut instant_scans = Vec::new();
+    for (_, scan) in &scans {
+        match content(scan) {
+            FrameContent::AggregateState => state_scans.push(*scan),
+            FrameContent::Evaluated => instant_scans.push(*scan),
+            FrameContent::Raw => panic!("{query}: a region producer ships raw samples: {plan:?}"),
+        }
+    }
+    assert_eq!(
+        1,
+        state_scans.len(),
+        "{query}: one region producer exports Partial state: {plan:?}"
+    );
+    assert_eq!(
+        1,
+        instant_scans.len(),
+        "{query}: the other region producer ships evaluated frames: {plan:?}"
+    );
+
+    let served = observers.lock().unwrap();
+    assert_eq!(2, served.len(), "{query}: both datanodes are instrumented");
+    for (datanode_id, observer) in served.iter() {
+        let mut partial_nodes = Vec::new();
+        let mut instant_trees = Vec::new();
+        for node in observed_physical_nodes(observer) {
+            if node.name() != "FusedSeriesExec" {
+                continue;
+            }
+            let tree = fused_node_tree(&node);
+            if tree.contains("Aggregate: max by [job] partial") {
+                partial_nodes.push(node);
+            } else if tree.contains("Instant:") {
+                instant_trees.push(tree);
+            }
+        }
+        assert_eq!(
+            1,
+            partial_nodes.len(),
+            "{query}: datanode {datanode_id} runs the aggregate partial"
+        );
+        assert_eq!(
+            vec!["job".to_string()],
+            projected_labels(&partial_nodes[0]),
+            "{query}: datanode {datanode_id} projects only the grouped tag"
+        );
+        assert_eq!(
+            1,
+            instant_trees.len(),
+            "{query}: datanode {datanode_id} evaluates the many side's instant prefix: \
+             {instant_trees:#?}"
         );
     }
 }

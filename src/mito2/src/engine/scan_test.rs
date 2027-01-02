@@ -3334,6 +3334,67 @@ async fn test_series_scan_flat_small_permits() {
     }
 }
 
+#[rstest::rstest]
+#[case(true)]
+#[case(false)]
+#[tokio::test]
+async fn test_range_cache_bypasses_zoned_timestamp_literals(#[case] utc_first: bool) {
+    use datafusion_expr::Expr;
+    use datafusion_expr::expr::Cast;
+
+    let mut env = TestEnv::new().await;
+    let mut config = MitoConfig {
+        range_result_cache_size: ReadableSize::mb(64),
+        prefilter_result_cache_size: ReadableSize(0),
+        ..Default::default()
+    };
+    config.index.result_cache_size = ReadableSize(0);
+    let engine = env.create_engine(config).await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new()
+        .field_datatype(ConcreteDataType::date_datatype())
+        .build();
+    let rows = Rows {
+        schema: test_util::rows_schema(&create),
+        rows: vec![row(vec![
+            ValueData::StringValue("a".to_string()),
+            ValueData::DateValue(-1),
+            ValueData::TimestampMillisecondValue(0),
+        ])],
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    test_util::put_rows(&engine, region_id, rows).await;
+    test_util::flush_region(&engine, region_id, None).await;
+
+    // Epoch zero is 1969-12-31 in Los Angeles but 1970-01-01 in UTC.
+    // DataFusion considers the two timestamp literals equal.
+    for utc in [utc_first, !utc_first] {
+        let zone = if utc { "UTC" } else { "America/Los_Angeles" };
+        let timestamp = lit(ScalarValue::TimestampSecond(Some(0), Some(zone.into())));
+        let lower = Expr::Cast(Cast::new(Box::new(timestamp), DataType::Date32));
+        let request = ScanRequest {
+            filters: vec![
+                col("tag_0").eq(lit("a")),
+                col("field_0").between(lower, lit(ScalarValue::Date32(Some(0)))),
+            ],
+            ..Default::default()
+        };
+        let batches =
+            RecordBatches::try_collect(engine.scan_to_stream(region_id, request).await.unwrap())
+                .await
+                .unwrap();
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            usize::from(!utc),
+            "{zone}"
+        );
+    }
+    engine.stop().await.unwrap();
+}
+
 /// Regression test: `ts = a OR ts = b` extracts to a `TimestampRange` that
 /// `GenericRange::or` widens into `[min(a, b), max(a, b) + 1)`. Two such
 /// predicates with different `a` values can both extract to ranges that cover
@@ -5018,7 +5079,7 @@ async fn test_compaction_output_non_preserve_not_laundered_from_legacy_input(
     } else {
         7
     };
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(Some(7), manifest.committed_sequence);
     assert_eq!(
         if flush_after_edit { 10 } else { 6 },

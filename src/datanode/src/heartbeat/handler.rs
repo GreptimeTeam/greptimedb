@@ -38,7 +38,9 @@ mod remap_manifest;
 mod sync_region;
 mod upgrade_region;
 
-use crate::heartbeat::handler::apply_staging_manifest::ApplyStagingManifestsHandler;
+use crate::heartbeat::handler::apply_staging_manifest::{
+    ApplyPrivateSplitManifestsHandler, ApplyStagingManifestsHandler,
+};
 use crate::heartbeat::handler::close_region::CloseRegionsHandler;
 use crate::heartbeat::handler::downgrade_region::DowngradeRegionsHandler;
 use crate::heartbeat::handler::enter_staging::EnterStagingRegionsHandler;
@@ -183,6 +185,9 @@ impl RegionHeartbeatResponseHandler {
             Instruction::ApplyStagingManifests(_) => {
                 Ok(Some(Box::new(ApplyStagingManifestsHandler.into())))
             }
+            Instruction::ApplyPrivateSplitManifests(_) => {
+                Ok(Some(Box::new(ApplyPrivateSplitManifestsHandler.into())))
+            }
         }
     }
 }
@@ -204,6 +209,7 @@ pub enum InstructionHandlers {
     SyncRegions(SyncRegionHandler),
     RemapManifest(RemapManifestHandler),
     ApplyStagingManifests(ApplyStagingManifestsHandler),
+    ApplyPrivateSplitManifests(ApplyPrivateSplitManifestsHandler),
 }
 
 impl InstructionHandlers {
@@ -239,7 +245,8 @@ impl_from_handler!(
     MetadataCompactionHandler => MetadataCompaction,
     SyncRegionHandler => SyncRegions,
     RemapManifestHandler => RemapManifest,
-    ApplyStagingManifestsHandler => ApplyStagingManifests
+    ApplyStagingManifestsHandler => ApplyStagingManifests,
+    ApplyPrivateSplitManifestsHandler => ApplyPrivateSplitManifests
 );
 
 macro_rules! dispatch_instr {
@@ -258,7 +265,11 @@ macro_rules! dispatch_instr {
                         (
                             InstructionHandlers::$handler_variant(handler),
                             Instruction::$instr_variant(instr),
-                        ) => Box::pin(handler.handle(ctx, instr)).await,
+                        ) => {
+                            let fut: futures::future::BoxFuture<'_, Option<InstructionReply>> =
+                                Box::pin(handler.handle(ctx, instr));
+                            fut.await
+                        }
                     )*
                     // Safety: must be used in pairs with `build_handler`.
                     _ => unreachable!(),
@@ -292,6 +303,7 @@ dispatch_instr!(
     SyncRegions => SyncRegions,
     RemapManifest => RemapManifest,
     ApplyStagingManifests => ApplyStagingManifests,
+    ApplyPrivateSplitManifests => ApplyPrivateSplitManifests,
 );
 
 #[async_trait]

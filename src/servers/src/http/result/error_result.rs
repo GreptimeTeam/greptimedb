@@ -39,6 +39,11 @@ fn default_retry_hint() -> RetryHint {
 
 impl ErrorResponse {
     pub fn from_error(error: impl ErrorExt) -> Self {
+        let message = error.output_msg();
+        Self::from_error_with_message(error, message)
+    }
+
+    pub(crate) fn from_error_with_message(error: impl ErrorExt, message: String) -> Self {
         let code = error.status_code();
         if code.should_log_error() {
             error!(error; "Failed to handle HTTP request");
@@ -47,7 +52,7 @@ impl ErrorResponse {
         }
         ErrorResponse {
             code: code as u32,
-            error: error.output_msg(),
+            error: message,
             execution_time_ms: 0,
             retry_hint: error.retry_hint(),
         }

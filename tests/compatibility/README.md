@@ -141,6 +141,15 @@ before the field existed ignores it, and that a route without it encodes as befo
 cargo nextest run -p common-meta -E 'test(test_region_route_ownership_compatibility)'
 ```
 
+## Dropped table fixtures
+
+The [record of a dropped table](meta/dropped_table/value.json) checks that the metasrv can still
+read the records that were written before an upgrade:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_frozen_dropped_table_record)'
+```
+
 ## Object store WAL fixtures
 
 Frozen objects of the object store WAL are checked byte for byte by the format tests of
@@ -151,6 +160,14 @@ Frozen objects of the object store WAL are checked byte for byte by the format t
 
 [Region-edit fixtures](manifest/region_edit/) are exercised by mito2's Rust tests.
 They cover ordinary file-edit compatibility and the supported L0/L1 SST levels.
+
+`test_private_split_sequence_domain_compatibility` reads the hand-written
+[private split edit](manifest/region_edit/private-split.json). Region 2 inherits
+region 1's row sequences, but must keep the file from region 0 at its original
+import barrier. The legacy edit has no `inherits_source_sequence` field.
+Upgrade all readers before enabling private splits. Disabling the option does
+not make inherited SSTs readable in the correct order by older binaries.
+The [mailbox fixture](wire/private_split/README.md) covers legacy acknowledgements.
 
 `test_json_path_index_manifest_compatibility` checks legacy whole-column descriptors
 and round-trips the [JSON path index fixture](manifest/json_path_indexes/file-meta.json),
@@ -240,6 +257,8 @@ my_case/
   setup.sql       # SQL to run on the from version (required)
   verify.sql      # SQL to run on the to version (required)
   verify.result   # Expected output from verify.sql
+  return.sql      # SQL to run on the from version again (optional)
+  return.result   # Expected output from return.sql
 ```
 
 ### `case.toml` — Required Metadata
@@ -336,8 +355,9 @@ to `.github/scripts/run-compat.py`; the workflow YAML should stay as a thin
 wrapper around artifact download/extraction and this script.
 
 `downgrade_to_versions` optionally lists releases that CI restarts after the
-PR-built cluster. Those runs select only the `downgrade_compatibility` case in
-both distributed and standalone topologies. The oldest supported target is
+PR-built cluster. Those runs select the cases named `downgrade_*`, exactly one
+per target version through their `to_range`, in both distributed and standalone
+topologies. The oldest supported target is
 v1.2.0: SSTs written since #10528 can have inverted index segments that cross
 row group boundaries, and older readers return fewer rows for indexed queries
 on them without an error.
@@ -370,6 +390,12 @@ Expected output in sqlness format. If this file is missing, the runner generates
 ```
 
 If output differs from expected, the run fails and `verify.result` is updated with actual output.
+
+### `return.sql` — Return Phase (From Version)
+
+When a case has `return.sql` and its verify phase passes, the runner restarts the cluster
+with the from binary and its old-stage overlay on the same state and runs `return.sql`. Output is compared against
+`return.result` the same way as `verify.result`. A downgrade case uses it to upgrade again.
 
 ## PR1 Limitations
 

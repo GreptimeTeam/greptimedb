@@ -32,6 +32,7 @@ mod bound_edit_toctou_test;
 mod bulk_insert_validation_test;
 #[cfg(test)]
 mod bump_committed_sequence_test;
+mod cache_inspect;
 #[cfg(test)]
 mod catchup_test;
 #[cfg(test)]
@@ -334,6 +335,18 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
 pub struct MitoEngine {
     inner: Arc<EngineInner>,
 }
+
+const _: fn(&MitoEngine) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let MitoEngine { inner } = this;
+    assert_send_sync(inner);
+};
+
+// SAFETY: The exhaustive destructuring above verifies at compile time that all fields of
+// `MitoEngine` are `Send + Sync`. Explicit impls avoid repeatedly traversing `EngineInner`
+// and `WorkerRequest` structurally during downstream `async fn` obligation checks.
+unsafe impl Send for MitoEngine {}
+unsafe impl Sync for MitoEngine {}
 
 impl MitoEngine {
     fn build_index_snapshot(&self, region_id: RegionId) -> Result<MitoIndexSnapshot, BoxedError> {
@@ -1234,16 +1247,7 @@ impl MitoEngine {
             let batch_size = batch_size.max(1);
             let mut batch = Vec::with_capacity(batch_size);
             let schema_metadata_manager = engine.inner.workers.schema_metadata_manager().clone();
-            for region in engine.inner.workers.region_weak_refs() {
-                let Some(region) = region.upgrade() else {
-                    continue;
-                };
-                // A replaced instance can outlive its registration, but only the
-                // registered one reports the current layout.
-                match engine.inner.workers.get_region(region.region_id) {
-                    Some(current) if Arc::ptr_eq(&current, &region) => {}
-                    _ => continue,
-                }
+            for region in engine.inner.workers.registered_regions() {
                 if !filters.matches(|column| match column {
                     compaction_progress::REGION_ID => {
                         Some(ScalarValue::UInt64(Some(region.region_id.as_u64())))
@@ -1850,7 +1854,7 @@ impl EngineInner {
         let versions = join_all(takeovers.iter().map(|(_, region, _, _)| async {
             // Safety: the semaphore is never closed.
             let _permit = semaphore.acquire().await.unwrap();
-            let version = region.manifest_ctx.latest_stored_version().await;
+            let version = region.region_ctx.latest_stored_version().await;
             (version, Instant::now())
         }))
         .await;
@@ -2123,6 +2127,9 @@ impl EngineInner {
         region: &MitoRegionRef,
         replaced_state: Option<RegionState>,
     ) {
+        if replaced_state.is_some() {
+            region.finish_private_split();
+        }
         if replaced_state.is_some_and(|state| !state.can_replay_tails())
             && region.can_replay_tails()
         {

@@ -1096,3 +1096,107 @@ DROP TABLE ft_zh_tantivy;
 
 Affected Rows: 0
 
+-- Other rows: kana and Hangul runs are split into bigrams like Han runs, so
+-- substrings of them prune with the index.
+CREATE TABLE ft_cjk_bloom (
+    ts TIMESTAMP TIME INDEX,
+    msg STRING FULLTEXT INDEX WITH(analyzer = 'English', backend = 'bloom', case_sensitive = 'false', granularity = '1')
+);
+
+Affected Rows: 0
+
+INSERT INTO ft_cjk_bloom VALUES
+    (1, 'サーバーエラー発生'),
+    (2, 'エラーが発生しました'),
+    (3, '오류가 발생했습니다'),
+    (4, 'ユーザーJoséがログイン'),
+    (5, 'error');
+
+Affected Rows: 5
+
+ADMIN flush_table('ft_cjk_bloom');
+
++-----------------------------------+
+| ADMIN flush_table('ft_cjk_bloom') |
++-----------------------------------+
+| 0                                 |
++-----------------------------------+
+
+SELECT ts, msg @@ 'エラー' AS "エラー", msg @@ '発生し' AS "発生し", msg @@ '오류' AS "오류", msg @@ 'José' AS "José", msg LIKE '%ーエラ%' AS "%ーエラ%" FROM ft_cjk_bloom ORDER BY ts;
+
++-------------------------+--------+--------+-------+-------+----------+
+| ts                      | エラー | 発生し | 오류  | José  | %ーエラ% |
++-------------------------+--------+--------+-------+-------+----------+
+| 1970-01-01T00:00:00.001 | true   | false  | false | false | true     |
+| 1970-01-01T00:00:00.002 | true   | true   | false | false | false    |
+| 1970-01-01T00:00:00.003 | false  | false  | true  | false | false    |
+| 1970-01-01T00:00:00.004 | false  | false  | false | true  | false    |
+| 1970-01-01T00:00:00.005 | false  | false  | false | false | false    |
++-------------------------+--------+--------+-------+-------+----------+
+
+SELECT ts, msg FROM ft_cjk_bloom WHERE msg @@ 'エラー' ORDER BY ts;
+
++-------------------------+----------------------+
+| ts                      | msg                  |
++-------------------------+----------------------+
+| 1970-01-01T00:00:00.001 | サーバーエラー発生   |
+| 1970-01-01T00:00:00.002 | エラーが発生しました |
++-------------------------+----------------------+
+
+SELECT ts, msg FROM ft_cjk_bloom WHERE msg @@ '発生し' ORDER BY ts;
+
++-------------------------+----------------------+
+| ts                      | msg                  |
++-------------------------+----------------------+
+| 1970-01-01T00:00:00.002 | エラーが発生しました |
++-------------------------+----------------------+
+
+SELECT ts, msg FROM ft_cjk_bloom WHERE msg @@ '오류' ORDER BY ts;
+
++-------------------------+---------------------+
+| ts                      | msg                 |
++-------------------------+---------------------+
+| 1970-01-01T00:00:00.003 | 오류가 발생했습니다 |
++-------------------------+---------------------+
+
+SELECT ts, msg FROM ft_cjk_bloom WHERE msg @@ 'José' ORDER BY ts;
+
++-------------------------+------------------------+
+| ts                      | msg                    |
++-------------------------+------------------------+
+| 1970-01-01T00:00:00.004 | ユーザーJoséがログイン |
++-------------------------+------------------------+
+
+SELECT ts, msg FROM ft_cjk_bloom WHERE msg LIKE '%ーエラ%' ORDER BY ts;
+
++-------------------------+--------------------+
+| ts                      | msg                |
++-------------------------+--------------------+
+| 1970-01-01T00:00:00.001 | サーバーエラー発生 |
++-------------------------+--------------------+
+
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE SeqScan:.*("filters":\s\[[^\]]*\]).*("rows_fulltext_filtered":\d+).* SeqScan:_${1}_${2}
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT ts, msg FROM ft_cjk_bloom WHERE msg @@ '오류';
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_CooperativeExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_FilterExec: MatchesConstTerm(msg@1, term: "오류", probes: ["오류"]) REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_SeqScan:_"filters": ["matches_term(msg, Utf8(\"오류\"))"]_"rows_fulltext_filtered":4
+|_|_|_|
+|_|_| Total rows: 1_|
++-+-+-+
+
+DROP TABLE ft_cjk_bloom;
+
+Affected Rows: 0
+

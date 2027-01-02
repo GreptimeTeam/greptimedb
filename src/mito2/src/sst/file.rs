@@ -41,6 +41,7 @@ use crate::access_layer::{AccessLayerRef, TempFileCleaner};
 use crate::cache::CacheManagerRef;
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::region::options::IndexOptions;
+use crate::region::{WriteGuardRegistry, WriteGuardToken};
 use crate::series_index::samples::NarthexFlushOutputsHandle;
 use crate::sst::file_metadata::MetadataRef;
 use crate::sst::file_purger::FilePurgerRef;
@@ -408,6 +409,11 @@ pub struct FileMeta {
     /// restore this capability for untrusted inputs.
     #[serde(default, skip_serializing_if = "is_false")]
     pub preserve_row_sequence: bool,
+    /// Whether the region took this file over from the source of a private split, together with
+    /// the source's sequences. Its rows are then read at the sequences that they had in the source.
+    /// The rows of any other file of another region are read at [`Self::sequence`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inherits_source_sequence: bool,
     /// Whether `greptimedb.deduped` in this file's Parquet footer was emitted
     /// by an engine writer that folded row versions. Defaults to `false` so
     /// legacy manifests and checkpoints rewritten across a downgrade fail closed.
@@ -506,6 +512,9 @@ impl Debug for FileMeta {
             )
             .field("partition_expr", &self.partition_expr)
             .field("num_series", &self.num_series);
+        if self.inherits_source_sequence {
+            debug_struct.field("inherits_source_sequence", &self.inherits_source_sequence);
+        }
         if self.dedup_marker_trusted {
             debug_struct.field("dedup_marker_trusted", &self.dedup_marker_trusted);
         }
@@ -705,15 +714,21 @@ impl FileMeta {
         size == Some(self.file_size)
     }
 
+    /// Returns whether the sequences that the rows of this file were written with belong to the
+    /// target region, because it wrote the file or took it over from its split source.
+    pub(crate) fn uses_local_sequence(&self, target_region_id: RegionId) -> bool {
+        self.region_id == target_region_id || self.inherits_source_sequence
+    }
+
     /// Returns whether this file's row sequences are trusted in the target region.
     ///
-    /// Foreign files use their target-local sequence barrier; local files require
-    /// the preserve marker because their physical sequences belong to this region.
+    /// A file that is read at its import sequence needs that sequence. Other files need the
+    /// preserve marker, because their physical sequences belong to this region.
     pub(crate) fn is_effective_target_sequence_trusted(&self, target_region_id: RegionId) -> bool {
-        if self.region_id != target_region_id {
-            self.sequence.is_some()
-        } else {
+        if self.uses_local_sequence(target_region_id) {
             self.preserve_row_sequence
+        } else {
+            self.sequence.is_some()
         }
     }
 
@@ -1026,10 +1041,7 @@ impl FileHandle {
         self.inner.meta.region_id
     }
 
-    /// Returns whether this file's row sequences are trusted in the target region.
-    ///
-    /// Foreign files use their target-local sequence barrier; local files require
-    /// the preserve marker because their physical sequences belong to this region.
+    /// See [`FileMeta::is_effective_target_sequence_trusted`].
     pub(crate) fn is_effective_target_sequence_trusted(&self, target_region_id: RegionId) -> bool {
         self.meta_ref()
             .is_effective_target_sequence_trusted(target_region_id)
@@ -1416,17 +1428,47 @@ pub async fn delete_files(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum UncommittedFile {
-    Parquet { index_version: u64, has_index: bool },
-    Narthex { kind: NarthexFileKind, parts: usize },
-}
-
 /// The type of Narthex output registered before its manifest metadata is available.
 #[derive(Clone, Copy)]
 pub(crate) enum NarthexFileKind {
     Samples,
     SeriesIndex,
+}
+
+#[derive(Clone, Copy)]
+enum UncommittedFormat {
+    Parquet { index_version: u64, has_index: bool },
+    Narthex { kind: NarthexFileKind, parts: usize },
+}
+
+struct UncommittedFile {
+    format: UncommittedFormat,
+    /// The file ID registration held while this job owns the entry.
+    write_guard: Option<WriteGuardToken>,
+}
+
+/// Records an entry, registering its file ID only when this job does not already hold it.
+fn set_uncommitted_format(
+    files: &mut HashMap<FileId, UncommittedFile>,
+    registry: Option<&WriteGuardRegistry>,
+    file_id: FileId,
+    format: UncommittedFormat,
+) {
+    if let Some(file) = files.get_mut(&file_id) {
+        file.format = format;
+        if file.write_guard.is_none() {
+            file.write_guard = registry.map(|registry| registry.guard(file_id));
+        }
+        return;
+    }
+    let write_guard = registry.map(|registry| registry.guard(file_id));
+    files.insert(
+        file_id,
+        UncommittedFile {
+            format,
+            write_guard,
+        },
+    );
 }
 
 /// Tracks SSTs from creation until their manifest edit is committed.
@@ -1444,6 +1486,8 @@ pub(crate) struct UncommittedSsts {
     series_index_records: Arc<Mutex<HashMap<FileId, NarthexFlushOutputsHandle>>>,
     access_layer: AccessLayerRef,
     cache_manager: Option<CacheManagerRef>,
+    /// The region registry that GC reads to keep this job's unpublished files.
+    write_guard: Option<WriteGuardRegistry>,
 }
 
 #[async_trait::async_trait]
@@ -1453,15 +1497,19 @@ impl SstWriteGuard for UncommittedSsts {
         file_id: RegionFileId,
         kind: NarthexFileKind,
     ) -> crate::error::Result<()> {
-        self.files.lock().unwrap().insert(
+        self.set_format(
             file_id.file_id(),
-            UncommittedFile::Narthex { kind, parts: 0 },
+            UncommittedFormat::Narthex { kind, parts: 0 },
         );
         Ok(())
     }
 
     fn narthex_samples_written(&self, info: &SstInfo) {
         self.track(std::slice::from_ref(info));
+    }
+
+    fn narthex_series_index_written(&self, file: &FileMeta) {
+        self.track_series_index(file);
     }
 
     async fn before_create(&self, file_id: RegionFileId) -> crate::error::Result<()> {
@@ -1483,41 +1531,56 @@ impl UncommittedSsts {
             series_index_records: Arc::new(Mutex::new(HashMap::new())),
             access_layer,
             cache_manager,
+            write_guard: None,
         }
+    }
+
+    /// Lets GC see this job's unpublished files and their same-ID Puffin indexes.
+    pub(crate) fn with_write_guard(mut self, write_guard: WriteGuardRegistry) -> Self {
+        self.write_guard = Some(write_guard);
+        self
+    }
+
+    pub(crate) fn write_guard_registry(&self) -> Option<&WriteGuardRegistry> {
+        self.write_guard.as_ref()
+    }
+
+    /// Records `format` for `file_id`, keeping at most one registration per job.
+    fn set_format(&self, file_id: FileId, format: UncommittedFormat) {
+        let mut files = self.files.lock().unwrap();
+        set_uncommitted_format(&mut files, self.write_guard.as_ref(), file_id, format);
     }
 
     /// Tracks newly finalized SSTs before they become visible in the manifest.
     pub(crate) fn track(&self, ssts: &[SstInfo]) {
         let mut files = self.files.lock().unwrap();
         for sst in ssts {
-            files.insert(
-                sst.file_id,
-                match &sst.format {
-                    FileFormat::Parquet => UncommittedFile::Parquet {
-                        index_version: sst.index_metadata.version,
-                        has_index: sst.index_metadata.file_size > 0,
-                    },
-                    FileFormat::NarthexSamples(samples) => UncommittedFile::Narthex {
-                        kind: NarthexFileKind::Samples,
-                        parts: samples.parts.len(),
-                    },
-                    FileFormat::NarthexSeriesIndex(index) => UncommittedFile::Narthex {
-                        kind: NarthexFileKind::SeriesIndex,
-                        parts: index.parts.len(),
-                    },
+            let format = match &sst.format {
+                FileFormat::Parquet => UncommittedFormat::Parquet {
+                    index_version: sst.index_metadata.version,
+                    has_index: sst.index_metadata.file_size > 0,
                 },
-            );
+                FileFormat::NarthexSamples(samples) => UncommittedFormat::Narthex {
+                    kind: NarthexFileKind::Samples,
+                    parts: samples.parts.len(),
+                },
+                FileFormat::NarthexSeriesIndex(index) => UncommittedFormat::Narthex {
+                    kind: NarthexFileKind::SeriesIndex,
+                    parts: index.parts.len(),
+                },
+            };
+            set_uncommitted_format(&mut files, self.write_guard.as_ref(), sst.file_id, format);
         }
     }
 
     /// Records the parts of a finalized series index before publication.
     pub(crate) fn track_series_index(&self, file: &FileMeta) {
         if let FileFormat::NarthexSeriesIndex(index) = &file.format {
-            self.files.lock().unwrap().insert(
+            self.set_format(
                 file.file_id,
-                UncommittedFile::Narthex {
-                    parts: index.parts.len(),
+                UncommittedFormat::Narthex {
                     kind: NarthexFileKind::SeriesIndex,
+                    parts: index.parts.len(),
                 },
             );
         }
@@ -1537,9 +1600,9 @@ impl UncommittedSsts {
 
     /// Tracks an SST before it is uploaded, so a cancelled upload is still removed.
     pub(crate) fn track_before_upload(&self, file_id: FileId, with_index: bool) {
-        self.files.lock().unwrap().insert(
+        self.set_format(
             file_id,
-            UncommittedFile::Parquet {
+            UncommittedFormat::Parquet {
                 index_version: 0,
                 has_index: with_index,
             },
@@ -1551,7 +1614,8 @@ impl UncommittedSsts {
     /// A manifest update error does not guarantee that the edit was not persisted. Once an edit
     /// may become visible, its SSTs must be retained to avoid deleting referenced files.
     pub(crate) fn disarm_cleanup(&self) {
-        self.files.lock().unwrap().clear();
+        let files = std::mem::take(&mut *self.files.lock().unwrap());
+        drop(files);
     }
 
     /// Drops the retry records of the series indexes a published edit references.
@@ -1589,8 +1653,8 @@ impl UncommittedSsts {
         let mut failure = None;
         let region_dir = self.access_layer.build_region_dir(self.region_id);
         for (id, file) in files {
-            let dir = match file {
-                UncommittedFile::Parquet {
+            let dir = match file.format {
+                UncommittedFormat::Parquet {
                     index_version,
                     has_index,
                 } => {
@@ -1598,7 +1662,7 @@ impl UncommittedSsts {
                     delete_index |= has_index;
                     continue;
                 }
-                UncommittedFile::Narthex { kind, parts } => {
+                UncommittedFormat::Narthex { kind, parts } => {
                     if let Some(cache) = self.cache_manager.as_ref().and_then(|c| c.write_cache()) {
                         for part in 0..parts as u32 {
                             let file_type = match kind {
@@ -2488,6 +2552,57 @@ mod tests {
         let mut index_options = IndexOptions::default();
         index_options.inverted_index.segment_row_count = 0;
         assert!(file_meta.is_index_consistent_with_region(&region_meta, &index_options));
+    }
+
+    #[tokio::test]
+    async fn test_uncommitted_narthex_registers_once_per_job_and_releases_after_last_owner() {
+        use crate::test_util::scheduler_util::SchedulerEnv;
+
+        let env = SchedulerEnv::new().await;
+        let region_id = RegionId::new(1, 1);
+        let registry = WriteGuardRegistry::new();
+        let first = UncommittedSsts::new(region_id, env.access_layer.clone(), None)
+            .with_write_guard(registry.clone());
+        let first_clone = first.clone();
+        let second = UncommittedSsts::new(region_id, env.access_layer.clone(), None)
+            .with_write_guard(registry.clone());
+        let id = FileId::random();
+        let info = SstInfo {
+            file_id: id,
+            format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                parts: smallvec::smallvec![NarthexSamplePartMeta {
+                    file_size: 1,
+                    tail_size: 1,
+                }],
+            })),
+            ..Default::default()
+        };
+        for tracker in [&first, &first_clone, &second] {
+            for _ in 0..2 {
+                tracker
+                    .before_create_narthex(
+                        RegionFileId::new(region_id, id),
+                        NarthexFileKind::Samples,
+                    )
+                    .await
+                    .unwrap();
+                tracker.track(std::slice::from_ref(&info));
+            }
+        }
+        assert!(registry.is_registered(id));
+
+        drop(first);
+        assert!(
+            registry.is_registered(id),
+            "a clone still owns the artifact"
+        );
+        drop(first_clone);
+        assert!(
+            registry.is_registered(id),
+            "another job still owns the artifact"
+        );
+        drop(second);
+        assert!(!registry.is_registered(id));
     }
 
     #[test]

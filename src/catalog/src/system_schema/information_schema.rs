@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod caches;
 mod cluster_info;
 pub mod columns;
 mod compaction_progress;
@@ -291,6 +292,9 @@ impl InformationSchemaProvider {
                     self.catalog_manager.clone(),
                 ),
             ) as _),
+            cache_name @ (NODE_CACHES | SSTS_CACHE) => Some(Arc::new(
+                caches::InformationSchemaCache::new(cache_name, self.catalog_manager.clone()),
+            ) as _),
             COMPACTION_TASKS => Some(Arc::new(InformationSchemaCompactionTasks::new(
                 self.catalog_manager.clone(),
             )) as _),
@@ -370,6 +374,8 @@ impl InformationSchemaProvider {
                 CLUSTER_INFO,
                 PROCEDURE_INFO,
                 REGION_STATISTICS,
+                NODE_CACHES,
+                SSTS_CACHE,
                 COMPACTION_TASKS,
                 COMPACTION_PROGRESS,
                 REGION_INFO,
@@ -772,13 +778,12 @@ mod tests {
             }
             // An extension replacing a built-in supplies the replacement table's scope.
             let provider = provider.with_extra_table_factories(factories.clone());
-            // The base count is upstream's, plus `compaction_progress`.
             let expected_count =
-                47 + usize::from(with_process_manager) + usize::from(cfg!(feature = "enterprise"))
+                49 + usize::from(with_process_manager) + usize::from(cfg!(feature = "enterprise"))
                     - if catalog == DEFAULT_CATALOG_NAME {
                         0
                     } else {
-                        10
+                        12
                     };
             assert_eq!(provider.tables().len(), expected_count);
             for (name, table) in provider.tables() {

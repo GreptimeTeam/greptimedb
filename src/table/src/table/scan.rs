@@ -65,13 +65,13 @@ use datafusion_physical_plan::{
     RecordBatchStream as DfRecordBatchStream, StatisticsArgs, apply_expression_roots,
 };
 use datatypes::arrow::datatypes::SchemaRef as ArrowSchemaRef;
-use datatypes::compute::SortOptions;
+use datatypes::schema::Schema;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec, SeriesIdentityEncoding};
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use futures::{Stream, StreamExt};
-use store_api::metadata::RegionMetadataRef;
+use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
 };
@@ -300,140 +300,89 @@ pub fn assign_partition_ranges_with_min_rows(
     partition_ranges
 }
 
+// Projection misses are expected. Arrow's index_of formats the entire schema on a miss.
+fn projected_sort_column(schema: &Schema, name: &str) -> Option<PhysicalSortExpr> {
+    let index = schema.column_index_by_name(name)?;
+    let column = Arc::new(Column::new(name, index));
+    Some(PhysicalSortExpr::new_default(column))
+}
+
+/// Only a contiguous prefix in physical key order can describe the output ordering.
+/// Logical metric scans often omit __table_id, so the walk can stop before thousands of tags.
+fn projected_key_prefix<'a>(
+    schema: &Schema,
+    columns: impl Iterator<Item = &'a ColumnMetadata>,
+) -> Vec<PhysicalSortExpr> {
+    columns
+        .map_while(|col| projected_sort_column(schema, &col.column_schema.name))
+        .collect()
+}
+
 impl RegionScanExec {
     pub fn new(
         scanner: RegionScannerRef,
         request: ScanRequest,
         query_memory_tracker: Option<QueryMemoryTracker>,
     ) -> DfResult<Self> {
-        let arrow_schema = scanner.schema().arrow_schema().clone();
+        let schema = scanner.schema();
+        let arrow_schema = schema.arrow_schema().clone();
         let scanner_props = scanner.properties();
-        let mut num_output_partition = scanner_props.num_partitions();
-        // The meaning of word "partition" is different in different context. For datafusion
-        // it's about "parallelism" and for storage it's about "data range". Thus here we add
-        // a special case to handle the situation where the number of storage partition is 0.
-        if num_output_partition == 0 {
-            num_output_partition = 1;
-        }
+        // DataFusion needs an output partition even when storage has no ranges.
+        let num_output_partition = scanner_props.num_partitions().max(1);
+        let unknown = Partitioning::UnknownPartitioning(num_output_partition);
+        let (eq_props, partitioning) = if let Some(distribution) = request.distribution {
+            let metadata = scanner.metadata();
+            let mut ordering = projected_key_prefix(&schema, metadata.primary_key_columns());
+            let ts =
+                projected_sort_column(&schema, &metadata.time_index_column().column_schema.name);
 
-        let metadata = scanner.metadata();
-        // Keep the primary key columns in the order reported by the metadata (for a metric
-        // region that is the physical row key order). Reordering them would let a projected
-        // logical tag look like a prefix of the row key, which yields ordering and
-        // partitioning claims the scanner cannot honour.
-        let pk_names = metadata
-            .primary_key_columns()
-            .map(|col| col.column_schema.name.clone())
-            .collect::<Vec<_>>();
-        // A region emits rows ordered by its primary key columns and then by the time
-        // index column. A primary key column that is not projected is absent from the
-        // arrow schema, and it also breaks the ordering of every primary key column that
-        // follows it (e.g. the physical `__table_id`/`__tsid` prefix of a metric region
-        // when reading a logical table). Thus only the longest fully projected prefix of
-        // the primary key can describe the output ordering, and that prefix can be empty.
-        let projected_pk_prefix_len = pk_names
-            .iter()
-            .position(|name| Column::new_with_schema(name, &arrow_schema).is_err())
-            .unwrap_or(pk_names.len());
-        // Whether the projected prefix covers the whole row key.
-        let all_pk_projected = projected_pk_prefix_len == pk_names.len();
-        let projected_pk_names = &pk_names[..projected_pk_prefix_len];
-        let pk_columns = pk_names
-            .iter()
-            .filter_map(
-                |col| Some(Arc::new(Column::new_with_schema(col, &arrow_schema).ok()?) as _),
-            )
-            .collect::<Vec<_>>();
-        let pk_sort_columns: Vec<PhysicalSortExpr> = projected_pk_names
-            .iter()
-            .filter_map(|col| {
-                Some(PhysicalSortExpr::new(
-                    Arc::new(Column::new_with_schema(col, &arrow_schema).ok()?) as _,
-                    SortOptions {
-                        descending: false,
-                        nulls_first: true,
-                    },
-                ))
-            })
-            .collect::<Vec<_>>();
-        let ts_col: Option<PhysicalSortExpr> = (|| {
-            Some(PhysicalSortExpr::new(
-                Arc::new(
-                    Column::new_with_schema(
-                        &metadata.time_index_column().column_schema.name,
-                        &arrow_schema,
+            match distribution {
+                TimeSeriesDistribution::PerSeries => {
+                    let full_key = ordering.len() == metadata.primary_key.len();
+                    // Only logical scans constrain the physical key to one source table.
+                    // Shared tables can have the same TSID under different table IDs.
+                    let tsid = if scanner_props.is_logical_region() {
+                        projected_sort_column(&schema, DATA_SCHEMA_TSID_COLUMN_NAME)
+                    } else {
+                        None
+                    };
+                    let partitioning = if let Some(tsid) = &tsid {
+                        Partitioning::Hash(vec![tsid.expr.clone()], num_output_partition)
+                    } else if full_key {
+                        let keys = ordering.iter().map(|col| col.expr.clone()).collect();
+                        Partitioning::Hash(keys, num_output_partition)
+                    } else {
+                        unknown
+                    };
+
+                    // Time is ordered within a series only after the entire key.
+                    if full_key && let Some(ts) = &ts {
+                        ordering.push(ts.clone());
+                    }
+                    let mut orderings = vec![ordering];
+                    if let (Some(tsid), Some(ts)) = (tsid, ts) {
+                        orderings.push(vec![tsid, ts]);
+                    }
+                    (
+                        EquivalenceProperties::new_with_orderings(arrow_schema.clone(), orderings),
+                        partitioning,
                     )
-                    .ok()?,
-                ) as _,
-                SortOptions {
-                    descending: false,
-                    nulls_first: true,
-                },
-            ))
-        })();
-
-        let eq_props = match request.distribution {
-            Some(TimeSeriesDistribution::PerSeries) => {
-                let mut orderings = Vec::with_capacity(2);
-
-                let mut pk_time_ordering = pk_sort_columns.clone();
-                // The time index column extends the ordering only when the whole row key
-                // precedes it; otherwise rows of different series can interleave.
-                if all_pk_projected && let Some(ts) = ts_col.clone() {
-                    pk_time_ordering.push(ts);
                 }
-                orderings.push(pk_time_ordering);
-
-                // Only logical metric scans constrain the physical key to one source table.
-                // A shared table can have the same TSID under different table IDs.
-                if scanner_props.is_logical_region()
-                    && let (Ok(tsid_col), Some(ts)) = (
-                        Column::new_with_schema(DATA_SCHEMA_TSID_COLUMN_NAME, &arrow_schema),
-                        ts_col.clone(),
-                    )
-                {
-                    orderings.push(vec![
-                        PhysicalSortExpr::new(
-                            Arc::new(tsid_col) as _,
-                            SortOptions {
-                                descending: false,
-                                nulls_first: true,
-                            },
+                TimeSeriesDistribution::TimeWindowed => {
+                    if let Some(ts) = ts {
+                        ordering.insert(0, ts);
+                    }
+                    (
+                        EquivalenceProperties::new_with_orderings(
+                            arrow_schema.clone(),
+                            vec![ordering],
                         ),
-                        ts,
-                    ]);
-                }
-
-                EquivalenceProperties::new_with_orderings(arrow_schema.clone(), orderings)
-            }
-            Some(TimeSeriesDistribution::TimeWindowed) => {
-                let mut pk_time_ordering = pk_sort_columns.clone();
-                if let Some(ts) = ts_col.clone() {
-                    pk_time_ordering.insert(0, ts);
-                }
-                EquivalenceProperties::new_with_orderings(
-                    arrow_schema.clone(),
-                    vec![pk_time_ordering],
-                )
-            }
-            None => EquivalenceProperties::new(arrow_schema.clone()),
-        };
-
-        let partitioning = match request.distribution {
-            Some(TimeSeriesDistribution::PerSeries) => {
-                match Column::new_with_schema(DATA_SCHEMA_TSID_COLUMN_NAME, &arrow_schema) {
-                    Ok(tsid_col) if scanner_props.is_logical_region() => {
-                        Partitioning::Hash(vec![Arc::new(tsid_col) as _], num_output_partition)
-                    }
-                    _ if pk_columns.len() == pk_names.len() => {
-                        Partitioning::Hash(pk_columns.clone(), num_output_partition)
-                    }
-                    _ => Partitioning::UnknownPartitioning(num_output_partition),
+                        unknown,
+                    )
                 }
             }
-            Some(TimeSeriesDistribution::TimeWindowed) | None => {
-                Partitioning::UnknownPartitioning(num_output_partition)
-            }
+        } else {
+            (EquivalenceProperties::new(arrow_schema.clone()), unknown)
         };
 
         let properties = Arc::new(PlanProperties::new(
@@ -510,6 +459,24 @@ impl RegionScanExec {
         &self.request
     }
 
+    /// Restrict automatic tag counting to exact scans of one string tag.
+    pub fn can_count_tag(&self, name: &str) -> bool {
+        if !self.append_mode || !self.can_count_path(name) || self.reads_metric_region() {
+            return false;
+        }
+        let scanner = self.scanner.read().unwrap();
+        scanner.properties().total_rows_is_exact()
+            && scanner.properties().num_sst_files() > 0
+            && !scanner.has_predicate_without_region()
+            && scanner
+                .metadata()
+                .column_by_name(name)
+                .is_some_and(|column| {
+                    column.semantic_type == SemanticType::Tag
+                        && column.column_schema.data_type.is_string()
+                })
+    }
+
     /// Count one projected string path only when every source row contributes.
     /// A residual dynamic filter must still see the original rows.
     pub fn scan_dictionary_counts(
@@ -518,12 +485,7 @@ impl RegionScanExec {
         partition: usize,
         context: &TaskContext,
     ) -> Option<DictionaryCountStream> {
-        if !self.pushed_dyn_filters.lock().unwrap().is_empty()
-            || self.arrow_schema.fields().len() != 1
-            || path.first()? != self.arrow_schema.field(0).name()
-            || !self.request.filters.is_empty()
-            || self.request.limit.is_some()
-        {
+        if !self.can_count_path(path.first()?) {
             return None;
         }
         let span = region_scan_span(context, partition);
@@ -575,6 +537,13 @@ impl RegionScanExec {
             metrics.record_output_bytes(bytes);
             Poll::Ready(Some(Ok(item)))
         })))
+    }
+
+    fn can_count_path(&self, name: &str) -> bool {
+        matches!(self.arrow_schema.fields().as_ref(), [field] if field.name() == name)
+            && self.request.filters.is_empty()
+            && self.request.limit.is_none()
+            && !self.has_pushed_dyn_filters()
     }
 
     pub fn scanner_metadata(&self) -> RegionMetadataRef {
@@ -1848,12 +1817,13 @@ mod test {
     use datafusion::physical_plan::{StatisticsArgs, StatisticsContext};
     use datafusion::prelude::SessionContext;
     use datatypes::arrow::array::Array;
+    use datatypes::compute::SortOptions;
     use datatypes::data_type::ConcreteDataType;
-    use datatypes::schema::{ColumnSchema, Schema, SchemaRef};
+    use datatypes::schema::{ColumnSchema, SchemaRef};
     use datatypes::vectors::{Int32Vector, TimestampMillisecondVector, VectorRef};
     use futures::TryStreamExt;
     use store_api::codec::PrimaryKeyEncoding;
-    use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+    use store_api::metadata::RegionMetadataBuilder;
     use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
     use store_api::region_engine::{
         PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties, SinglePartitionScanner,
@@ -2367,9 +2337,9 @@ mod test {
     /// The scan must describe its output ordering with the primary key order reported by
     /// the metadata. Sorting the names (the removed logical-table workaround) would let a
     /// projected column look like a row key prefix and claim an ordering the scanner does
-    /// not produce; the time index only extends a fully projected row key.
+    /// not produce. For per-series scans, time only extends a fully projected key.
     #[test]
-    fn test_per_series_ordering_follows_metadata_pk_order() {
+    fn test_scan_ordering_follows_metadata_pk_order() {
         // Deliberately not alphabetical: sorting these names would give `[a, b, z]`.
         let mut builder = RegionMetadataBuilder::new(RegionId::new(1234, 5690));
         for (index, name) in ["z", "a", "b", "ts"].into_iter().enumerate() {
@@ -2388,31 +2358,51 @@ mod test {
 
         // The claims must not depend on the scanner reporting a logical region.
         for logical_region in [false, true] {
-            for (projection, claimed, unclaimed) in [
+            let per_series = Some(TimeSeriesDistribution::PerSeries);
+            for (distribution, projection, claimed, unclaimed) in [
                 // Missing the first key: neither the remaining keys nor the time index are
                 // ordered.
                 (
+                    per_series,
                     vec!["a", "b", "ts"],
                     vec![],
                     vec![vec!["a"], vec!["b"], vec!["ts"], vec!["a", "b"]],
                 ),
                 // Missing a key in the middle: only the prefix before it is ordered.
                 (
+                    per_series,
                     vec!["z", "b", "ts"],
                     vec![vec!["z"]],
                     vec![vec!["b"], vec!["z", "b"], vec!["z", "ts"]],
                 ),
                 // A valid but incomplete prefix: the time index is not ordered after it.
                 (
+                    per_series,
                     vec!["z", "a", "ts"],
                     vec![vec!["z"], vec!["z", "a"]],
                     vec![vec!["a", "z"], vec!["z", "a", "ts"]],
                 ),
                 // The whole row key followed by the time index.
                 (
+                    per_series,
                     vec!["z", "a", "b", "ts"],
                     vec![vec!["z", "a", "b"], vec!["z", "a", "b", "ts"]],
                     vec![vec!["a"], vec!["a", "b", "z"]],
+                ),
+                // Characterize the current planner claim. TimeWindowed guarantees only window
+                // grouping. Timestamps from different series can interleave within a window.
+                (
+                    Some(TimeSeriesDistribution::TimeWindowed),
+                    vec!["z", "b", "ts"],
+                    vec![vec!["ts", "z"]],
+                    vec![vec!["z"], vec!["ts", "z", "b"]],
+                ),
+                // Without a distribution hint even a full projection has no ordering.
+                (
+                    None,
+                    vec!["z", "a", "b", "ts"],
+                    vec![],
+                    vec![vec!["z"], vec!["ts"]],
                 ),
             ] {
                 let schema = Arc::new(Schema::new(
@@ -2433,7 +2423,7 @@ mod test {
                 let plan = RegionScanExec::new(
                     scanner,
                     ScanRequest {
-                        distribution: Some(TimeSeriesDistribution::PerSeries),
+                        distribution,
                         ..Default::default()
                     },
                     None,
@@ -2468,7 +2458,7 @@ mod test {
         }
     }
 
-    fn check_metric_projection_ordering(encoding: PrimaryKeyEncoding) {
+    fn metric_metadata(encoding: PrimaryKeyEncoding) -> RegionMetadataRef {
         let mut builder = RegionMetadataBuilder::new(RegionId::new(1234, 5691));
         builder.primary_key_encoding(encoding);
         for (name, column_id) in [
@@ -2492,13 +2482,36 @@ mod test {
             });
         }
         // The physical row key order: `__table_id`, `__tsid`, then the tag columns.
-        builder.primary_key(vec![
-            ReservedColumnId::table_id(),
-            ReservedColumnId::tsid(),
-            1,
-            2,
-        ]);
-        let metadata = Arc::new(builder.build().unwrap());
+        let mut key = vec![ReservedColumnId::table_id(), ReservedColumnId::tsid(), 1, 2];
+        // Exercise a narrow logical projection over a wide physical metric region.
+        if encoding == PrimaryKeyEncoding::Sparse {
+            for column_id in 4..10_004 {
+                builder.push_column_metadata(ColumnMetadata {
+                    column_schema: column_schema_of(&format!("tag_{column_id}")),
+                    semantic_type: SemanticType::Tag,
+                    column_id,
+                });
+                key.push(column_id);
+            }
+        }
+        builder.primary_key(key);
+        Arc::new(builder.build().unwrap())
+    }
+
+    #[test]
+    fn test_projected_key_prefix_stops_at_missing_table_id() {
+        let schema = Schema::new(vec![column_schema_of(DATA_SCHEMA_TSID_COLUMN_NAME)]);
+        for encoding in [PrimaryKeyEncoding::Dense, PrimaryKeyEncoding::Sparse] {
+            let metadata = metric_metadata(encoding);
+            let mut visited = 0;
+            let columns = metadata.primary_key_columns().inspect(|_| visited += 1);
+            assert!(projected_key_prefix(&schema, columns).is_empty());
+            assert_eq!(visited, 1, "encoding={encoding:?}");
+        }
+    }
+
+    fn check_metric_projection_ordering(encoding: PrimaryKeyEncoding) {
+        let metadata = metric_metadata(encoding);
 
         for (projection, logical_region, partitioned_by_tsid, claimed, unclaimed) in [
             (
@@ -2527,6 +2540,14 @@ mod test {
                     vec![DATA_SCHEMA_TSID_COLUMN_NAME, "ts"],
                 ],
                 vec![vec!["A"], vec!["ts"], vec!["A", "ts"]],
+            ),
+            // TSID still determines partitioning when the time index is absent.
+            (
+                vec!["A", DATA_SCHEMA_TSID_COLUMN_NAME],
+                true,
+                true,
+                vec![],
+                vec![vec!["A"]],
             ),
             // Shared exemplar tables project TSID too, but span multiple source tables.
             (
