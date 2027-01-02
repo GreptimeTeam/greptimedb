@@ -14,10 +14,11 @@
 
 //! Decoding of Prometheus remote write protobuf payloads.
 
+use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use ahash::HashSet;
 use api::prom_store::remote::{Exemplar, Sample};
 use bytes::Buf;
 use common_query::prelude::{greptime_timestamp, greptime_value};
@@ -55,7 +56,7 @@ pub(crate) struct PromTimeSeries {
     exemplars: Vec<Exemplar>,
     dropped_exemplars: u64,
     label_names: HashSet<RawBytes>,
-    duplicate_labels: bool,
+    duplicate_special_labels: bool,
 }
 
 impl Clear for PromTimeSeries {
@@ -72,7 +73,7 @@ impl Clear for PromTimeSeries {
         self.exemplars.clear();
         self.dropped_exemplars = 0;
         self.label_names.clear();
-        self.duplicate_labels = false;
+        self.duplicate_special_labels = false;
     }
 }
 
@@ -108,7 +109,6 @@ impl PromTimeSeries {
                     return Err(DecodeError::new("delimited length exceeded"));
                 }
 
-                self.duplicate_labels |= !self.label_names.insert(label.name);
                 #[allow(deprecated)]
                 let is_special_label = match label.name {
                     METRIC_NAME_LABEL_BYTES => {
@@ -133,6 +133,8 @@ impl PromTimeSeries {
                     _ => false,
                 };
                 if is_special_label {
+                    // These names are removed before the series-wide duplicate check.
+                    self.duplicate_special_labels |= !self.label_names.insert(label.name);
                     label.clear();
                     self.labels.truncate(self.labels.len() - 1);
                 }
@@ -166,6 +168,23 @@ impl PromTimeSeries {
             )),
             _ => prost::encoding::skip_field(wire_type, tag, buf, Default::default()),
         }
+    }
+
+    /// Completes the duplicate check once per series, before dropping empty values.
+    fn finish_label_check(&mut self) -> Result<(), DecodeError> {
+        // Strictly increasing names are unique. Otherwise, add all remaining
+        // names to the set that already holds the special labels.
+        let labels = self.labels.as_slice();
+        let unique = labels.is_sorted_by(|a, b| a.name < b.name)
+            || labels
+                .iter()
+                .all(|label| self.label_names.insert(label.name));
+        if self.duplicate_special_labels || !unique {
+            return Err(DecodeError::new(
+                "Remote Write series has repeated label names",
+            ));
+        }
+        Ok(())
     }
 
     fn add_to_table_data<'a>(
@@ -321,11 +340,7 @@ impl<'a> PromWriteRequest<'a> {
                             return Err(DecodeError::new("delimited length exceeded"));
                         }
 
-                        if self.series.duplicate_labels {
-                            return Err(DecodeError::new(
-                                "Remote Write series has repeated label names",
-                            ));
-                        }
+                        self.series.finish_label_check()?;
                         if let Some(label) = self.series.labels.iter().find(|label| {
                             label.name == greptime_timestamp().as_bytes()
                                 || label.name == greptime_value().as_bytes()
@@ -888,6 +903,18 @@ mod tests {
                 label("host", ""),
                 label("host", "b"),
             ],
+            vec![
+                label("host", "a"),
+                label("__name__", "metric"),
+                label("zone", "east"),
+                label("host", ""),
+            ],
+            vec![
+                label("__schema__", "a"),
+                label("__name__", "metric"),
+                label("host", "b"),
+                label("__schema__", "c"),
+            ],
         ] {
             let request = WriteRequest {
                 timeseries: vec![TimeSeries {
@@ -914,6 +941,49 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn test_decode_accepts_ordered_and_unordered_labels_in_one_request() {
+        let series = |names: [&str; 3]| TimeSeries {
+            labels: names
+                .into_iter()
+                .map(|name| Label {
+                    name: name.to_string(),
+                    value: name.to_string(),
+                })
+                .collect(),
+            samples: vec![Sample::default()],
+            ..Default::default()
+        };
+        let request = WriteRequest {
+            timeseries: vec![
+                series(["zone", "__name__", "host"]),
+                series(["__name__", "host", "zone"]),
+                series(["__name__", "zone", "host"]),
+            ],
+            ..Default::default()
+        };
+        let mut decoder = PromWriteRequest::default();
+        decoder
+            .decode(
+                request.encode_to_vec(),
+                PromValidationMode::Strict,
+                false,
+                &mut PromSeriesProcessor::default_processor(),
+            )
+            .unwrap();
+        let rows = decoder
+            .as_row_insert_requests()
+            .all_req()
+            .next()
+            .unwrap()
+            .rows
+            .unwrap();
+        assert_eq!(rows.rows.len(), 3);
+        assert_eq!(rows.schema[2].column_name, "zone");
+        assert_eq!(rows.schema[3].column_name, "host");
+        assert!(rows.rows.iter().all(|row| row == &rows.rows[0]));
     }
 
     #[test]
