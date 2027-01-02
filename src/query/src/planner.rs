@@ -469,7 +469,7 @@ fn flow_union_name(
     classify: &impl Fn(&promql::native::plan::NativeNode) -> FlowName,
     match_without_name: bool,
 ) -> FlowName {
-    use promql::native::plan::{BoundVectorOp, NativeExpr};
+    use promql::native::plan::{BoundVectorOp, NativeExpr, NativeType};
     use promql::vector_match::{MatchingLabels, SetOp};
     use promql_parser::label::METRIC_NAME;
 
@@ -485,6 +485,25 @@ fn flow_union_name(
     } = &node.expr
     {
         return flow_union_name(input, classify, match_without_name);
+    }
+    // A non-bool scalar comparison only filters the vector's samples.
+    if let NativeExpr::Binary {
+        left,
+        right,
+        matching,
+    } = &node.expr
+        && matching.op.is_comparison()
+        && !matching.return_bool
+    {
+        match (&left.output, &right.output) {
+            (NativeType::Scalar(_), NativeType::Samples(_)) => {
+                return flow_union_name(right, classify, match_without_name);
+            }
+            (NativeType::Samples(_), NativeType::Scalar(_)) => {
+                return flow_union_name(left, classify, match_without_name);
+            }
+            _ => {}
+        }
     }
     let NativeExpr::Set { left, right, op } = &node.expr else {
         return classify(node);
@@ -6152,6 +6171,8 @@ mod tests {
             "count by (__name__) (some_metric or other_metric)",
             "sort(sum by (__name__) (some_metric or other_metric))",
             "sort(some_metric or on(__name__) other_metric)",
+            "(some_metric or on(__name__) other_metric) > 0",
+            "0 < sum by (__name__) (some_metric or other_metric)",
         ] {
             let stmt = flow_statement_as(query, Some("n"), &ctx);
             let err = planner.plan_relation(&stmt, ctx.clone()).await.unwrap_err();
@@ -6167,6 +6188,8 @@ mod tests {
             "some_metric or other_metric",
             "sort(some_metric or other_metric)",
             "topk(5, some_metric or other_metric)",
+            "(some_metric or other_metric) > 0",
+            "0 < (some_metric or other_metric)",
         ] {
             let stmt = flow_statement_as(query, Some("n"), &ctx);
             let plan = planner
