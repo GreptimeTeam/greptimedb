@@ -966,6 +966,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_write_sparse_batch_with_tag_columns_as_primary_key() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let handle = sst_file_handle(0, 1000);
+        let file_path = FixedPathProvider {
+            region_file_id: handle.file_id(),
+        };
+        let metadata = Arc::new(sst_region_metadata_with_encoding(
+            PrimaryKeyEncoding::Sparse,
+        ));
+        // A full read of a sparse SST decodes the tag columns in front of the
+        // sparse layout.
+        let sparse = new_record_batch_by_range_sparse(&["a", "d"], 0, 60, &metadata);
+        let full = to_flat_sst_arrow_schema(&metadata, &FlatSchemaOptions::default());
+        let tags = &full.fields()[..full.fields().len() - sparse.num_columns()];
+        let fields: Vec<_> = tags
+            .iter()
+            .map(|field| field.as_ref().clone().with_nullable(true))
+            .chain(
+                sparse
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|field| field.as_ref().clone()),
+            )
+            .collect();
+        let columns = tags
+            .iter()
+            .map(|field| datatypes::arrow::array::new_null_array(field.data_type(), 60))
+            .chain(sparse.columns().iter().cloned())
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::new(datatypes::arrow::datatypes::Schema::new(fields)),
+            columns,
+        )
+        .unwrap();
+
+        let mut metrics = Metrics::new(WriteType::Flush);
+        let mut writer = ParquetWriter::new_with_object_store(
+            object_store,
+            metadata,
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            file_path,
+            &mut metrics,
+        )
+        .await;
+        let info = writer
+            .write_all_flat_as_primary_key(
+                new_flat_source_from_record_batches(vec![batch]),
+                None,
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(60, info.num_rows);
+    }
+
+    #[tokio::test]
     async fn test_read_with_cache() {
         let mut env = TestEnv::new().await;
         let object_store = env.init_object_store_manager();
