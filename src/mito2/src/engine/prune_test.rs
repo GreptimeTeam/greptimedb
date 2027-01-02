@@ -475,3 +475,103 @@ async fn test_scan_filter_field_after_delete_with_format(flat_format: bool) {
         sort_batches_and_print(&batches, &["tag_0", "field_0", "ts"])
     );
 }
+
+/// With an append-mode region, a column projected only under an `=` filter is
+/// produced from the filter literal instead of being read. Values that compare
+/// equal but differ, like `-0.0` and `0.0`, must still be read.
+#[tokio::test]
+async fn test_equality_filtered_projection_keeps_stored_values() {
+    use api::v1::value::ValueData;
+    use datatypes::arrow::array::{AsArray, Float64Array};
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::ColumnSchema;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let mut request = CreateRequestBuilder::new()
+        .field_num(2)
+        .insert_option("append_mode", "true")
+        .build();
+    request.column_metadatas[1].column_schema =
+        ColumnSchema::new("field_0", ConcreteDataType::string_datatype(), true);
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let levels = [Some("ERROR"), Some("WARN"), Some("error"), None];
+    let floats = [-0.0, 0.0, 1.0];
+    let rows = (0..12)
+        .map(|i| api::v1::Row {
+            values: vec![
+                api::v1::Value {
+                    value_data: Some(ValueData::StringValue("t".to_string())),
+                },
+                api::v1::Value {
+                    value_data: levels[i % levels.len()]
+                        .map(|level| ValueData::StringValue(level.to_string())),
+                },
+                api::v1::Value {
+                    value_data: Some(ValueData::F64Value(floats[i % floats.len()])),
+                },
+                api::v1::Value {
+                    value_data: Some(ValueData::TimestampMillisecondValue(i as i64 * 1000)),
+                },
+            ],
+        })
+        .collect();
+    put_rows(&engine, region_id, Rows { schema, rows }).await;
+    flush_region(&engine, region_id, None).await;
+
+    let scan = async |column: usize, filter: Expr| {
+        let stream = engine
+            .scan_to_stream(
+                region_id,
+                ScanRequest {
+                    projection: Some(vec![column]),
+                    filters: vec![filter],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        RecordBatches::try_collect(stream).await.unwrap()
+    };
+
+    let batches = scan(1, col("field_0").eq(lit("ERROR"))).await;
+    let levels: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            let column = datatypes::arrow::compute::cast(
+                batch.column(0),
+                &datatypes::arrow::datatypes::DataType::Utf8,
+            )
+            .unwrap();
+            column
+                .as_string::<i32>()
+                .iter()
+                .map(|level| level.map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(levels, vec![Some("ERROR".to_string()); 3]);
+
+    let batches = scan(2, col("field_1").eq(lit(0.0_f64))).await;
+    let mut signs: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .iter()
+                .map(|value| value.unwrap().is_sign_negative())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    signs.sort();
+    assert_eq!(signs, [vec![false; 4], vec![true; 4]].concat());
+}
