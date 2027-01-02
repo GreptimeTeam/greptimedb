@@ -2101,27 +2101,30 @@ impl PromPlanner {
             };
             (partial_candidate, partial_on_regions)
         };
-        let placement =
-            if spans_regions && !partial_candidate && statement_kind == Some(FieldKind::Float) {
-                let allow_colocation = !cross_table && format == FusedOutputFormat::PlainRows;
-                let routes = self
-                    .resolve_selector_routes(
-                        &inputs,
-                        &routing_scan,
-                        allow_colocation,
-                        query_engine_state,
-                    )
-                    .await?;
-                // A merge inside the ranked prefix already fails isolated_candidate_ranking.
-                // A merge in another operand must not block this candidate.
-                let candidates = subquery_root.is_none();
-                // A route that proves nothing still leaves the subtrees that need no proof: a
-                // fold cut as a state boundary above the source that reconciles its series.
-                regional_placement(&tree, &routes, &runtime_source_tags, candidates)
-                    .context(DataFusionPlanningSnafu)?
-            } else {
-                None
-            };
+        let placement = if spans_regions
+            && !partial_candidate
+            && let Some(kind) = statement_kind
+        {
+            let allow_colocation = !cross_table && format == FusedOutputFormat::PlainRows;
+            let routes = self
+                .resolve_selector_routes(
+                    &inputs,
+                    &routing_scan,
+                    allow_colocation,
+                    query_engine_state,
+                )
+                .await?;
+            regional_placement(
+                &tree,
+                &routes,
+                kind,
+                &runtime_source_tags,
+                subquery_root.is_none(),
+            )
+            .context(DataFusionPlanningSnafu)?
+        } else {
+            None
+        };
         let narrow_partial_projection = partial_on_regions
             && single_bare_scan
             && statement_kind == Some(FieldKind::Float)
@@ -2458,8 +2461,7 @@ impl PromPlanner {
             let direct_scans = !placed_operands
                 && !any_split_series
                 && !(per_source_inputs
-                    && ((spans_regions && statement_kind == Some(FieldKind::Float))
-                        || any_partitioned));
+                    && ((spans_regions && statement_kind.is_some()) || any_partitioned));
             let segment_bare_scans = if direct_scans {
                 Some(bare_scans.as_slice())
             } else {
@@ -2518,7 +2520,7 @@ impl PromPlanner {
         if window_on_regions {
             let [child] = children.as_slice() else {
                 return Err(DataFusionError::Internal(
-                    "a regional window over one bare scan reads one child".to_string(),
+                    "a direct evaluated frame over one bare scan reads one child".to_string(),
                 ))
                 .context(DataFusionPlanningSnafu);
             };
@@ -5493,7 +5495,7 @@ mod tests {
                 named_bare_scan: true,
                 ..Default::default()
             }];
-            let placement = regional_placement(&tree, &routes, &[], true)
+            let placement = regional_placement(&tree, &routes, FieldKind::Float, &[], true)
                 .unwrap()
                 .unwrap_or_else(|| panic!("`{query}` has a proven instant prefix"));
             assert!(

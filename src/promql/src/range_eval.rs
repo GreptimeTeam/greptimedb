@@ -1586,6 +1586,8 @@ impl RangeEvaluator {
                 }
             }
         }
+        // Histogram indices stay stable until advance_histograms at the end of this call.
+        let mut previous_selection = None;
         let mut empty_tail = false;
         while state.cursor < points_read {
             let eval_ts = grid[state.cursor];
@@ -1684,13 +1686,18 @@ impl RangeEvaluator {
                             &mut self.batch_calls,
                         )?;
                     }
-                    evaluator.evaluate(eval_ts, eval_ts, state.cursor, &mut self.row)?;
-                    self.output.push_samples(state.cursor, &self.row)?;
+                    let selected =
+                        evaluator.evaluate(eval_ts, eval_ts, state.cursor, &mut self.row)?;
+                    let repeated = selected.is_some() && selected == previous_selection;
+                    self.output
+                        .push_selection(state.cursor, &self.row, false, repeated)?;
+                    previous_selection = selected;
                 }
                 Replay::Once => {
                     evaluator.evaluate(eval_ts, eval_ts, state.cursor, &mut self.row)?;
                     for index in 0..grid.len() {
-                        self.output.push_samples(index, &self.row)?;
+                        self.output
+                            .push_selection(index, &self.row, false, index != 0)?;
                     }
                 }
                 Replay::EveryPoint => {
@@ -1785,13 +1792,15 @@ struct RowEvaluator<'a> {
 impl RowEvaluator<'_> {
     /// Fills `row` with the result over each field's window ending at `window_end`, evaluated
     /// at `eval_ts`, the grid point `point` addressing the fold's per-point parameter.
+    /// Returns the selected source histogram index for single-field first/last windows.
     fn evaluate(
         &mut self,
         window_end: i64,
         eval_ts: i64,
         point: usize,
         row: &mut Vec<Option<GridSample>>,
-    ) -> Result<()> {
+    ) -> Result<Option<usize>> {
+        let mut selected = None;
         row.clear();
         // A smoothed window also reads the samples after its end.
         let window_end = window_end + self.modifier.map_or(0, RangeModifier::after_ms);
@@ -1827,8 +1836,18 @@ impl RowEvaluator<'_> {
                 )?,
                 _ => floats.and_then(|window| (self.kernel)(window).map(GridSample::Float)),
             });
+            if self.fields.len() == 1 && matches!(row.last(), Some(Some(GridSample::Histogram(_))))
+            {
+                selected = match self.function {
+                    Some(RangeFunction::LastOverTime) => {
+                        Some(field.histogram_head + histograms.len() - 1)
+                    }
+                    Some(RangeFunction::FirstOverTime) => Some(field.histogram_head),
+                    _ => None,
+                };
+            }
         }
-        Ok(())
+        Ok(selected)
     }
 }
 

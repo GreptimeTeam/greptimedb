@@ -300,25 +300,19 @@ impl GridSeriesBuilder {
         index: usize,
         values: &[Option<GridSample>],
     ) -> Result<()> {
-        self.push_owned(index, values, values.iter().all(Option::is_none))
+        self.push_selection(index, values, false, false)
     }
 
-    /// Like [`GridSeriesBuilder::push_samples`], keeping a row whose fields are all missing as a
-    /// row of nulls.
-    pub(crate) fn push_stored_row(
+    /// A repeated selection has the same source row and unchanged histogram starts.
+    /// Keep the grid point but share its histogram payload with the previous point.
+    pub(crate) fn push_selection(
         &mut self,
         index: usize,
         values: &[Option<GridSample>],
+        keep_empty: bool,
+        repeated: bool,
     ) -> Result<()> {
-        self.push_owned(index, values, false)
-    }
-
-    fn push_owned(
-        &mut self,
-        index: usize,
-        values: &[Option<GridSample>],
-        drop_row: bool,
-    ) -> Result<()> {
+        let drop_row = !keep_empty && values.iter().all(Option::is_none);
         if !self.start_row(index, values.len(), drop_row)? {
             return Ok(());
         }
@@ -326,7 +320,11 @@ impl GridSeriesBuilder {
             match value {
                 Some(GridSample::Histogram(h)) => {
                     let column = field.start_histogram();
-                    column.indices.push(Some(h.push_to(&mut column.batch)?));
+                    let id = match column.indices.last() {
+                        Some(Some(id)) if repeated => *id,
+                        _ => h.push_to(&mut column.batch)?,
+                    };
+                    column.indices.push(Some(id));
                 }
                 Some(GridSample::Float(value)) => field.push_float(Some(*value)),
                 None => field.push_float(None),
