@@ -1979,12 +1979,9 @@ impl PromPlanner {
                 .with_input_time_units(&input_time_units),
         )
         .context(DataFusionPlanningSnafu)?;
-        if let Some(reason) = Self::time_units_refusal(
-            &compiled.tree,
-            &source_kind,
-            sample_window.is_some(),
-            &input_time_units,
-        ) {
+        if let Some(reason) =
+            Self::time_units_refusal(&compiled.tree, sample_window.is_some(), &input_time_units)
+        {
             return Ok(declined(reason));
         }
 
@@ -3243,7 +3240,6 @@ impl PromPlanner {
     /// The refusal of a compiled tree whose input time units its evaluation cannot consume.
     fn time_units_refusal(
         tree: &NativeTree,
-        source_kind: &dyn Fn(usize) -> Option<FieldKind>,
         range_window: bool,
         input_time_units: &[RawTimeUnit],
     ) -> Option<&'static str> {
@@ -3258,26 +3254,6 @@ impl PromPlanner {
                         if !input.time_unit.is_whole_millis()))
         }) {
             return Some("experimental_range_modifier_over_a_sub_millisecond_time_index");
-        }
-        // A window retains a histogram sample with the window time it was read at, which only a raw
-        // input finer than a millisecond produces; `RangeEvaluator::ingest` has no such form.
-        if tree.root().any(&|node| {
-            matches!(
-                &node.expr,
-                NativeExpr::Window { input, .. } | NativeExpr::ParameterizedWindow { input, .. }
-                    if input
-                        .output
-                        .samples()
-                        .is_some_and(|schema| schema.eval_grid.is_none())
-                        && input.output_field_kind_by_source(source_kind)
-                            == Some(FieldKind::Histogram)
-                        && input
-                            .inputs()
-                            .into_iter()
-                            .any(|input| !input.time_unit.is_whole_millis())
-            )
-        }) {
-            return Some("histogram_over_a_sub_millisecond_time_index");
         }
         // A range selector root reads its window on a one-millisecond grid with no lookback, which
         // selects only the samples exactly on a grid point and would drop those between two.

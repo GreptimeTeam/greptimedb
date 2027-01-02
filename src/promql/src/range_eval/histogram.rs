@@ -16,6 +16,7 @@
 //! branches of Prometheus' range functions. Windows of floats alone never get here.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 
 use common_query::promql_annotations::PromqlAnnotationCollector;
 use datafusion::error::Result;
@@ -32,8 +33,14 @@ use crate::range_eval::{FloatWindow, RangeFunction, WindowKernel};
 /// Histogram samples of one window at their shifted timestamps, in time order.
 type Histograms = [(i64, FloatHistogram)];
 
+/// Orders a window's floats and histograms finer than the millisecond timeline: the absolute
+/// position of its first float, and per histogram its window time and the number of floats
+/// admitted before it (`base + timestamps.len()` at insertion).
+pub(super) type SampleOrder<'a> = (u64, &'a [(i64, u64)]);
+
 /// The window of one field at `eval_ts`, holding `histograms` (not empty) and `floats` when it
-/// has any float sample.
+/// has any float sample. `order` is present for raw input finer than a millisecond and aligned
+/// with `histograms`; without it, shifted timestamps order the two kinds.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate(
     function: RangeFunction,
@@ -44,8 +51,12 @@ pub(super) fn evaluate(
     offset_ms: i64,
     kernel: &mut WindowKernel,
     collector: Option<&PromqlAnnotationCollector>,
+    order: Option<SampleOrder<'_>>,
 ) -> Result<Option<GridSample>> {
     use RangeFunction::*;
+    if let Some((_, seen_floats)) = order {
+        debug_assert_eq!(seen_floats.len(), histograms.len());
+    }
     if floats.is_some()
         && !matches!(
             function,
@@ -123,13 +134,25 @@ pub(super) fn evaluate(
         }
         PresentOverTime => float(1.0),
         LastOverTime => match floats {
-            Some(window) if last_ts < window.timestamps.last().expect("not empty") => {
+            Some(window)
+                if float_order(
+                    order,
+                    window.timestamps[window.timestamps.len() - 1],
+                    window.timestamps.len() - 1,
+                    *last_ts,
+                    histograms.len() - 1,
+                ) == Ordering::Greater =>
+            {
                 float(window.values[window.values.len() - 1])
             }
             _ => Some(GridSample::Histogram(Box::new(last.clone()))),
         },
         FirstOverTime => match floats {
-            Some(window) if window.timestamps[0] < *first_ts => float(window.values[0]),
+            Some(window)
+                if float_order(order, window.timestamps[0], 0, *first_ts, 0) == Ordering::Less =>
+            {
+                float(window.values[0])
+            }
             _ => Some(GridSample::Histogram(Box::new(first.clone()))),
         },
         TsOfFirstOverTime => {
@@ -147,8 +170,8 @@ pub(super) fn evaluate(
             };
             float(seconds(ts))
         }
-        Resets => float(edges(floats, histograms, EdgeKind::Resets, offset_ms)? as f64),
-        Changes => float(edges(floats, histograms, EdgeKind::Changes, offset_ms)? as f64),
+        Resets => float(edges(floats, histograms, EdgeKind::Resets, offset_ms, order)? as f64),
+        Changes => float(edges(floats, histograms, EdgeKind::Changes, offset_ms, order)? as f64),
         SumOverTime | AvgOverTime if floats.is_none() => {
             let op = if function == SumOverTime {
                 HistogramAggregate::Sum
@@ -189,11 +212,12 @@ pub(super) fn evaluate(
         }
         Rate | Increase if floats.is_none() && histograms.len() == 1 => {
             let (first_ts, first) = &histograms[0];
-            let range_start = eval_ts - range_ms;
+            let range_start = i128::from(eval_ts) - i128::from(range_ms);
             if first.start_timestamp.is_some_and(|start| {
                 start != 0
                     && start.checked_add(offset_ms).is_some_and(|shifted_start| {
-                        range_start < shifted_start && shifted_start < *first_ts
+                        let shifted_start = i128::from(shifted_start);
+                        range_start < shifted_start && shifted_start < i128::from(*first_ts)
                     })
             }) {
                 record_histogram_flavor_warning(collector, function, histograms);
@@ -214,13 +238,15 @@ pub(super) fn evaluate(
             let is_counter = function != Delta;
             record_histogram_flavor_warning(collector, function, histograms);
             record_histogram_pair_annotations(collector, function, histograms);
-            let range_start = eval_ts - range_ms;
+            let range_start = i128::from(eval_ts) - i128::from(range_ms);
             let synthetic_zero = is_counter
                 .then_some(first.start_timestamp)
                 .flatten()
                 .and_then(|start| start.checked_add(offset_ms).map(|shifted| (start, shifted)))
                 .filter(|(start, shifted)| {
-                    *start != 0 && range_start < *shifted && *shifted < *first_ts
+                    *start != 0
+                        && range_start < i128::from(*shifted)
+                        && i128::from(*shifted) < i128::from(*first_ts)
                 })
                 .map(|(_, shifted)| shifted);
             let Some(mut result) = histogram_rate(histograms, is_counter, offset_ms)? else {
@@ -273,21 +299,39 @@ pub(super) fn evaluate(
             Some(GridSample::Histogram(Box::new(result)))
         }
         Irate | Idelta => {
-            let had_floats = floats.is_some();
-            record_mixed_last_two(collector, function, floats.as_ref(), histograms);
-            let tail_histograms = &histograms[histograms.len().saturating_sub(2)..];
-            if tail_histograms.len() == 2 {
-                record_histogram_flavor_warning(collector, function, tail_histograms);
-                if tail_histograms[1].0 > tail_histograms[0].0 {
-                    record_histogram_pair_annotations(collector, function, tail_histograms);
+            let Some((previous, last)) = last_two_samples(floats, histograms, order) else {
+                return Ok(None);
+            };
+            match (previous, last) {
+                ((_, Sample::Float(_)), (_, Sample::Float(_))) => {}
+                ((previous_ts, Sample::Histogram(_)), (last_ts, Sample::Histogram(_))) => {
+                    let tail_histograms = &histograms[histograms.len() - 2..];
+                    record_histogram_flavor_warning(collector, function, tail_histograms);
+                    if last_ts > previous_ts {
+                        record_histogram_pair_annotations(collector, function, tail_histograms);
+                    }
                 }
+                _ => record_warning(
+                    collector,
+                    format!(
+                        "{}: encountered a mix of float and native histogram samples in the last two points",
+                        function.name()
+                    ),
+                ),
             }
             let result = if function == Irate {
-                last_two::<true>(floats, histograms, offset_ms)?
+                last_two::<true>(previous, last, offset_ms)?
             } else {
-                last_two::<false>(floats, histograms, offset_ms)?
+                last_two::<false>(previous, last, offset_ms)?
             };
-            if result.is_none() && !had_floats && tail_histograms.len() == 2 {
+            if result.is_none()
+                && let (
+                    (previous_ts, Sample::Histogram(previous)),
+                    (last_ts, Sample::Histogram(last)),
+                ) = (previous, last)
+                && last_ts > previous_ts
+                && previous.uses_custom_buckets() != last.uses_custom_buckets()
+            {
                 record_warning(
                     collector,
                     format!(
@@ -381,61 +425,6 @@ fn record_histogram_pair_annotations(
     }
 }
 
-fn record_mixed_last_two(
-    collector: Option<&PromqlAnnotationCollector>,
-    function: RangeFunction,
-    floats: Option<&FloatWindow<'_>>,
-    histograms: &Histograms,
-) {
-    if collector.is_none() {
-        return;
-    }
-    let Some(floats) = floats else {
-        return;
-    };
-    let mut float_index = floats.values.len();
-    let mut histogram_index = histograms.len();
-    let mut last = None;
-    let mut previous = None;
-    for _ in 0..2 {
-        let sample = match (float_index.checked_sub(1), histogram_index.checked_sub(1)) {
-            (Some(fi), Some(hi)) if floats.timestamps[fi] >= histograms[hi].0 => {
-                float_index = fi;
-                Some(Sample::Float(floats.values[fi]))
-            }
-            (Some(_), Some(hi)) => {
-                histogram_index = hi;
-                Some(Sample::Histogram(&histograms[hi].1))
-            }
-            (Some(fi), None) => {
-                float_index = fi;
-                Some(Sample::Float(floats.values[fi]))
-            }
-            (None, Some(hi)) => {
-                histogram_index = hi;
-                Some(Sample::Histogram(&histograms[hi].1))
-            }
-            (None, None) => None,
-        };
-        let Some(sample) = sample else { break };
-        previous = last;
-        last = Some(sample);
-    }
-    if matches!(
-        (previous, last),
-        (Some(Sample::Float(_)), Some(Sample::Histogram(_)))
-            | (Some(Sample::Histogram(_)), Some(Sample::Float(_)))
-    ) {
-        record_warning(
-            collector,
-            format!(
-                "{}: encountered a mix of float and native histogram samples in the last two points",
-                function.name()
-            ),
-        );
-    }
-}
-
 /// One sample of a window, in the order Prometheus merges floats and histograms.
 #[derive(Clone, Copy)]
 enum Sample<'a> {
@@ -443,25 +432,66 @@ enum Sample<'a> {
     Histogram(&'a FloatHistogram),
 }
 
+/// Orders the float at `float_index` against the histogram at `histogram_index`.
+///
+/// With [`SampleOrder`], a float precedes a histogram when its absolute position is below the
+/// number of floats the histogram saw at insertion; equality is a float admitted after it. A
+/// tie can otherwise occur only on the millisecond path, which keeps the histogram first.
+fn float_order(
+    order: Option<SampleOrder<'_>>,
+    float_timestamp: i64,
+    float_index: usize,
+    histogram_timestamp: i64,
+    histogram_index: usize,
+) -> Ordering {
+    match order {
+        Some((first_float, histograms)) => {
+            if first_float + (float_index as u64) < histograms[histogram_index].1 {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        None => float_timestamp.cmp(&histogram_timestamp),
+    }
+}
+
 /// The samples of both kinds in time order.
 fn merged<'a>(
     floats: Option<FloatWindow<'a>>,
     histograms: &'a Histograms,
+    order: Option<SampleOrder<'a>>,
 ) -> impl Iterator<Item = (i64, Sample<'a>)> {
-    let mut floats = floats
-        .into_iter()
-        .flat_map(|window| window.timestamps.iter().zip(window.values))
-        .map(|(&ts, &value)| (ts, Sample::Float(value)))
-        .peekable();
-    let mut histograms = histograms
-        .iter()
-        .map(|(ts, h)| (*ts, Sample::Histogram(h)))
-        .peekable();
-    std::iter::from_fn(move || match (floats.peek(), histograms.peek()) {
-        (Some((float_ts, _)), Some((histogram_ts, _))) if float_ts < histogram_ts => floats.next(),
-        (_, Some(_)) => histograms.next(),
-        (Some(_), None) => floats.next(),
-        (None, None) => None,
+    let (float_timestamps, float_values): (&'a [i64], &'a [f64]) = match floats {
+        Some(window) => (window.timestamps, window.values),
+        None => (&[], &[]),
+    };
+    let mut float_index = 0;
+    let mut histogram_index = 0;
+    std::iter::from_fn(move || {
+        let float = float_timestamps
+            .get(float_index)
+            .map(|&timestamp| (timestamp, Sample::Float(float_values[float_index])));
+        let histogram = histograms
+            .get(histogram_index)
+            .map(|(timestamp, histogram)| (*timestamp, Sample::Histogram(histogram)));
+        let take_float = match (float, histogram) {
+            (Some((float_ts, _)), Some((histogram_ts, _))) => {
+                float_order(order, float_ts, float_index, histogram_ts, histogram_index)
+                    == Ordering::Less
+            }
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if take_float {
+            let float = float?;
+            float_index += 1;
+            Some(float)
+        } else {
+            let histogram = histogram?;
+            histogram_index += 1;
+            Some(histogram)
+        }
     })
 }
 
@@ -472,10 +502,11 @@ fn edges(
     histograms: &Histograms,
     kind: EdgeKind,
     offset_ms: i64,
+    order: Option<SampleOrder<'_>>,
 ) -> Result<u64> {
     let mut count = 0;
     let mut previous: Option<(i64, Sample<'_>)> = None;
-    for (timestamp, current) in merged(floats, histograms) {
+    for (timestamp, current) in merged(floats, histograms, order) {
         if let Some((previous_ts, previous)) = previous {
             count += match (previous, current) {
                 (Sample::Float(a), Sample::Float(b)) => count_edges(&[a, b], kind),
@@ -496,32 +527,54 @@ fn edges(
     Ok(count)
 }
 
+/// The last two samples of a window in order; `None` when it holds fewer than two. Only the last
+/// two floats and histograms are merged, with `order` adjusted to the sliced indices.
+fn last_two_samples<'a>(
+    floats: Option<FloatWindow<'a>>,
+    histograms: &'a Histograms,
+    order: Option<SampleOrder<'a>>,
+) -> Option<((i64, Sample<'a>), (i64, Sample<'a>))> {
+    let float_start = floats
+        .as_ref()
+        .map_or(0, |window| window.values.len().saturating_sub(2));
+    let histogram_start = histograms.len().saturating_sub(2);
+    let tail_floats: Option<FloatWindow<'a>> = floats.map(|window| FloatWindow {
+        timestamps: &window.timestamps[float_start..],
+        values: &window.values[float_start..],
+        ..window
+    });
+    let tail_histograms: &'a Histograms = &histograms[histogram_start..];
+    let tail_order: Option<SampleOrder<'a>> = order.map(|(first_float, seen_floats)| {
+        (
+            first_float + float_start as u64,
+            &seen_floats[histogram_start..],
+        )
+    });
+    let mut previous = None;
+    let mut last = None;
+    for sample in merged(tail_floats, tail_histograms, tail_order) {
+        previous = last;
+        last = Some(sample);
+    }
+    Some((previous?, last?))
+}
+
 /// Prometheus `instantValue` over the last two samples of either kind; a float and a histogram
 /// give nothing.
 fn last_two<const IS_RATE: bool>(
-    floats: Option<FloatWindow<'_>>,
-    histograms: &Histograms,
+    previous: (i64, Sample<'_>),
+    last: (i64, Sample<'_>),
     offset_ms: i64,
 ) -> Result<Option<GridSample>> {
-    let floats = floats.map(|window| {
-        let from = window.values.len().saturating_sub(2);
-        FloatWindow {
-            timestamps: &window.timestamps[from..],
-            values: &window.values[from..],
-            ..window
-        }
-    });
-    let histograms = &histograms[histograms.len().saturating_sub(2)..];
-    let tail: Vec<_> = merged(floats, histograms).collect();
-    let [.., (prev_ts, prev), (last_ts, last)] = tail[..] else {
-        return Ok(None);
-    };
-    Ok(match (prev, last) {
-        (Sample::Float(prev), Sample::Float(last)) => {
+    Ok(match (previous, last) {
+        ((prev_ts, Sample::Float(prev)), (last_ts, Sample::Float(last))) => {
             instant_delta::<IS_RATE>((prev_ts, prev), (last_ts, last)).map(GridSample::Float)
         }
-        (Sample::Histogram(prev), Sample::Histogram(last)) => {
+        ((prev_ts, Sample::Histogram(prev)), (last_ts, Sample::Histogram(last))) => {
             let interval = last_ts - prev_ts;
+            if interval == 0 {
+                return Ok(None);
+            }
             let mut result = last.clone();
             // On a reset (start timestamp included) `irate` takes the last histogram as is;
             // `idelta` is a plain difference.
@@ -591,4 +644,389 @@ fn histogram_rate(
     result.reset_hint = CounterResetHint::Gauge;
     result.compact();
     Ok(Some(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use datatypes::series::histogram::{BucketSideView, HistogramView};
+
+    use super::*;
+
+    const EVAL_TS: i64 = 3_000;
+    const RANGE_MS: i64 = 3_000;
+
+    fn histogram(schema: i32, count: f64, reset_hint: CounterResetHint) -> FloatHistogram {
+        let offsets = [0];
+        let lengths = [1];
+        let buckets = [count];
+        FloatHistogram::try_from_view(&HistogramView {
+            schema,
+            zero_threshold: 0.0,
+            zero_count: 0.0,
+            count,
+            sum: count,
+            reset_hint,
+            start_timestamp: None,
+            custom_values: &[],
+            positive: BucketSideView {
+                span_offsets: &offsets,
+                span_lengths: &lengths,
+                buckets: &buckets,
+            },
+            negative: BucketSideView {
+                span_offsets: &[],
+                span_lengths: &[],
+                buckets: &[],
+            },
+        })
+        .unwrap()
+    }
+
+    fn gauge_triple() -> [(i64, FloatHistogram); 3] {
+        [
+            (1_000, histogram(0, 1.0, CounterResetHint::Gauge)),
+            (2_000, histogram(0, 3.0, CounterResetHint::Gauge)),
+            (3_000, histogram(0, 7.0, CounterResetHint::Gauge)),
+        ]
+    }
+
+    fn evaluate_with_order(
+        function: RangeFunction,
+        floats: Option<FloatWindow<'_>>,
+        histograms: &[(i64, FloatHistogram)],
+        order: Option<SampleOrder<'_>>,
+    ) -> (Option<GridSample>, Vec<String>) {
+        let collector = PromqlAnnotationCollector::default();
+        let mut kernel: WindowKernel = Box::new(|_| None);
+        let result = evaluate(
+            function,
+            floats,
+            histograms,
+            EVAL_TS,
+            RANGE_MS,
+            0,
+            &mut kernel,
+            Some(&collector),
+            order,
+        )
+        .unwrap();
+        let mut warnings = Vec::new();
+        collector.append_to(&mut warnings, &mut Vec::new());
+        (result, warnings)
+    }
+
+    fn evaluate_pair(
+        function: RangeFunction,
+        prev_ts: i64,
+        last_ts: i64,
+        prev: FloatHistogram,
+        last: FloatHistogram,
+    ) -> (Option<GridSample>, Vec<String>) {
+        let histograms = [(prev_ts, prev), (last_ts, last)];
+        evaluate_with_order(function, None, &histograms, None)
+    }
+
+    fn float_window<'a>(timestamps: &'a [i64], values: &'a [f64]) -> FloatWindow<'a> {
+        FloatWindow {
+            timestamps,
+            values,
+            counter_resets: &[],
+            eval_ts: EVAL_TS,
+            range_ms: RANGE_MS,
+            parameter: None,
+        }
+    }
+
+    #[test]
+    fn irate_and_idelta_answer_nothing_for_same_millisecond_histograms() {
+        for (function, hint) in [
+            (RangeFunction::Irate, CounterResetHint::NotCounterReset),
+            (RangeFunction::Idelta, CounterResetHint::Gauge),
+        ] {
+            let (result, warnings) = evaluate_pair(
+                function,
+                1_000,
+                1_000,
+                histogram(0, 6.0, hint),
+                histogram(0, 7.0, hint),
+            );
+            assert!(
+                result.is_none(),
+                "{} answered on a zero interval",
+                function.name()
+            );
+            assert!(
+                warnings.is_empty(),
+                "{} on a zero interval annotated {warnings:?}",
+                function.name()
+            );
+        }
+    }
+
+    #[test]
+    fn irate_and_idelta_keep_their_ordinary_interval_answers() {
+        for (function, hint, expected) in [
+            (RangeFunction::Irate, CounterResetHint::NotCounterReset, 2.0),
+            (RangeFunction::Idelta, CounterResetHint::Gauge, 4.0),
+        ] {
+            let (result, warnings) = evaluate_pair(
+                function,
+                1_000,
+                3_000,
+                histogram(0, 3.0, hint),
+                histogram(0, 7.0, hint),
+            );
+            assert!(
+                warnings.is_empty(),
+                "{} on an ordinary interval annotated {warnings:?}",
+                function.name()
+            );
+            let Some(GridSample::Histogram(histogram)) = result else {
+                panic!("{} expected a histogram answer", function.name());
+            };
+            assert_eq!(histogram.count, expected, "{}", function.name());
+            assert_eq!(histogram.reset_hint, CounterResetHint::Gauge);
+        }
+    }
+
+    #[test]
+    fn incompatible_schemas_on_an_ordinary_interval_still_annotate() {
+        let (result, warnings) = evaluate_pair(
+            RangeFunction::Idelta,
+            1_000,
+            2_000,
+            histogram(0, 3.0, CounterResetHint::Gauge),
+            histogram(-53, 7.0, CounterResetHint::Gauge),
+        );
+        assert!(result.is_none());
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("incompatible schemas")),
+            "expected the schema warning, got {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn first_and_last_follow_float_positions_when_milliseconds_tie() {
+        let timestamps = [1_000];
+        let values = [1.5];
+        let histograms = [(1_000, histogram(0, 7.0, CounterResetHint::Gauge))];
+        let earlier_seen = [(1_000, 4)];
+        let float_earlier = Some((3, &earlier_seen[..]));
+        let first = evaluate_with_order(
+            RangeFunction::FirstOverTime,
+            Some(float_window(&timestamps, &values)),
+            &histograms,
+            float_earlier,
+        )
+        .0;
+        assert!(matches!(first, Some(GridSample::Float(value)) if value == 1.5));
+        let last = evaluate_with_order(
+            RangeFunction::LastOverTime,
+            Some(float_window(&timestamps, &values)),
+            &histograms,
+            float_earlier,
+        )
+        .0;
+        assert!(matches!(last, Some(GridSample::Histogram(histogram)) if histogram.count == 7.0));
+
+        let later_seen = [(1_000, 3)];
+        let float_later = Some((3, &later_seen[..]));
+        let first = evaluate_with_order(
+            RangeFunction::FirstOverTime,
+            Some(float_window(&timestamps, &values)),
+            &histograms,
+            float_later,
+        )
+        .0;
+        assert!(matches!(first, Some(GridSample::Histogram(histogram)) if histogram.count == 7.0));
+        let last = evaluate_with_order(
+            RangeFunction::LastOverTime,
+            Some(float_window(&timestamps, &values)),
+            &histograms,
+            float_later,
+        )
+        .0;
+        assert!(matches!(last, Some(GridSample::Float(value)) if value == 1.5));
+
+        for function in [RangeFunction::FirstOverTime, RangeFunction::LastOverTime] {
+            let sample = evaluate_with_order(
+                function,
+                Some(float_window(&timestamps, &values)),
+                &histograms,
+                None,
+            )
+            .0;
+            assert!(
+                matches!(sample, Some(GridSample::Histogram(histogram)) if histogram.count == 7.0)
+            );
+        }
+    }
+
+    #[test]
+    fn edges_follow_float_positions_when_milliseconds_tie() {
+        let histograms = [
+            (1_000, histogram(0, 1.0, CounterResetHint::NotCounterReset)),
+            (1_000, histogram(0, 1.0, CounterResetHint::NotCounterReset)),
+            (1_000, histogram(0, 2.0, CounterResetHint::NotCounterReset)),
+        ];
+        let timestamps = [1_000];
+        let values = [5.0];
+        // Float at 10: after the first histogram (saw 10), before the other two (saw 11).
+        let seen = [(1_000, 10), (1_000, 11), (1_000, 11)];
+        let order = Some((10, &seen[..]));
+        let changes = evaluate_with_order(
+            RangeFunction::Changes,
+            Some(float_window(&timestamps, &values)),
+            &histograms,
+            order,
+        )
+        .0;
+        assert!(matches!(changes, Some(GridSample::Float(value)) if value == 3.0));
+        let resets = evaluate_with_order(
+            RangeFunction::Resets,
+            Some(float_window(&timestamps, &values)),
+            &histograms,
+            order,
+        )
+        .0;
+        assert!(matches!(resets, Some(GridSample::Float(value)) if value == 2.0));
+
+        let changes = evaluate_with_order(
+            RangeFunction::Changes,
+            Some(float_window(&timestamps, &values)),
+            &histograms,
+            None,
+        )
+        .0;
+        assert!(matches!(changes, Some(GridSample::Float(value)) if value == 2.0));
+        let resets = evaluate_with_order(
+            RangeFunction::Resets,
+            Some(float_window(&timestamps, &values)),
+            &histograms,
+            None,
+        )
+        .0;
+        assert!(matches!(resets, Some(GridSample::Float(value)) if value == 1.0));
+    }
+
+    #[test]
+    fn last_two_adjusts_float_positions_when_slicing_the_tail() {
+        let histograms = gauge_triple();
+        let timestamps = [1_000, 2_000, 3_000];
+        let values = [1.0, 2.0, 3.0];
+        // Floats at positions 10..=12; the histograms saw 11, 12 and 13 floats.
+        let seen = [(1_000, 11), (2_000, 12), (3_000, 13)];
+        let order = Some((10, &seen[..]));
+        let (result, warnings) = evaluate_with_order(
+            RangeFunction::Idelta,
+            Some(float_window(&timestamps, &values)),
+            &histograms,
+            order,
+        );
+        assert!(result.is_none());
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("last two points")),
+            "expected the mixed-tail warning, got {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn last_two_adjusts_histogram_positions_when_slicing_the_tail() {
+        let histograms = gauge_triple();
+        let timestamps = [1_000, 2_000];
+        let values = [1.0, 2.0];
+        // Floats at 10 and 11; the histograms saw 10, 12 and 12 floats.
+        let seen = [(1_000, 10), (2_000, 12), (3_000, 12)];
+        let order = Some((10, &seen[..]));
+        let (result, warnings) = evaluate_with_order(
+            RangeFunction::Idelta,
+            Some(float_window(&timestamps, &values)),
+            &histograms,
+            order,
+        );
+        assert!(
+            warnings.is_empty(),
+            "a histogram tail with gauge hints annotated {warnings:?}"
+        );
+        let Some(GridSample::Histogram(histogram)) = result else {
+            panic!("expected the last two histograms to answer");
+        };
+        assert_eq!(histogram.count, 4.0);
+    }
+
+    #[test]
+    fn annotations_read_the_actual_last_two_floats_not_histogram_hints() {
+        let histograms = [
+            (1_000, histogram(0, 3.0, CounterResetHint::Gauge)),
+            (1_001, histogram(0, 7.0, CounterResetHint::Gauge)),
+        ];
+        let timestamps = [2_000, 3_000];
+        let values = [1.0, 2.0];
+        // Floats at 10 and 11 are after both histograms, which saw 10 floats.
+        let seen = [(1_000, 10), (1_001, 10)];
+        let order = Some((10, &seen[..]));
+        let (result, warnings) = evaluate_with_order(
+            RangeFunction::Irate,
+            Some(float_window(&timestamps, &values)),
+            &histograms,
+            order,
+        );
+        assert!(
+            warnings.is_empty(),
+            "a float tail annotated from histogram hints: {warnings:?}"
+        );
+        assert!(matches!(result, Some(GridSample::Float(value)) if value == 1.0));
+    }
+
+    #[test]
+    fn annotations_warn_only_about_a_mixed_last_two() {
+        let histograms = [
+            (1_000, histogram(0, 3.0, CounterResetHint::Gauge)),
+            (3_000, histogram(0, 7.0, CounterResetHint::Gauge)),
+        ];
+        let timestamps = [2_000];
+        let values = [1.0];
+        // The float at 10 lies after the first histogram (saw 10) and before the second (saw 11).
+        let seen = [(1_000, 10), (3_000, 11)];
+        let order = Some((10, &seen[..]));
+        let (result, warnings) = evaluate_with_order(
+            RangeFunction::Irate,
+            Some(float_window(&timestamps, &values)),
+            &histograms,
+            order,
+        );
+        assert!(result.is_none());
+        assert_eq!(warnings.len(), 1, "unexpected annotations: {warnings:?}");
+        assert!(warnings[0].contains("last two points"));
+    }
+
+    #[test]
+    fn incompatible_schemas_annotate_when_the_last_two_are_histograms_in_a_mixed_window() {
+        let histograms = [
+            (2_000, histogram(0, 3.0, CounterResetHint::Gauge)),
+            (3_000, histogram(-53, 7.0, CounterResetHint::Gauge)),
+        ];
+        let timestamps = [1_000];
+        let values = [1.0];
+        // The float at 10 precedes both histograms, which saw 11 floats.
+        let seen = [(2_000, 11), (3_000, 11)];
+        let order = Some((10, &seen[..]));
+        let (result, warnings) = evaluate_with_order(
+            RangeFunction::Idelta,
+            Some(float_window(&timestamps, &values)),
+            &histograms,
+            order,
+        );
+        assert!(result.is_none());
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("incompatible schemas")),
+            "expected the schema warning, got {warnings:?}"
+        );
+    }
 }
