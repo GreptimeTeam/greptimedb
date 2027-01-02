@@ -99,8 +99,9 @@ use crate::sst::parquet::reader::MetadataCacheMetrics;
 use file_cache::IndexKey;
 pub use file_cache::{FileType, IndexKey as FileCacheKey};
 pub use local::{
-    LocalFileCache, LocalFileCacheObserver, LocalFileCacheOptions, LocalFileError, LocalFileReader,
-    LocalFileUsage, LocalFileWriter,
+    LocalFileCache, LocalFileCacheObserver, LocalFileCacheOptions, LocalFileError,
+    LocalFileEviction, LocalFileEvictionCause, LocalFileReader, LocalFileStats, LocalFileUsage,
+    LocalFileWriter,
 };
 
 /// Finds a typed shared error through the range-reader I/O wrappers.

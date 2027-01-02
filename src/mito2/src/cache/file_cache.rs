@@ -228,14 +228,14 @@ impl FileCacheInner {
     }
 
     /// Recovers the index from local store.
-    async fn recover(&self, modified_before: Option<SystemTime>) -> Result<()> {
+    async fn recover(&self, modified_before: Option<SystemTime>) -> Result<RecoverSummary> {
         let now = Instant::now();
         let mut lister = self
             .local_store
             .lister_with(FILE_DIR)
             .await
             .context(OpenDalSnafu)?;
-        let (mut total_size, mut total_keys) = (0u128, 0);
+        let mut summary = RecoverSummary::default();
         while let Some(entry) = lister.try_next().await.context(OpenDalSnafu)? {
             if !entry.metadata().is_file() {
                 continue;
@@ -299,25 +299,38 @@ impl FileCacheInner {
                     self.ledger.as_ref(),
                 )
                 .await;
-            total_size += u128::from(file_size);
-            total_keys += 1;
+            summary.record(key.file_type, file_size);
         }
 
         let parquet_index = &self.parquet_index.cache;
         let puffin_index = &self.puffin_index.cache;
         parquet_index.run_pending_tasks().await;
         puffin_index.run_pending_tasks().await;
-        info!(
-            "Recovered file cache, num_keys: {}, num_bytes: {}, parquet(count: {}, weight: {}), puffin(count: {}, weight: {}), cost: {:?}",
-            total_keys,
-            total_size,
-            parquet_index.entry_count(),
-            parquet_index.weighted_size(),
-            puffin_index.entry_count(),
-            puffin_index.weighted_size(),
-            now.elapsed()
-        );
-        Ok(())
+        if self.data_only {
+            info!(
+                "Recovered data-only file cache, num_keys: {}, num_bytes: {}, parquet: {}, samples: {}, series: {}, index(count: {}, weight: {}), cost: {:?}",
+                summary.total_keys(),
+                summary.total_bytes(),
+                summary.parquet_files,
+                summary.samples_files,
+                summary.series_files,
+                parquet_index.entry_count(),
+                parquet_index.weighted_size(),
+                now.elapsed()
+            );
+        } else {
+            info!(
+                "Recovered file cache, num_keys: {}, num_bytes: {}, parquet(count: {}, weight: {}), puffin(count: {}, weight: {}), cost: {:?}",
+                summary.total_keys(),
+                summary.total_bytes(),
+                parquet_index.entry_count(),
+                parquet_index.weighted_size(),
+                puffin_index.entry_count(),
+                puffin_index.weighted_size(),
+                now.elapsed()
+            );
+        }
+        Ok(summary)
     }
 
     /// Downloads a file without cleaning up on error.
@@ -514,6 +527,53 @@ impl FileCacheInner {
     }
 }
 
+/// Recovered file counts and byte totals by file type.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecoverSummary {
+    pub(crate) parquet_files: u64,
+    pub(crate) parquet_bytes: u64,
+    pub(crate) samples_files: u64,
+    pub(crate) samples_bytes: u64,
+    pub(crate) series_files: u64,
+    pub(crate) series_bytes: u64,
+    pub(crate) puffin_files: u64,
+    pub(crate) puffin_bytes: u64,
+}
+
+impl RecoverSummary {
+    fn record(&mut self, file_type: FileType, size: u64) {
+        match file_type {
+            FileType::Parquet => {
+                self.parquet_files += 1;
+                self.parquet_bytes = self.parquet_bytes.saturating_add(size);
+            }
+            FileType::Samples(_) => {
+                self.samples_files += 1;
+                self.samples_bytes = self.samples_bytes.saturating_add(size);
+            }
+            FileType::Series(_) => {
+                self.series_files += 1;
+                self.series_bytes = self.series_bytes.saturating_add(size);
+            }
+            FileType::Puffin(_) => {
+                self.puffin_files += 1;
+                self.puffin_bytes = self.puffin_bytes.saturating_add(size);
+            }
+        }
+    }
+
+    fn total_keys(&self) -> u64 {
+        self.parquet_files + self.samples_files + self.series_files + self.puffin_files
+    }
+
+    fn total_bytes(&self) -> u128 {
+        u128::from(self.parquet_bytes)
+            + u128::from(self.samples_bytes)
+            + u128::from(self.series_bytes)
+            + u128::from(self.puffin_bytes)
+    }
+}
+
 /// Lifecycle and accounting operations the shared index needs from a cache that owns its
 /// directory.
 ///
@@ -527,6 +587,9 @@ pub(crate) trait FileCacheLedger: std::fmt::Debug + Send + Sync {
 
     /// Whether `generation` still owns the name of `key`.
     fn owns(&self, key: IndexKey, generation: Option<u64>) -> bool;
+
+    /// Reports that the index evicted `generation` of `key` for `cause`, before file deletion.
+    fn evicted(&self, _key: IndexKey, _generation: Option<u64>, _cause: RemovalCause) {}
 
     /// Removes the file of one generation, keeping the directory until the removal ends.
     async fn remove_file(
@@ -790,10 +853,11 @@ impl FileCache {
                     }
                     // A stale entry can outlive its file: the name already belongs to a newer
                     // generation, whose own charge and deletion cover that path.
-                    if let Some(ledger) = ledger.as_deref()
-                        && !ledger.owns(*key, value.generation)
-                    {
-                        return;
+                    if let Some(ledger) = ledger.as_deref() {
+                        if !ledger.owns(*key, value.generation) {
+                            return;
+                        }
+                        ledger.evicted(*key, value.generation, cause);
                     }
                     delete_cached_file(&store, *key, value, ledger.as_ref()).await;
                 }
@@ -849,7 +913,7 @@ impl FileCache {
     /// Recovers the index from the local files and reports a failed scan.
     ///
     /// The caller gets an error instead of an open cache that misses files it should serve.
-    pub(crate) async fn recover_files(&self) -> Result<()> {
+    pub(crate) async fn recover_files(&self) -> Result<RecoverSummary> {
         self.inner.recover(None).await
     }
 

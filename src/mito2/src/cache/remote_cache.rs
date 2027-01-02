@@ -21,6 +21,7 @@
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::Bytes;
 use common_error::ext::BoxedError;
@@ -30,6 +31,10 @@ use store_api::storage::RegionId;
 
 use crate::cache::columnar::SliceKind;
 pub use crate::cache::window::route_window_start;
+use crate::metrics::{
+    REMOTE_CACHE_READ_BYTES_TOTAL, REMOTE_CACHE_READ_DURATION_SECONDS,
+    REMOTE_CACHE_READ_SLICES_TOTAL,
+};
 use crate::sst::file::FileMeta;
 
 /// Kind of the physical object a [CacheObject] describes.
@@ -46,6 +51,19 @@ pub enum ObjectKind {
     NarthexSamples,
     /// One Narthex series-index part.
     NarthexSeriesIndex,
+}
+
+impl ObjectKind {
+    /// Returns the bounded Prometheus label for this object kind.
+    pub(crate) fn as_metric_label(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unknown",
+            Self::Parquet => "parquet",
+            Self::Puffin => "puffin",
+            Self::NarthexSamples => "narthex_samples",
+            Self::NarthexSeriesIndex => "narthex_series_index",
+        }
+    }
 }
 
 /// An immutable physical object stored in an object store.
@@ -159,6 +177,10 @@ pub trait RemoteCache: Send + Sync + 'static {
     /// an observer that no stream of this object can publish anymore.
     #[cfg(test)]
     fn note_write_stream_closed(&self, _object: &CacheObject<'_>) {}
+
+    /// Notes the single terminal engine-side outcome recorded for a bypass stream.
+    #[cfg(test)]
+    fn note_bypass_outcome(&self, _object_kind: &'static str, _outcome: &'static str) {}
 }
 
 /// Shared handle of a [RemoteCache].
@@ -389,19 +411,66 @@ pub(crate) async fn read_slices(
         return slots;
     }
 
+    let object_kind = object.object_kind.as_metric_label();
+    let started = Instant::now();
     let results = cache.get_batch(&object.object(), &slices, &[]).await;
+    REMOTE_CACHE_READ_DURATION_SECONDS
+        .with_label_values(&[object_kind])
+        .observe(started.elapsed().as_secs_f64());
+
     if results.len() != slices.len() {
         // The whole batch is untrustworthy once the positions are lost.
+        for index in pending {
+            let (kind, range) = &pieces[index];
+            let slice_kind = slice_kind_label(*kind);
+            REMOTE_CACHE_READ_SLICES_TOTAL
+                .with_label_values(&[object_kind, slice_kind, "batch_size_mismatch"])
+                .inc();
+            REMOTE_CACHE_READ_BYTES_TOTAL
+                .with_label_values(&[object_kind, slice_kind, "miss"])
+                .inc_by(range.end - range.start);
+        }
         return slots;
     }
     for (index, value) in pending.into_iter().zip(results) {
-        let (_, range) = &pieces[index];
-        let Some(bytes) = value else { continue };
-        if bytes.len() as u64 == range.end - range.start {
+        let (kind, range) = &pieces[index];
+        let slice_kind = slice_kind_label(*kind);
+        let expected_len = range.end - range.start;
+        let Some(bytes) = value else {
+            REMOTE_CACHE_READ_SLICES_TOTAL
+                .with_label_values(&[object_kind, slice_kind, "miss"])
+                .inc();
+            REMOTE_CACHE_READ_BYTES_TOTAL
+                .with_label_values(&[object_kind, slice_kind, "miss"])
+                .inc_by(expected_len);
+            continue;
+        };
+        if bytes.len() as u64 == expected_len {
+            REMOTE_CACHE_READ_SLICES_TOTAL
+                .with_label_values(&[object_kind, slice_kind, "hit"])
+                .inc();
+            REMOTE_CACHE_READ_BYTES_TOTAL
+                .with_label_values(&[object_kind, slice_kind, "hit"])
+                .inc_by(expected_len);
             slots[index] = Some(bytes);
+        } else {
+            REMOTE_CACHE_READ_SLICES_TOTAL
+                .with_label_values(&[object_kind, slice_kind, "length_mismatch"])
+                .inc();
+            REMOTE_CACHE_READ_BYTES_TOTAL
+                .with_label_values(&[object_kind, slice_kind, "miss"])
+                .inc_by(expected_len);
         }
     }
     slots
+}
+
+fn slice_kind_label(kind: SliceKind) -> &'static str {
+    match kind {
+        SliceKind::Metadata => "metadata",
+        SliceKind::Index => "index",
+        SliceKind::Data => "data",
+    }
 }
 
 /// Describes one classified range as a cache slice.
@@ -590,5 +659,56 @@ mod tests {
 
         let slots = read_data_ranges(&cache, &object, std::slice::from_ref(&(0..2))).await;
         assert!(slots[0].is_none(), "a short answer must not be used");
+    }
+
+    #[tokio::test]
+    async fn test_read_slices_records_hit_miss_and_bytes_metrics() {
+        let memory = Arc::new(InMemoryRemoteCache::default());
+        let object = test_remote_object("metrics-p", 12);
+        memory.insert(&object, Bytes::from_static(b"abcdefghijkl"));
+        let cache: RemoteCacheRef = memory.clone();
+
+        let hit_slices_before = REMOTE_CACHE_READ_SLICES_TOTAL
+            .with_label_values(&["parquet", "data", "hit"])
+            .get();
+        let miss_slices_before = REMOTE_CACHE_READ_SLICES_TOTAL
+            .with_label_values(&["parquet", "metadata", "miss"])
+            .get();
+        let hit_bytes_before = REMOTE_CACHE_READ_BYTES_TOTAL
+            .with_label_values(&["parquet", "data", "hit"])
+            .get();
+        let miss_bytes_before = REMOTE_CACHE_READ_BYTES_TOTAL
+            .with_label_values(&["parquet", "metadata", "miss"])
+            .get();
+
+        let pieces = [(SliceKind::Data, 0..4), (SliceKind::Metadata, 4..20)];
+        let slots = read_slices(&cache, &object, &pieces).await;
+        assert_eq!(slots[0].as_deref(), Some(&b"abcd"[..]));
+        assert!(slots[1].is_none());
+
+        assert!(
+            REMOTE_CACHE_READ_SLICES_TOTAL
+                .with_label_values(&["parquet", "data", "hit"])
+                .get()
+                > hit_slices_before
+        );
+        assert!(
+            REMOTE_CACHE_READ_SLICES_TOTAL
+                .with_label_values(&["parquet", "metadata", "miss"])
+                .get()
+                > miss_slices_before
+        );
+        assert!(
+            REMOTE_CACHE_READ_BYTES_TOTAL
+                .with_label_values(&["parquet", "data", "hit"])
+                .get()
+                >= hit_bytes_before + 4
+        );
+        assert!(
+            REMOTE_CACHE_READ_BYTES_TOTAL
+                .with_label_values(&["parquet", "metadata", "miss"])
+                .get()
+                >= miss_bytes_before + 16
+        );
     }
 }

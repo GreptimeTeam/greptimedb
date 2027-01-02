@@ -52,6 +52,8 @@ pub(crate) struct NarthexPartWriteThrough<'a> {
     pub(crate) ctx: &'a RemoteWriteContext,
     /// Inclusive upper bound of the file's time range.
     pub(crate) file_time_end: Timestamp,
+    /// Optional cancellation signal of the owning flush task.
+    pub(crate) cancellation: Option<&'a tokio_util::sync::CancellationToken>,
 }
 
 impl NarthexBulkPart {
@@ -146,8 +148,14 @@ impl NarthexBulkPart {
             // resident bytes and no `Finish` precedes the accepted write.
             #[cfg(feature = "enterprise")]
             let bypass = remote_write.and_then(|write| {
-                RemoteSstBypass::open_resident_samples(write.ctx, path.clone(), region_id, bytes)
-                    .map(|stream| (stream, write.file_time_end))
+                RemoteSstBypass::open_resident_samples_with_cancellation(
+                    write.ctx,
+                    path.clone(),
+                    region_id,
+                    bytes,
+                    write.cancellation.cloned(),
+                )
+                .map(|stream| (stream, write.file_time_end))
             });
             if let Some(cache) = cache {
                 let key = IndexKey::new(region_id, self.file_id(), FileType::Samples(part));
@@ -182,8 +190,15 @@ impl NarthexBulkPart {
             }
             #[cfg(feature = "enterprise")]
             if let Some((bypass, file_time_end)) = bypass {
-                // The store holds the complete part, so the copy may be published.
-                bypass.finish(bytes.len() as u64, file_time_end);
+                if remote_write
+                    .and_then(|write| write.cancellation)
+                    .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+                {
+                    bypass.cancel();
+                } else {
+                    // The store holds the complete part, so the copy may be published.
+                    bypass.finish(bytes.len() as u64, file_time_end);
+                }
             }
         }
         Ok(())

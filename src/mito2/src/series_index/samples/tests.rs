@@ -284,6 +284,8 @@ async fn bulk_series_rewrites_a_mixed_part() {
         SeriesSelection::new(filter),
         #[cfg(feature = "enterprise")]
         None,
+        #[cfg(feature = "enterprise")]
+        None,
     )
     .await
     .unwrap();
@@ -366,6 +368,7 @@ async fn bulk_upload_rejects_a_short_staged_part() {
             Some(bulk::NarthexPartWriteThrough {
                 ctx: &ctx,
                 file_time_end: end,
+                cancellation: None,
             }),
         )
         .await
@@ -401,6 +404,63 @@ async fn bulk_upload_rejects_a_short_staged_part() {
         !local.exists(&cache_path).await.unwrap(),
         "the known-bad staged copy is gone"
     );
+}
+
+/// A cancelled resident upload still reaches the store, but its shared copy ends without a
+/// `Finish`, so the cache never publishes the part.
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn bulk_upload_cancels_its_resident_cache_copy() {
+    use crate::cache::remote_cache::RemoteWriteContext;
+    use crate::cache::test_util::{InMemoryRemoteCache, finished_size};
+    use tokio_util::sync::CancellationToken;
+
+    let metadata = metadata();
+    let rows = [(1, 1, 1_000, 1, 1, Some(1))];
+    let mut writer = writer::SamplesWriter::memory(metadata.clone(), Default::default()).unwrap();
+    writer.push_memory(&batch(&metadata, &rows, true)).unwrap();
+    let part = writer.finish_memory().unwrap();
+    assert_eq!(1, part.parts().len());
+
+    let end = common_time::Timestamp::new_millisecond(59_999);
+    let memory = Arc::new(InMemoryRemoteCache::default());
+    let cancellation = CancellationToken::new();
+    // The stream is cancelled as soon as it opens, so the upload below finishes the part in
+    // the store and then finds its copy already cancelled.
+    memory.cancel_when_a_stream_opens(cancellation.clone());
+    let ctx = RemoteWriteContext::for_narthex_at(memory.clone(), None, metadata.region_id, 60, end)
+        .unwrap();
+    let remote = store();
+    let prefix = location::narthex_samples_dir(REGION_DIR, part.file_id());
+
+    // Awaiting the upload directly guarantees the post-upload check runs.
+    part.upload(
+        &remote,
+        &prefix,
+        metadata.region_id,
+        None,
+        false,
+        Some(bulk::NarthexPartWriteThrough {
+            ctx: &ctx,
+            file_time_end: end,
+            cancellation: Some(&cancellation),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let path = location::narthex_part_path(&prefix, 0, "samples");
+    // The store accepted the part even though its shared copy was cancelled.
+    assert!(remote.exists(&path).await.unwrap());
+    assert_eq!(memory.opened_streams(), 1);
+    memory.assert_nothing_published().await;
+    assert_eq!(
+        memory.take_bypass_outcomes(),
+        vec![("narthex_samples", "cancelled")]
+    );
+    for stream in memory.streams() {
+        assert_eq!(finished_size(&stream), None);
+    }
 }
 
 #[test]

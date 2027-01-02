@@ -429,15 +429,21 @@ impl WriteCache {
             // Mirror the existing upload stream under its authoritative name, one
             // rolled SST at a time. A local close alone never publishes a copy.
             #[cfg(feature = "enterprise")]
+            let bypass_cancellation = context
+                .remote_write_cancellation
+                .clone()
+                .or_else(|| context.cancellation.clone());
+            #[cfg(feature = "enterprise")]
             let bypass = context
                 .remote_write
                 .as_ref()
                 .filter(|ctx| ctx.matches_window(sst.time_range.1))
                 .map(|ctx| {
-                    crate::cache::remote_write::RemoteSstBypass::open(
+                    crate::cache::remote_write::RemoteSstBypass::open_with_cancellation(
                         ctx,
                         parquet_path.clone(),
                         region_id,
+                        bypass_cancellation.clone(),
                     )
                 });
             let start = Instant::now();
@@ -457,17 +463,27 @@ impl WriteCache {
                 )
                 .await
             {
+                #[cfg(feature = "enterprise")]
+                if let Some(bypass) = bypass {
+                    if matches!(e, crate::error::Error::SstWriteCancelled { .. }) {
+                        bypass.cancel();
+                    } else {
+                        bypass.abandon();
+                    }
+                }
                 err = Some(e);
                 break;
             }
             #[cfg(feature = "enterprise")]
-            if let Some(bypass) = bypass
-                && !context
-                    .cancellation
+            if let Some(bypass) = bypass {
+                if bypass_cancellation
                     .as_ref()
                     .is_some_and(CancellationToken::is_cancelled)
-            {
-                bypass.finish(sst.file_size, sst.time_range.1);
+                {
+                    bypass.cancel();
+                } else {
+                    bypass.finish(sst.file_size, sst.time_range.1);
+                }
             }
             metrics.upload_parquet += start.elapsed();
             upload_tracker.push_uploaded_file(parquet_path);

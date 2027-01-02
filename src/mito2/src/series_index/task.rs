@@ -2349,7 +2349,13 @@ async fn run_local(
             drop(dispatch_permit);
             return AttemptOutcome::Skipped(CompactionCancelledSnafu.build());
         }
-        result = merge_local_series(&resources, &attempt, id) => result,
+        result = merge_local_series(
+            &resources,
+            &attempt,
+            id,
+            #[cfg(feature = "enterprise")]
+            cancellation.clone(),
+        ) => result,
     };
     drop(local_permit);
     // The slot is free from here on, but this driver still has to publish. Parked work must
@@ -2400,6 +2406,7 @@ async fn merge_local_series(
     resources: &SeriesTaskResources,
     attempt: &MergeAttempt,
     id: RegionFileId,
+    #[cfg(feature = "enterprise")] cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<Vec<FileMeta>> {
     let layer = &attempt.region.access_layer;
     // A shared local cache belongs to the worker, not to a region, so this merge adds the
@@ -2437,6 +2444,8 @@ async fn merge_local_series(
         attempt.scope.as_ref(),
         #[cfg(feature = "enterprise")]
         remote_write,
+        #[cfg(feature = "enterprise")]
+        Some(cancellation),
     )
     .await;
     let mut additions = Vec::new();

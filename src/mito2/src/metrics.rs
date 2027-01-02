@@ -541,6 +541,183 @@ lazy_static! {
         "mito cache eviction",
         &[TYPE_LABEL, CACHE_EVICTION_CAUSE]
     ).unwrap();
+
+    /// Local file cache bytes by accounting state (`capacity`, `occupied`, `indexed`, `pinned_evicted`).
+    pub static ref LOCAL_FILE_CACHE_BYTES: common_cache::metrics::CacheSizeMetrics = {
+        let metrics = common_cache::metrics::CacheSizeMetrics::new(
+            prometheus::Opts::new(
+                "greptime_mito_local_file_cache_bytes",
+                "Local file cache byte accounting by state",
+            ),
+            &["state"],
+        )
+        .unwrap();
+        prometheus::register(Box::new(metrics.clone())).unwrap();
+        metrics
+    };
+    /// Local file cache file and concurrency counts by state
+    /// (`occupied`, `indexed`, `pinned_evicted`, `pending_unlink`, `active_readers`, `active_writers`).
+    pub static ref LOCAL_FILE_CACHE_FILES: common_cache::metrics::CacheSizeMetrics = {
+        let metrics = common_cache::metrics::CacheSizeMetrics::new(
+            prometheus::Opts::new(
+                "greptime_mito_local_file_cache_files",
+                "Local file cache file and active reader/writer counts by state",
+            ),
+            &["state"],
+        )
+        .unwrap();
+        prometheus::register(Box::new(metrics.clone())).unwrap();
+        metrics
+    };
+    /// Duration of local file cache startup recovery.
+    pub static ref LOCAL_FILE_CACHE_RECOVERY_DURATION_SECONDS: Histogram = register_histogram!(
+        "greptime_mito_local_file_cache_recovery_duration_seconds",
+        "Elapsed time spent recovering a local file cache on startup",
+        vec![0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0],
+    )
+    .unwrap();
+    /// Number of files recovered into the local file cache on startup, by file type.
+    pub static ref LOCAL_FILE_CACHE_RECOVERED_FILES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_local_file_cache_recovered_files_total",
+        "Number of cached files recovered on local file cache startup",
+        &[FILE_TYPE_LABEL],
+    )
+    .unwrap();
+    /// Bytes recovered into the local file cache on startup, by file type.
+    pub static ref LOCAL_FILE_CACHE_RECOVERED_BYTES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_local_file_cache_recovered_bytes_total",
+        "Bytes recovered on local file cache startup",
+        &[FILE_TYPE_LABEL],
+    )
+    .unwrap();
+    /// Abandoned staging files removed during local file cache startup.
+    pub static ref LOCAL_FILE_CACHE_CLEANED_STAGED_FILES_TOTAL: IntCounter = register_int_counter!(
+        "greptime_mito_local_file_cache_cleaned_staged_files_total",
+        "Abandoned staging files removed on local file cache startup",
+    )
+    .unwrap();
+    /// Local file cache lookup outcomes by file type (`hit`, `miss`, `invalidated`).
+    pub static ref LOCAL_FILE_CACHE_LOOKUPS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_local_file_cache_lookups_total",
+        "Local file cache open lookup outcomes",
+        &[FILE_TYPE_LABEL, "result"],
+    )
+    .unwrap();
+    /// Local file cache evictions by file type and cause (`capacity`, `expired`, `explicit`).
+    pub static ref LOCAL_FILE_CACHE_EVICTIONS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_local_file_cache_evictions_total",
+        "Files evicted from the local file cache index",
+        &[FILE_TYPE_LABEL, CACHE_EVICTION_CAUSE],
+    )
+    .unwrap();
+    /// Bytes evicted from the local file cache index by file type and cause.
+    pub static ref LOCAL_FILE_CACHE_EVICTED_BYTES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_local_file_cache_evicted_bytes_total",
+        "Bytes evicted from the local file cache index",
+        &[FILE_TYPE_LABEL, CACHE_EVICTION_CAUSE],
+    )
+    .unwrap();
+    /// Residence time of evicted local file cache objects since publication or recovery.
+    pub static ref LOCAL_FILE_CACHE_EVICTED_OBJECT_AGE_SECONDS: HistogramVec = register_histogram_vec!(
+        "greptime_mito_local_file_cache_evicted_object_age_seconds",
+        "Residence time of evicted local file cache objects before eviction",
+        &[FILE_TYPE_LABEL, CACHE_EVICTION_CAUSE],
+        vec![
+            1.0, 10.0, 30.0, 60.0, 300.0, 900.0, 3600.0, 10800.0, 21600.0, 43200.0, 86400.0,
+            259200.0, 604800.0,
+        ],
+    )
+    .unwrap();
+    /// Lookup hit count of evicted local file cache objects before eviction.
+    pub static ref LOCAL_FILE_CACHE_EVICTED_OBJECT_HITS: HistogramVec = register_histogram_vec!(
+        "greptime_mito_local_file_cache_evicted_object_hits",
+        "Number of opens served by a local file cache object before eviction",
+        &[FILE_TYPE_LABEL, CACHE_EVICTION_CAUSE],
+        vec![0.0, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 500.0, 1000.0, 10000.0],
+    )
+    .unwrap();
+    /// Disk I/O latency of local file cache operations (`open`, `read`, `stage_open`, `stage_write`, `publish`, `discard`, `unlink`).
+    pub static ref LOCAL_FILE_CACHE_IO_DURATION_SECONDS: HistogramVec = register_histogram_vec!(
+        "greptime_mito_local_file_cache_io_duration_seconds",
+        "Local file cache disk operation latency in seconds",
+        &["op"],
+        vec![
+            0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25,
+            0.5, 1.0, 2.5, 5.0, 10.0,
+        ],
+    )
+    .unwrap();
+    /// Bytes read from or written to local file cache storage (`read`, `write`).
+    pub static ref LOCAL_FILE_CACHE_IO_BYTES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_local_file_cache_io_bytes_total",
+        "Bytes transferred by local file cache disk operations",
+        &["op"],
+    )
+    .unwrap();
+    /// Local file cache disk I/O errors by operation.
+    pub static ref LOCAL_FILE_CACHE_IO_ERRORS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_local_file_cache_io_errors_total",
+        "Errors encountered during local file cache disk operations",
+        &["op"],
+    )
+    .unwrap();
+}
+
+#[cfg(feature = "enterprise")]
+lazy_static! {
+    /// Remote cache read slices by object kind, slice kind, and result
+    /// (`hit`, `miss`, `batch_size_mismatch`, `length_mismatch`).
+    pub static ref REMOTE_CACHE_READ_SLICES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_remote_cache_read_slices_total",
+        "Remote cache read slices by object kind, slice kind, and outcome",
+        &["object_kind", "slice_kind", "result"],
+    )
+    .unwrap();
+    /// Remote cache read bytes by object kind, slice kind, and result (`hit`, `miss`).
+    pub static ref REMOTE_CACHE_READ_BYTES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_remote_cache_read_bytes_total",
+        "Bytes served or missed by remote cache slice reads",
+        &["object_kind", "slice_kind", "result"],
+    )
+    .unwrap();
+    /// Remote cache batch read duration in seconds by object kind.
+    pub static ref REMOTE_CACHE_READ_DURATION_SECONDS: HistogramVec = register_histogram_vec!(
+        "greptime_mito_remote_cache_read_duration_seconds",
+        "Remote cache slice batch read duration in seconds",
+        &["object_kind"],
+        vec![
+            0.0001, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0,
+        ],
+    )
+    .unwrap();
+    /// Remote cache write bypass outcomes by object kind and outcome.
+    pub static ref REMOTE_CACHE_WRITE_BYPASS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_remote_cache_write_bypass_total",
+        "Remote cache write bypass streams by object kind and terminal engine-side outcome",
+        &["object_kind", "outcome"],
+    )
+    .unwrap();
+    /// Bytes queued or handed off with Finish by remote cache write bypass streams.
+    pub static ref REMOTE_CACHE_WRITE_BYPASS_BYTES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_remote_cache_write_bypass_bytes_total",
+        "Bytes queued or handed off with Finish by remote cache write bypass streams",
+        &["object_kind", "outcome"],
+    )
+    .unwrap();
+    /// Active remote cache write bypass forwarding tasks by object kind.
+    pub static ref REMOTE_CACHE_WRITE_BYPASS_INFLIGHT: IntGaugeVec = register_int_gauge_vec!(
+        "greptime_mito_remote_cache_write_bypass_inflight",
+        "In-flight remote cache write bypass forwarding tasks",
+        &["object_kind"],
+    )
+    .unwrap();
+    /// Bytes currently charged to process-wide remote cache write bypass budgets (`streamed`, `resident`).
+    pub static ref REMOTE_CACHE_WRITE_BYPASS_PENDING_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "greptime_mito_remote_cache_write_bypass_pending_bytes",
+        "Bytes currently retained by remote cache write bypass memory budgets",
+        &["budget"],
+    )
+    .unwrap();
 }
 
 // Index metrics.

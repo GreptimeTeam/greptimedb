@@ -22,6 +22,8 @@ use std::sync::Arc;
 #[cfg(feature = "enterprise")]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "enterprise")]
+use tokio_util::sync::CancellationToken;
 
 use bytes::Bytes;
 use datatypes::arrow::array::{ArrayRef, Int64Array};
@@ -241,6 +243,10 @@ pub(crate) struct InMemoryRemoteCache {
     opened_streams: AtomicUsize,
     /// Opened write streams whose forwarding task has ended.
     settled_streams: AtomicUsize,
+    /// Engine-side terminal bypass outcomes recorded against this cache instance.
+    bypass_outcomes: Mutex<Vec<(&'static str, &'static str)>>,
+    /// Cancellation a test requests as soon as the next write stream opens.
+    cancel_on_open: Mutex<Option<CancellationToken>>,
 }
 
 /// One batch read the cache was asked to answer.
@@ -265,6 +271,8 @@ impl Default for InMemoryRemoteCache {
             inflight: Arc::new(AtomicUsize::new(0)),
             opened_streams: AtomicUsize::new(0),
             settled_streams: AtomicUsize::new(0),
+            bypass_outcomes: Mutex::new(Vec::new()),
+            cancel_on_open: Mutex::new(None),
         }
     }
 }
@@ -318,6 +326,14 @@ impl InMemoryRemoteCache {
         sender
     }
 
+    /// Requests `cancellation` when the next write stream opens, before it can take a frame.
+    ///
+    /// A stream is counted as opened on the writer's thread, so a test can stop an upload
+    /// deterministically after its stream exists and before it queues a `Finish`.
+    pub(crate) fn cancel_when_a_stream_opens(&self, cancellation: CancellationToken) {
+        *self.cancel_on_open.lock().unwrap() = Some(cancellation);
+    }
+
     /// Returns every published object with its path.
     pub(crate) fn published(&self) -> Vec<(String, Bytes)> {
         self.objects
@@ -341,6 +357,11 @@ impl InMemoryRemoteCache {
     /// Returns how many slices the cache answered with bytes.
     pub(crate) fn hits(&self) -> usize {
         self.hits.load(Ordering::Relaxed)
+    }
+
+    /// Returns and clears all engine-side bypass outcomes recorded against this cache.
+    pub(crate) fn take_bypass_outcomes(&self) -> Vec<(&'static str, &'static str)> {
+        std::mem::take(&mut *self.bypass_outcomes.lock().unwrap())
     }
 
     /// Returns how many write streams have not returned yet.
@@ -545,10 +566,21 @@ impl RemoteCache for InMemoryRemoteCache {
 
     fn note_write_stream_opened(&self, _object: &CacheObject<'_>) {
         self.opened_streams.fetch_add(1, Ordering::Relaxed);
+        // Taken before any frame moves, so the owner stops before the stream can finish.
+        if let Some(cancellation) = self.cancel_on_open.lock().unwrap().take() {
+            cancellation.cancel();
+        }
     }
 
     fn note_write_stream_closed(&self, _object: &CacheObject<'_>) {
         self.settled_streams.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_bypass_outcome(&self, object_kind: &'static str, outcome: &'static str) {
+        self.bypass_outcomes
+            .lock()
+            .unwrap()
+            .push((object_kind, outcome));
     }
 }
 

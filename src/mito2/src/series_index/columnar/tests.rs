@@ -3374,6 +3374,69 @@ async fn read_merged_rows(
         .await
 }
 
+/// A cancelled series-index merge opens its shared-cache stream, never finishes it, and
+/// publishes nothing there, while the merged artifact itself is still written.
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn cancelled_series_merge_never_finishes_its_cache_stream() {
+    use crate::cache::remote_cache::RemoteWriteContext;
+    use crate::cache::test_util::{InMemoryRemoteCache, finished_size};
+    use tokio_util::sync::CancellationToken;
+
+    let env = TestEnv::new().await;
+    let store = store();
+    let layer = series_layer(&env, store.clone());
+    let meta = metadata();
+    let dir = layer.build_region_dir(meta.region_id);
+    let format = ColumnarSeriesFormat::default();
+    let minute = |m: i64| Timestamp::new_millisecond(m * 60_000);
+    // One real input index whose single row the merge rewrites into a new artifact.
+    let key = new_sparse_primary_key(&["a", "west"], &meta, 1, 7);
+    let mut file = entry();
+    file.time_range = (minute(0), minute(0));
+    let mut writer = format
+        .narthex_writer(meta.clone(), store.clone(), file.file_id, &dir)
+        .unwrap();
+    writer
+        .append_key(&key, 1, minute(0), minute(0))
+        .await
+        .unwrap();
+    let input = handle_of(file, writer).await;
+    let end = input.time_range().1;
+
+    let memory = Arc::new(InMemoryRemoteCache::default());
+    let cancellation = CancellationToken::new();
+    // The stream opens inside the merge, so cancelling on open lands before its `Finish`.
+    memory.cancel_when_a_stream_opens(cancellation.clone());
+    let context = RemoteWriteContext::for_narthex_at(memory.clone(), None, meta.region_id, 60, end)
+        .expect("a whole window aligns");
+
+    let merged = narthex::merge_series(
+        &layer,
+        None,
+        meta.clone(),
+        std::slice::from_ref(&input),
+        FileId::random(),
+        None,
+        Some(context),
+        Some(cancellation),
+    )
+    .await
+    .unwrap()
+    .expect("merging one input writes a file");
+    assert!(merged.file_size > 0);
+
+    assert!(memory.opened_streams() >= 1, "the merge must open a stream");
+    memory.assert_nothing_published().await;
+    assert_eq!(
+        memory.take_bypass_outcomes(),
+        vec![("narthex_series_index", "cancelled")]
+    );
+    for stream in memory.streams() {
+        assert_eq!(finished_size(&stream), None, "no Finish after cancellation");
+    }
+}
+
 #[tokio::test]
 async fn series_merge_combines_equal_ids_across_parts() {
     let mut old = metadata();

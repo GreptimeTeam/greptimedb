@@ -1204,6 +1204,7 @@ impl DefaultSstMerger {
                     cancellation: Some(cancellation),
                     #[cfg(feature = "enterprise")]
                     remote_write: context.remote_write_context(),
+                    ..Default::default()
                 },
             )
             .await?;

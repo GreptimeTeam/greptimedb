@@ -754,11 +754,15 @@ async fn write_samples_inner(
     mut source: FlatSource,
     options: SamplesWriteOptions<'_>,
 ) -> Result<NarthexSamplesOutput> {
+    #[cfg(feature = "enterprise")]
+    let bypass_cancellation = options.context.bypass_cancellation();
     let SstWriteContext {
         guard,
         cancellation,
         #[cfg(feature = "enterprise")]
         remote_write,
+        #[cfg(feature = "enterprise")]
+            remote_write_cancellation: _,
     } = options.context;
     if options.op_type == OperationType::Compact {
         source = crate::series_index::samples::writer::coalesce_compaction_batches(source);
@@ -822,7 +826,7 @@ async fn write_samples_inner(
             context.clone(),
             region_id,
             ObjectKind::NarthexSamples,
-            cancellation.clone(),
+            bypass_cancellation.clone(),
         ));
     }
     let time_column = metadata.time_index_column().column_schema.name.clone();
@@ -858,7 +862,7 @@ async fn write_samples_inner(
     };
     #[cfg(feature = "enterprise")]
     if let Some(index) = &mut index {
-        index.set_remote_write(remote_write, cancellation.clone());
+        index.set_remote_write(remote_write, bypass_cancellation);
     }
     if let Some(metrics) = &options.pair_metrics {
         writer.set_pair_metrics(metrics.clone());
@@ -1186,6 +1190,7 @@ pub(crate) async fn write_bulk_series(
     guard: &dyn SstWriteGuard,
     mut selection: SeriesSelection,
     #[cfg(feature = "enterprise")] remote_write: Option<Arc<RemoteWriteContext>>,
+    #[cfg(feature = "enterprise")] cancellation: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<NarthexBulkOutput> {
     let series = part.series();
     if selection.bounds().is_none() {
@@ -1200,6 +1205,8 @@ pub(crate) async fn write_bulk_series(
             guard,
             #[cfg(feature = "enterprise")]
             remote_write,
+            #[cfg(feature = "enterprise")]
+            cancellation,
         )
         .await;
     }
@@ -1269,7 +1276,10 @@ pub(crate) async fn write_bulk_series(
         time_range
     };
     #[cfg(feature = "enterprise")]
-    index.set_remote_write(remote_write.filter(|ctx| ctx.matches_window(range.1)), None);
+    index.set_remote_write(
+        remote_write.filter(|ctx| ctx.matches_window(range.1)),
+        cancellation,
+    );
     let written = if all_tight {
         index.writer.append_blocks(series).await
     } else if all_cover {
@@ -1296,6 +1306,7 @@ pub(crate) async fn write_bulk_series(
 }
 
 /// Writes every block of `part` unchanged, without deciding anything per row.
+#[allow(clippy::too_many_arguments)]
 async fn write_bulk_series_blocks(
     layer: &AccessLayer,
     cache: Option<&WriteCacheRef>,
@@ -1304,6 +1315,7 @@ async fn write_bulk_series_blocks(
     time_range: FileTimeRange,
     guard: &dyn SstWriteGuard,
     #[cfg(feature = "enterprise")] remote_write: Option<Arc<RemoteWriteContext>>,
+    #[cfg(feature = "enterprise")] cancellation: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<NarthexBulkOutput> {
     let mut index = SeriesSstWriter::new(
         NarthexTarget {
@@ -1321,7 +1333,7 @@ async fn write_bulk_series_blocks(
     #[cfg(feature = "enterprise")]
     index.set_remote_write(
         remote_write.filter(|ctx| ctx.matches_window(time_range.1)),
-        None,
+        cancellation,
     );
     if let Err(error) = index.writer.append_blocks(part.series()).await {
         return Err(abort_narthex_write(index.writer, error).await);
@@ -1389,11 +1401,14 @@ pub(crate) async fn write_series(
         scope.as_ref(),
         #[cfg(feature = "enterprise")]
         None,
+        #[cfg(feature = "enterprise")]
+        None,
     )
     .await?
     .ok_or_else(|| invalid("empty series output"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn merge_series(
     layer: &AccessLayer,
     cache: Option<&NarthexCache>,
@@ -1402,6 +1417,7 @@ pub(crate) async fn merge_series(
     id: FileId,
     scope: Option<&crate::sst::file::PartitionExprRef>,
     #[cfg(feature = "enterprise")] remote_write: Option<Arc<RemoteWriteContext>>,
+    #[cfg(feature = "enterprise")] cancellation: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<Option<FileMeta>> {
     require(!sources.is_empty(), "narthex series index requires inputs")?;
     require(
@@ -1443,7 +1459,7 @@ pub(crate) async fn merge_series(
     #[cfg(feature = "enterprise")]
     index.set_remote_write(
         remote_write.filter(|ctx| filter.is_some() || ctx.matches_window(time_range.1)),
-        None,
+        cancellation,
     );
     let mut retained: Option<FileTimeRange> = None;
     let write_result: Result<()> = async {
@@ -2206,9 +2222,7 @@ mod sidecar_tests {
                     guard: Some(Arc::new(OrderGuard {
                         events: Arc::clone(&events),
                     })),
-                    cancellation: None,
-                    #[cfg(feature = "enterprise")]
-                    remote_write: None,
+                    ..Default::default()
                 },
                 cache: None,
             },

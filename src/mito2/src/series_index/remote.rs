@@ -252,6 +252,8 @@ async fn write_merged_series_index(
         scope.as_ref(),
         #[cfg(feature = "enterprise")]
         remote_write,
+        #[cfg(feature = "enterprise")]
+        None,
     )
     .await;
     let Some(mut new_index) = merged? else {
