@@ -25,7 +25,7 @@ use common_error::ext::ErrorExt;
 use common_procedure::error::{FromJsonSnafu, ToJsonSnafu};
 use common_procedure::{
     Context as ProcedureContext, Error as ProcedureError, EventContext, EventTrigger, LockKey,
-    Procedure, Result as ProcedureResult, Status,
+    Procedure, Result as ProcedureResult, StalePoison, Status,
 };
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
@@ -37,13 +37,14 @@ use table::table_name::TableName;
 use tonic::async_trait;
 
 use crate::cache_invalidator::CacheInvalidatorRef;
-use crate::error::Result;
+use crate::error::{ReconcilePoisonSnafu, Result};
 use crate::key::table_info::TableInfoValue;
 use crate::key::table_route::PhysicalTableRouteValue;
 use crate::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
 use crate::lock_key::{CatalogLock, SchemaLock, TableLock, TableNameLock};
 use crate::metrics;
 use crate::node_manager::NodeManagerRef;
+use crate::poison_key::table_poison_key;
 use crate::reconciliation::event::{
     RECONCILE_TABLE_EVENT_TYPE, ReconcileTableEvent, ReconciliationLocator,
 };
@@ -188,7 +189,10 @@ impl ReconcileTableContext {
         let info = self.persistent_ctx.table_info_value.as_ref().unwrap();
         let engine = info.table_info.meta.engine.as_str();
         if matches!(engine, MITO_ENGINE | MITO2_ENGINE) || is_metric_engine(engine) {
-            self.volatile_ctx.supports_sync_columns_primary_key
+            self.volatile_ctx
+                .region_scan
+                .as_ref()
+                .map(|scan| scan.supports_sync_columns_primary_key)
         } else {
             Some(false)
         }
@@ -223,6 +227,21 @@ impl ReconcileTableContext {
     /// Returns a reference to the metrics.
     pub(crate) fn metrics(&self) -> &ReconcileTableMetrics {
         &self.volatile_ctx.metrics
+    }
+
+    fn needs_legacy_primary_key_check(&self) -> bool {
+        self.volatile_ctx.region_scan.as_ref().is_some_and(|scan| {
+            !scan.supports_sync_columns_primary_key && scan.stale_poison.is_some()
+        })
+    }
+
+    /// Fails before repair unless cleanup of the previous owner is confirmed.
+    async fn check_poison(&self, ctx: &ProcedureContext) -> Result<Option<StalePoison>> {
+        let table_id = self.table_id();
+        ctx.provider
+            .get_stale_poison(&table_poison_key(table_id))
+            .await
+            .context(ReconcilePoisonSnafu { table_id })
     }
 }
 
@@ -261,8 +280,8 @@ impl PersistentContext {
 
 #[derive(Default)]
 pub(crate) struct VolatileContext {
+    region_scan: Option<RegionScan>,
     pub(crate) table_meta: Option<TableMeta>,
-    pub(crate) supports_sync_columns_primary_key: Option<bool>,
     pub(crate) metrics: ReconcileTableMetrics,
     result_summary: ReconcileTableResultSummary,
 }
@@ -300,6 +319,12 @@ impl ReconcileTableProcedure {
         let context = ReconcileTableContext::new(ctx, persistent_ctx);
         Ok(Self { context, state })
     }
+}
+
+/// Observations valid only while holding the table lock for this scan.
+struct RegionScan {
+    supports_sync_columns_primary_key: bool,
+    stale_poison: Option<StalePoison>,
 }
 
 #[derive(Debug, Serialize)]
@@ -441,31 +466,40 @@ pub(crate) trait State: Sync + Send + Debug {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::HashMap;
     use std::sync::Arc;
 
     use api::region::RegionResponse;
     use api::v1::SemanticType;
     use api::v1::region::region_request::Body;
-    use api::v1::region::{SyncColumns, alter_request};
+    use api::v1::region::{RegionRequest, SyncColumns, alter_request};
     use common_event_recorder::{EventTypeFilter, EventTypeFilterRef};
+    use common_procedure::local::LocalManager;
+    use common_procedure::store::poison_store::PoisonStore;
     use common_procedure::{
-        ChildSubmissionOutcome, EventContext, EventTrigger, Procedure, ProcedureId, ProcedureState,
-        RetryPhase,
+        ChildSubmissionOutcome, EventContext, EventTrigger, Procedure, ProcedureId,
+        ProcedureManager, ProcedureState, ProcedureWithId, RetryPhase,
     };
     use common_procedure_test::{execute_procedure_until, new_test_procedure_context};
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use serde_json::{Value, json};
     use store_api::metadata::RegionMetadata;
-    use store_api::metric_engine_consts::TABLE_COLUMN_METADATA_EXTENSION_KEY;
-    use store_api::storage::RegionId;
+    use store_api::metric_engine_consts::{
+        METRIC_ENGINE_NAME, TABLE_COLUMN_METADATA_EXTENSION_KEY,
+    };
+    use store_api::storage::{RegionId, RegionNumber};
     use tokio::sync::mpsc;
 
     use super::*;
     use crate::ddl::create_table::template::build_region_column_defs;
-    use crate::ddl::test_util::datanode_handler::{DatanodeWatcher, PartialSuccessDatanodeHandler};
+    use crate::ddl::test_util::datanode_handler::{
+        DatanodeWatcher, ListMetadataDatanodeHandler, PartialSuccessDatanodeHandler,
+    };
     use crate::ddl::test_util::region_metadata::build_region_metadata;
+    use crate::ddl::test_util::test_column_metadatas;
+    use crate::error::Error;
     use crate::key::datanode_table::DatanodeTableKey;
     use crate::key::table_info::TableInfoValue;
     use crate::key::table_route::{PhysicalTableRouteValue, TableRouteValue};
@@ -477,6 +511,7 @@ mod tests {
     use crate::reconciliation::utils::build_column_metadata_from_table_info;
     use crate::rpc::router::{Region, RegionRoute};
     use crate::rpc::store::PutRequest;
+    use crate::state_store::KvStateStore;
     use crate::test_util::{MockDatanodeManager, new_ddl_context};
 
     struct TableEventHarness {
@@ -741,22 +776,158 @@ mod tests {
         assert_eq!(procedure.state.name(), "UpdateTableInfo");
     }
 
+    async fn new_test_manager(ctx: &ReconcileTableContext) -> (LocalManager, Arc<KvStateStore>) {
+        let store = Arc::new(KvStateStore::new(
+            ctx.table_metadata_manager.kv_backend().clone(),
+        ));
+        let manager =
+            LocalManager::new(Default::default(), store.clone(), store.clone(), None, None);
+        manager.start().await.unwrap();
+        (manager, store)
+    }
+
+    async fn put_table_poison(store: &KvStateStore, table_id: TableId) -> (String, String) {
+        let key = table_poison_key(table_id).to_string();
+        let token = ProcedureId::random().to_string();
+        store
+            .try_put_poison(key.clone(), token.clone())
+            .await
+            .unwrap();
+        (key, token)
+    }
+
+    #[tokio::test]
+    async fn only_a_fresh_region_scan_can_clear_table_poison() {
+        let (mut procedure, regions) =
+            procedure_with_reordered_tags(MITO_ENGINE, ResolveStrategy::AbortOnConflict).await;
+        let (tx, mut rx) = mpsc::channel(4);
+        let handler = DatanodeWatcher::new(tx).with_handler(move |_, _| {
+            Ok(RegionResponse::from_metadata(
+                serde_json::to_vec(&regions).unwrap(),
+            ))
+        });
+        let context = Context {
+            node_manager: Arc::new(MockDatanodeManager::new(handler)),
+            table_metadata_manager: procedure.context.table_metadata_manager.clone(),
+            cache_invalidator: procedure.context.cache_invalidator.clone(),
+        };
+        procedure.context.node_manager = context.node_manager.clone();
+        let (manager, store) = new_test_manager(&procedure.context).await;
+        let table_id = procedure.context.table_id();
+        let restore = |checkpoint: &str| {
+            ReconcileTableProcedure::from_json(context.clone(), checkpoint).unwrap()
+        };
+        let run = async |checkpoint: &str| {
+            let mut restored = restore(checkpoint);
+            let ctx = manager.context_for_test();
+            while !restored.execute(&ctx).await.unwrap().is_done() {}
+            (restored, ctx)
+        };
+
+        let start = procedure.dump().unwrap();
+        execute_procedure_until(&mut procedure, |p| p.state.name() == "UpdateTableInfo").await;
+        let update = procedure.dump().unwrap();
+        procedure
+            .execute(&new_test_procedure_context())
+            .await
+            .unwrap();
+        let end = procedure.dump().unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap().1.body,
+            Some(Body::ListMetadata(_))
+        ));
+
+        // A later DDL can leave poison after the original scan released its lock.
+        let (key, token) = put_table_poison(&store, table_id).await;
+        for checkpoint in [&update, &end] {
+            run(checkpoint).await;
+            assert_eq!(store.get_poison(&key).await.unwrap().as_ref(), Some(&token));
+            assert!(rx.is_empty());
+        }
+
+        // A fresh scan can release the poison even when the regions already agree.
+        let (mut fresh, ctx) = run(&start).await;
+        assert!(matches!(
+            rx.try_recv().unwrap().1.body,
+            Some(Body::ListMetadata(_))
+        ));
+        assert!(store.get_poison(&key).await.unwrap().is_none());
+
+        // Retrying End after a failed commit must not try to clear the poison again.
+        let owner = ProcedureWithId::with_random_id(Box::new(procedure));
+        let token = owner.id.to_string();
+        store
+            .try_put_poison(key.clone(), token.clone())
+            .await
+            .unwrap();
+        assert!(fresh.execute(&ctx).await.unwrap().is_done());
+
+        // The owner has a checkpoint but no loader on this restart.
+        manager.stop().await.unwrap();
+        manager.store_procedure_for_test(&owner).await.unwrap();
+        manager.start().await.unwrap();
+        assert!(manager.procedure_watcher(owner.id).is_none());
+        let table_info = context.table_metadata_manager.table_info_manager();
+        let before = table_info.get(table_id).await.unwrap().unwrap();
+        // A restored End has no work left and cannot release this owner's poison.
+        run(&end).await;
+        for checkpoint in [&update, &start] {
+            let mut restored = restore(checkpoint);
+            assert_matches!(
+                restored.state.next(&mut restored.context, &manager.context_for_test()).await,
+                Err(Error::ReconcilePoison {
+                    source: ProcedureError::PoisonOwnerUnresolved { procedure_id, .. },
+                    ..
+                }) if procedure_id == owner.id
+            );
+            assert!(rx.is_empty());
+            assert_eq!(store.get_poison(&key).await.unwrap().as_ref(), Some(&token));
+        }
+        let after = table_info.get(table_id).await.unwrap().unwrap();
+        assert_eq!(before.get_raw_bytes(), after.get_raw_bytes());
+        manager.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn table_poison_requires_a_leader_for_every_region() {
+        let mut procedure = test_procedure(false);
+        let table_id = procedure.context.table_id();
+        let routes = [1, 2].map(|i| RegionRoute {
+            region: Region::new_test(RegionId::new(table_id, i)),
+            leader_peer: (i == 1).then(|| Peer::empty(1)),
+            ..Default::default()
+        });
+        let id = routes[0].region.id;
+        let region = build_region_metadata(id, &test_column_metadatas(&["host"]));
+        let handler = ListMetadataDatanodeHandler::new(HashMap::from([(id, Some(region))]));
+        procedure.context.node_manager = Arc::new(MockDatanodeManager::new(handler));
+        procedure
+            .context
+            .table_metadata_manager
+            .create_table_metadata(
+                new_test_table_info_with_name(table_id, "metrics"),
+                TableRouteValue::physical(routes.into()),
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+        let (manager, store) = new_test_manager(&procedure.context).await;
+        let (key, token) = put_table_poison(&store, table_id).await;
+        assert_matches!(
+            procedure.state.next(&mut procedure.context, &manager.context_for_test()).await,
+            Err(Error::NoLeader { table_id: id, .. }) if id == table_id
+        );
+        assert!(procedure.context.volatile_ctx.region_scan.is_none());
+        assert_eq!(store.get_poison(&key).await.unwrap(), Some(token));
+        manager.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn restored_reconciliation_refreshes_leader_capabilities() {
-        for engine in [
-            MITO_ENGINE,
-            store_api::metric_engine_consts::METRIC_ENGINE_NAME,
-        ] {
+        for engine in [MITO_ENGINE, METRIC_ENGINE_NAME] {
             let (mut procedure, mut regions) =
                 procedure_with_reordered_tags(engine, ResolveStrategy::UseMetasrv).await;
-            // Only the second region has the uncommitted field.
-            let mut columns = regions[0].column_metadatas.clone();
-            columns.push(ColumnMetadata {
-                column_schema: ColumnSchema::new("extra", ConcreteDataType::int32_datatype(), true),
-                semantic_type: SemanticType::Field,
-                column_id: 3,
-            });
-            regions[1] = build_region_metadata(regions[1].region_id, &columns);
+            add_uncommitted_field(&mut regions[1]);
             procedure.state = Box::new(ResolveColumnMetadata::new(
                 procedure.context.persistent_ctx.resolve_strategy,
                 regions.clone(),
@@ -767,22 +938,7 @@ mod tests {
 
             // The new leader does not advertise explicit primary key support.
             let expected = &regions[0].column_metadatas;
-            let column_defs = build_region_column_defs(expected).unwrap();
-            let synced = ColumnMetadata::encode_list(expected).unwrap();
-            let (tx, mut rx) = mpsc::channel(4);
-            let handler = DatanodeWatcher::new(tx).with_handler(move |_, request| {
-                if matches!(request.body, Some(Body::ListMetadata(_))) {
-                    return Ok(RegionResponse::from_metadata(
-                        serde_json::to_vec(&regions).unwrap(),
-                    ));
-                }
-                let mut response = RegionResponse::new(0);
-                response.extensions.insert(
-                    TABLE_COLUMN_METADATA_EXTENSION_KEY.to_string(),
-                    synced.clone(),
-                );
-                Ok(response)
-            });
+            let (handler, rx) = legacy_region_handler(&regions, expected);
             let context = Context {
                 node_manager: Arc::new(MockDatanodeManager::new(handler)),
                 table_metadata_manager: procedure.context.table_metadata_manager.clone(),
@@ -800,23 +956,136 @@ mod tests {
             restored.execute(&ctx).await.unwrap();
             assert_eq!(restored.state.name(), ReconciliationStart.name());
             execute_procedure_until(&mut restored, |p| p.state.name() == "UpdateTableInfo").await;
-            assert!(matches!(
-                rx.try_recv().unwrap().1.body,
-                Some(Body::ListMetadata(_))
-            ));
-            let Some(Body::Alter(request)) = rx.try_recv().unwrap().1.body else {
+            assert_legacy_sync_requests(rx, expected, &[2]);
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_sync_preserves_poison_on_primary_key_conflict() {
+        for (engine, strategy) in [
+            (MITO_ENGINE, ResolveStrategy::UseLatest),
+            (METRIC_ENGINE_NAME, ResolveStrategy::UseMetasrv),
+        ] {
+            let (mut procedure, mut regions) =
+                procedure_with_reordered_tags(engine, strategy).await;
+            // Both regions have the target columns, but only the newer one has the target key.
+            regions[0].primary_key.reverse();
+            regions[1].schema_version = 1;
+            let columns = &regions[1].column_metadatas;
+            let (handler, rx) = legacy_region_handler(&regions, columns);
+            procedure.context.node_manager = Arc::new(MockDatanodeManager::new(handler));
+            let (manager, store) = new_test_manager(&procedure.context).await;
+            let table_id = procedure.context.table_id();
+            let (key, token) = put_table_poison(&store, table_id).await;
+
+            let ctx = manager.context_for_test();
+            procedure.execute(&ctx).await.unwrap();
+            assert_matches!(
+                procedure.state.next(&mut procedure.context, &ctx).await,
+                Err(Error::ColumnMetadataConflicts { table_id: id, .. }) if id == table_id
+            );
+            assert_legacy_sync_requests(rx, columns, &[]);
+            assert_eq!(store.get_poison(&key).await.unwrap(), Some(token));
+            manager.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn use_latest_syncs_legacy_column_order_before_clearing_poison() {
+        for (engine, poisoned, expected_regions) in [
+            (MITO_ENGINE, false, vec![1]),
+            (MITO_ENGINE, true, vec![1, 2]),
+            (MITO2_ENGINE, true, vec![1, 2]),
+            (METRIC_ENGINE_NAME, false, vec![1, 2]),
+        ] {
+            let (mut procedure, mut regions) =
+                procedure_with_reordered_tags(engine, ResolveStrategy::UseLatest).await;
+            add_uncommitted_field(&mut regions[1]);
+            regions[1].schema_version = 1;
+            let expected = regions[1].column_metadatas.clone();
+            // Both regions still have their original column order and a different key order.
+            for region in &mut regions {
+                region.column_metadatas.swap(0, 2);
+            }
+            let (handler, rx) = legacy_region_handler(&regions, &expected);
+            procedure.context.node_manager = Arc::new(MockDatanodeManager::new(handler));
+            let (manager, store) = new_test_manager(&procedure.context).await;
+            let key = table_poison_key(procedure.context.table_id()).to_string();
+            if poisoned {
+                store
+                    .try_put_poison(key.clone(), ProcedureId::random().to_string())
+                    .await
+                    .unwrap();
+            }
+            let ctx = manager.context_for_test();
+            while !procedure.execute(&ctx).await.unwrap().is_done() {}
+
+            assert_legacy_sync_requests(rx, &expected, &expected_regions);
+            assert!(store.get_poison(&key).await.unwrap().is_none());
+            manager.stop().await.unwrap();
+        }
+    }
+
+    fn add_uncommitted_field(region: &mut RegionMetadata) {
+        let mut columns = region.column_metadatas.clone();
+        columns.push(ColumnMetadata {
+            column_schema: ColumnSchema::new("extra", ConcreteDataType::int32_datatype(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 3,
+        });
+        *region = build_region_metadata(region.region_id, &columns);
+    }
+
+    fn legacy_region_handler(
+        regions: &[RegionMetadata],
+        expected: &[ColumnMetadata],
+    ) -> (DatanodeWatcher, mpsc::Receiver<(Peer, RegionRequest)>) {
+        let metadata = serde_json::to_vec(regions).unwrap();
+        let synced = ColumnMetadata::encode_list(expected).unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        let handler = DatanodeWatcher::new(tx).with_handler(move |_, request| {
+            if matches!(request.body, Some(Body::ListMetadata(_))) {
+                return Ok(RegionResponse::from_metadata(metadata.clone()));
+            }
+            let mut response = RegionResponse::new(0);
+            response.extensions.insert(
+                TABLE_COLUMN_METADATA_EXTENSION_KEY.to_string(),
+                synced.clone(),
+            );
+            Ok(response)
+        });
+        (handler, rx)
+    }
+
+    fn assert_legacy_sync_requests(
+        mut rx: mpsc::Receiver<(Peer, RegionRequest)>,
+        columns: &[ColumnMetadata],
+        expected_regions: &[RegionNumber],
+    ) {
+        assert!(matches!(
+            rx.try_recv().unwrap().1.body,
+            Some(Body::ListMetadata(_))
+        ));
+        let sync = Some(alter_request::Kind::SyncColumns(SyncColumns {
+            column_defs: build_region_column_defs(columns).unwrap(),
+            primary_key: vec![],
+        }));
+        let mut region_ids = Vec::new();
+        while let Ok((_, request)) = rx.try_recv() {
+            let Some(Body::Alter(request)) = request.body else {
                 panic!("expected an alter request");
             };
-            assert_eq!(request.region_id, RegionId::new(42, 2).as_u64());
-            assert_eq!(
-                request.kind,
-                Some(alter_request::Kind::SyncColumns(SyncColumns {
-                    column_defs,
-                    primary_key: vec![],
-                }))
-            );
-            assert!(rx.try_recv().is_err());
+            assert_eq!(request.kind, sync);
+            region_ids.push(request.region_id);
         }
+        region_ids.sort_unstable();
+        assert_eq!(
+            region_ids,
+            expected_regions
+                .iter()
+                .map(|&n| RegionId::new(42, n).as_u64())
+                .collect::<Vec<_>>()
+        );
     }
 
     async fn procedure_with_reordered_tags(
@@ -853,10 +1122,10 @@ mod tests {
             .create_table_metadata(info, TableRouteValue::physical(routes), HashMap::new())
             .await
             .unwrap();
-        procedure
-            .context
-            .volatile_ctx
-            .supports_sync_columns_primary_key = Some(true);
+        procedure.context.volatile_ctx.region_scan = Some(RegionScan {
+            supports_sync_columns_primary_key: true,
+            stale_poison: None,
+        });
         (procedure, regions.into())
     }
 

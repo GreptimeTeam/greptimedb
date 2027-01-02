@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use common_telemetry::{debug, error, info, warn};
@@ -114,7 +114,7 @@ impl ProcedureStore {
         .await
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) async fn store_procedure_with_context(
         &self,
         procedure_id: ProcedureId,
@@ -195,14 +195,15 @@ impl ProcedureStore {
         Ok(())
     }
 
-    /// Delete states of procedure from the storage.
-    pub(crate) async fn delete_procedure(&self, procedure_id: ProcedureId) -> Result<()> {
+    /// Deletes known checkpoints and returns whether the entire directory was cleaned.
+    pub(crate) async fn delete_procedure(&self, procedure_id: ProcedureId) -> Result<bool> {
         let path = proc_path!(self, "{procedure_id}/");
         // TODO(yingwen): We can optimize this to avoid reading the value.
         let mut key_values = self.store.walk_top_down(&path).await?;
         // 8 should be enough for most procedures.
         let mut step_keys = Vec::with_capacity(8);
         let mut finish_keys = Vec::new();
+        let mut complete = true;
         while let Some(item) = key_values.next().await {
             let (key, keys) = match item {
                 Ok((key_set, _)) => (key_set.key().to_owned(), key_set.keys()),
@@ -211,6 +212,7 @@ impl ProcedureStore {
             };
             let Some(curr_key) = ParsedKey::parse_str(&self.proc_path, &key) else {
                 warn!("Unknown key while deleting procedures, key: {}", key);
+                complete = false;
                 continue;
             };
             if curr_key.key_type == KeyType::Step {
@@ -227,18 +229,34 @@ impl ProcedureStore {
         );
         // We delete all step keys first.
         self.store.batch_delete(step_keys.as_slice()).await?;
-        // Then we delete the finish keys, to ensure
+        // The finish marker prevents replay if deleting a step fails.
         self.store.batch_delete(finish_keys.as_slice()).await?;
-        // Finally we remove the directory itself.
-        self.store.delete(&path).await?;
-        // Maybe we could use procedure_id.commit/rollback as the file name so we could
-        // use remove_all to remove the directory and then remove the commit/rollback file.
+        // A directory delete on a KV store removes only the exact key.
+        if complete {
+            self.store.delete(&path).await?;
+        }
 
-        Ok(())
+        Ok(complete)
     }
 
     /// Load procedures from the storage.
     pub(crate) async fn load_messages(&self) -> Result<ProcedureMessages> {
+        self.load_messages_inner(None).await
+    }
+
+    /// Returns the messages and all owners observed during the same recovery scan.
+    pub(crate) async fn load_messages_for_recovery(
+        &self,
+    ) -> Result<(ProcedureMessages, HashSet<ProcedureId>)> {
+        let mut ids = HashSet::new();
+        let messages = self.load_messages_inner(Some(&mut ids)).await?;
+        Ok((messages, ids))
+    }
+
+    async fn load_messages_inner(
+        &self,
+        mut procedure_ids: Option<&mut HashSet<ProcedureId>>,
+    ) -> Result<ProcedureMessages> {
         // Keep one usable checkpoint per procedure even if keys arrive out of order.
         let mut latest = HashMap::new();
         let mut damaged = HashMap::<ProcedureId, ParsedKey>::new();
@@ -250,6 +268,14 @@ impl ProcedureStore {
                 Err(error) => return Err(error),
             };
             let Some(parsed) = ParsedKey::parse_str(&self.proc_path, &key) else {
+                // An unrecognized entry may still belong to this procedure.
+                if let Some(ids) = &mut procedure_ids
+                    && let Some(path) = key.strip_prefix(&self.proc_path)
+                    && let Some((id, _)) = path.split_once('/')
+                    && let Ok(id) = ProcedureId::parse_str(id)
+                {
+                    ids.insert(id);
+                }
                 warn!("Unknown key while loading procedures, key: {}", key);
                 continue;
             };
@@ -279,6 +305,11 @@ impl ProcedureStore {
                     }
                 }
             }
+        }
+
+        // Unreadable checkpoints are skipped below, but their owners still block repair.
+        if let Some(ids) = procedure_ids {
+            ids.extend(latest.keys().chain(damaged.keys()).copied());
         }
 
         let mut messages = HashMap::new();
@@ -736,7 +767,7 @@ mod tests {
             .await
             .unwrap();
 
-        store.delete_procedure(procedure_id).await.unwrap();
+        assert!(store.delete_procedure(procedure_id).await.unwrap());
 
         let ProcedureMessages {
             messages,
@@ -771,7 +802,7 @@ mod tests {
             .unwrap();
         store.commit_procedure(procedure_id, 2).await.unwrap();
 
-        store.delete_procedure(procedure_id).await.unwrap();
+        assert!(store.delete_procedure(procedure_id).await.unwrap());
 
         let ProcedureMessages {
             messages,

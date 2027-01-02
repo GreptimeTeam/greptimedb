@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use api::v1::SemanticType;
 use async_trait::async_trait;
-use common_catalog::consts::METRIC_ENGINE;
+use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
 use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::info;
 use serde::{Deserialize, Serialize};
-use snafu::OptionExt;
+use snafu::{OptionExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata};
+use store_api::metric_engine_consts::is_metric_engine;
 use store_api::storage::RegionId;
 use strum::AsRefStr;
 
@@ -82,9 +84,29 @@ impl ResolveColumnMetadata {
             ctx.volatile_ctx.table_meta = Some(meta);
             state
         } else {
+            if ctx.needs_legacy_primary_key_check() {
+                ensure!(
+                    self.can_sync_legacy_primary_key(&columns),
+                    error::ColumnMetadataConflictsSnafu {
+                        table_name: ctx.table_name().to_string(),
+                        table_id: ctx.table_id(),
+                    }
+                );
+            }
             ReconcileRegions::new(columns, region_ids)
         };
         Ok(state.into_next_state(ctx))
+    }
+
+    fn can_sync_legacy_primary_key(&self, columns: &[ColumnMetadata]) -> bool {
+        // Legacy SyncColumns derives the key from the tags only when the columns change.
+        self.region_metadata.iter().all(|region| {
+            let tag_ids = columns
+                .iter()
+                .filter(|c| c.semantic_type == SemanticType::Tag)
+                .map(|c| c.column_id);
+            tag_ids.eq(region.primary_key.iter().copied()) || region.column_metadatas != columns
+        })
     }
 }
 
@@ -107,7 +129,10 @@ impl State for ResolveColumnMetadata {
             .with_context(|| error::TableNotFoundSnafu {
                 table_name: table_name.to_string(),
             })?;
-        let is_metric = table_info_value.table_info.meta.engine == METRIC_ENGINE;
+        let engine = table_info_value.table_info.meta.engine.as_str();
+        let check_latest_column_order = is_metric_engine(engine)
+            || (matches!(engine, MITO_ENGINE | MITO2_ENGINE)
+                && ctx.needs_legacy_primary_key_check());
         ctx.persistent_ctx.table_info_value = Some(table_info_value);
 
         if let Some(column_metadatas) = check_column_metadatas_consistent(&self.region_metadata) {
@@ -173,10 +198,9 @@ impl State for ResolveColumnMetadata {
             ResolveStrategy::UseLatest => {
                 let (column_metadatas, mut region_ids) =
                     resolve_column_metadatas_with_latest(&self.region_metadata)?;
-                // The target follows primary key order. Even the latest metric
-                // region may store internal tags in a different order. Logical
-                // DDL compares the complete physical schemas across leaders.
-                if is_metric {
+                // Legacy SyncColumns encodes the key in tag order. Even the latest
+                // region may need reordering before the next DDL compares schemas.
+                if check_latest_column_order {
                     region_ids.extend(
                         self.region_metadata
                             .iter()

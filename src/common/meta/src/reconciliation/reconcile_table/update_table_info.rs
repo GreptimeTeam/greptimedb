@@ -51,8 +51,14 @@ impl State for UpdateTableInfo {
     async fn next(
         &mut self,
         ctx: &mut ReconcileTableContext,
-        _procedure_ctx: &ProcedureContext,
+        procedure_ctx: &ProcedureContext,
     ) -> Result<(Box<dyn State>, Status)> {
+        // A restored update rechecks the owner but cannot clear poison
+        // that appeared after the original scan.
+        if ctx.volatile_ctx.region_scan.is_none() {
+            ctx.check_poison(procedure_ctx).await?;
+        }
+
         let new_table_meta = match &ctx.volatile_ctx.table_meta {
             Some(table_meta) => table_meta.clone(),
             None => ctx.build_table_meta(&self.column_metadatas)?,

@@ -204,7 +204,7 @@ impl Runner {
             }
 
             for id in procedure_ids {
-                if let Err(e) = self.store.delete_procedure(id).await {
+                if let Err(e) = self.manager_ctx.cleanup_procedure(&self.store, id).await {
                     error!(
                         e;
                         "Runner {}-{} failed to delete procedure {}",
@@ -880,6 +880,17 @@ mod tests {
         }
     }
 
+    async fn run_root_procedure(runner: Runner) -> Arc<ManagerContext> {
+        let ctx = runner.manager_ctx.clone();
+        ctx.start();
+        ctx.procedure_tracker()
+            .finish_recovery_scan(Default::default());
+        assert!(ctx.try_insert_procedure(runner.meta.clone()));
+        runner.run().await;
+        assert!(ctx.key_lock.is_empty());
+        ctx
+    }
+
     async fn check_files(
         object_store: &ObjectStore,
         procedure_store: &ProcedureStore,
@@ -1207,25 +1218,22 @@ mod tests {
 
         let object_store = test_util::new_object_store(&dir);
         let procedure_store = Arc::new(ProcedureStore::from_object_store(object_store.clone()));
-        let mut runner = new_runner(meta.clone(), Box::new(parent), procedure_store.clone());
-        let poison_manager = Arc::new(InMemoryPoisonStore::default());
-        let manager_ctx = Arc::new(ManagerContext::new(poison_manager));
-        manager_ctx.start();
-        // Manually add this procedure to the manager ctx.
-        assert!(manager_ctx.try_insert_procedure(meta));
-        // Replace the manager ctx.
-        runner.manager_ctx = manager_ctx.clone();
-
-        runner.run().await;
-        assert!(manager_ctx.key_lock.is_empty());
+        let runner = new_runner(meta, Box::new(parent), procedure_store.clone());
+        let manager_ctx = run_root_procedure(runner).await;
 
         // Check child procedures.
         for child_id in children_ids {
             let state = manager_ctx.state(child_id).unwrap();
             assert!(state.is_done(), "{state:?}");
+            assert!(manager_ctx.procedure_tracker().can_clear_poison(child_id));
         }
         let state = manager_ctx.state(procedure_id).unwrap();
         assert!(state.is_done(), "{state:?}");
+        assert!(
+            manager_ctx
+                .procedure_tracker()
+                .can_clear_poison(procedure_id)
+        );
         // Files are removed.
         check_files(&object_store, &procedure_store, procedure_id, &[]).await;
 
@@ -1748,20 +1756,12 @@ mod tests {
 
         let object_store = test_util::new_object_store(&dir);
         let procedure_store = Arc::new(ProcedureStore::from_object_store(object_store.clone()));
-        let mut runner = new_runner(meta.clone(), Box::new(parent), procedure_store);
-        let poison_manager = Arc::new(InMemoryPoisonStore::default());
-        let manager_ctx = Arc::new(ManagerContext::new(poison_manager));
-        manager_ctx.start();
-        // Manually add this procedure to the manager ctx.
-        assert!(manager_ctx.try_insert_procedure(meta.clone()));
-        // Replace the manager ctx.
-        runner.manager_ctx = manager_ctx.clone();
-
-        // Run the runner and execute the procedure.
-        runner.run().await;
-        assert!(manager_ctx.key_lock.is_empty());
+        let runner = new_runner(meta.clone(), Box::new(parent), procedure_store);
+        let manager_ctx = run_root_procedure(runner).await;
         let err = meta.state().error().unwrap().output_msg();
         assert!(err.contains("subprocedure failed"), "{err}");
+        assert!(manager_ctx.procedure_tracker().can_clear_poison(meta.id));
+        assert!(manager_ctx.procedure_tracker().can_clear_poison(child_id));
     }
 
     #[tokio::test]

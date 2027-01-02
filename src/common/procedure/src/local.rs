@@ -18,7 +18,7 @@ mod runner;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -34,15 +34,15 @@ use tokio::sync::{Mutex as TokioMutex, Notify};
 
 use crate::error::{
     CheckStatusSnafu, DuplicateProcedureSnafu, Error, LoaderConflictSnafu, ManagerNotStartSnafu,
-    ManagerPasuedSnafu, PoisonKeyNotDefinedSnafu, ProcedureNotFoundSnafu, Result,
-    StartRemoveOutdatedMetaTaskSnafu, StopRemoveOutdatedMetaTaskSnafu,
-    TooManyRunningProceduresSnafu,
+    ManagerPasuedSnafu, PoisonKeyNotDefinedSnafu, PoisonOwnerUnresolvedSnafu,
+    ProcedureNotFoundSnafu, Result, StartRemoveOutdatedMetaTaskSnafu,
+    StopRemoveOutdatedMetaTaskSnafu, TooManyRunningProceduresSnafu, UnexpectedSnafu,
 };
 use crate::local::runner::Runner;
 use crate::procedure::{BoxedProcedureLoader, InitProcedureState, PoisonKeys, ProcedureInfo};
 use crate::rwlock::{KeyRwLock, OwnedKeyRwLockGuard};
 use crate::store::poison_store::PoisonStoreRef;
-use crate::store::{ProcedureMessage, ProcedureMessages, ProcedureStore, StateStoreRef};
+use crate::store::{ProcedureMessage, ProcedureStore, StateStoreRef};
 use crate::{
     BoxedProcedure, ContextProvider, EventTrigger, LockKey, PoisonKey, ProcedureContext,
     ProcedureId, ProcedureManager, ProcedureState, ProcedureWithId, StringKey,
@@ -244,6 +244,23 @@ impl Drop for DynamicKeyLockGuard {
     }
 }
 
+/// A poison left by a procedure that can no longer resume.
+/// Only the owner observed before the repair can be cleared.
+pub struct StalePoison {
+    store: PoisonStoreRef,
+    key: String,
+    token: String,
+}
+
+impl StalePoison {
+    /// Clears the poison after a successful repair, failing if its owner changed.
+    pub async fn clear(&self) -> Result<()> {
+        self.store
+            .delete_poison(self.key.clone(), self.token.clone())
+            .await
+    }
+}
+
 /// Shared context of the manager.
 pub(crate) struct ManagerContext {
     /// Procedure loaders. The key is the type name of the procedure which the loader returns.
@@ -263,8 +280,8 @@ pub(crate) struct ManagerContext {
     dynamic_key_lock: DynamicKeyLock,
     /// Procedures in the manager.
     procedures: RwLock<HashMap<ProcedureId, ProcedureMetaRef>>,
-    /// Running procedures.
-    running_procedures: Mutex<HashSet<ProcedureId>>,
+    /// Moves owners from execution to cleanup under the same lock.
+    procedure_tracker: Mutex<ProcedureTracker>,
     /// Ids and finished time of finished procedures.
     finished_procedures: Mutex<VecDeque<(ProcedureId, Instant)>>,
     /// Runner tasks of procedures.
@@ -310,6 +327,36 @@ impl ContextProvider for ManagerContext {
         self.poison_manager.try_put_poison(key, procedure_id).await
     }
 
+    async fn get_stale_poison(&self, key: &PoisonKey) -> Result<Option<StalePoison>> {
+        let key = key.to_string();
+        let Some(token) = self.poison_manager.get_poison(&key).await? else {
+            return Ok(None);
+        };
+        let procedure_id = ProcedureId::parse_str(&token).map_err(|e| {
+            UnexpectedSnafu {
+                err_msg: format!("Invalid owner of poison key '{key}': {e}"),
+            }
+            .build()
+        })?;
+
+        // Waiting for the owner here would keep it from acquiring the same lock.
+        let tracker = self.procedure_tracker.lock().map_err(|_| {
+            UnexpectedSnafu {
+                err_msg: "Procedure tracker lock is poisoned",
+            }
+            .build()
+        })?;
+        ensure!(
+            tracker.can_clear_poison(procedure_id),
+            PoisonOwnerUnresolvedSnafu { key, procedure_id }
+        );
+        Ok(Some(StalePoison {
+            store: self.poison_manager.clone(),
+            key,
+            token,
+        }))
+    }
+
     async fn acquire_lock(&self, key: &StringKey) -> DynamicKeyLockGuard {
         acquire_dynamic_key_lock(&self.dynamic_key_lock, key).await
     }
@@ -323,7 +370,7 @@ impl ManagerContext {
             dynamic_key_lock: Arc::new(KeyRwLock::new()),
             loaders: Mutex::new(HashMap::new()),
             procedures: RwLock::new(HashMap::new()),
-            running_procedures: Mutex::new(HashSet::new()),
+            procedure_tracker: Mutex::default(),
             finished_procedures: Mutex::new(VecDeque::new()),
             runner_tasks: Mutex::new(HashMap::new()),
             running: Arc::new(AtomicBool::new(false)),
@@ -347,7 +394,7 @@ impl ManagerContext {
 
     fn reset_runtime_state(&self) {
         self.procedures.write().unwrap().clear();
-        self.running_procedures.lock().unwrap().clear();
+        *self.procedure_tracker() = ProcedureTracker::default();
         self.finished_procedures.lock().unwrap().clear();
         for handle in self
             .runner_tasks
@@ -378,10 +425,7 @@ impl ManagerContext {
 
     fn remove_procedure(&self, procedure_id: ProcedureId) {
         self.procedures.write().unwrap().remove(&procedure_id);
-        self.running_procedures
-            .lock()
-            .unwrap()
-            .remove(&procedure_id);
+        self.procedure_tracker().running.remove(&procedure_id);
     }
 
     pub(crate) fn remove_runner_task(&self, procedure_id: ProcedureId) {
@@ -428,7 +472,21 @@ impl ManagerContext {
 
     /// Returns the number of running procedures.
     fn num_running_procedures(&self) -> usize {
-        self.running_procedures.lock().unwrap().len()
+        self.procedure_tracker().running.len()
+    }
+
+    /// Allows cleanup to drain after a panic. Poison recovery requires a healthy lock.
+    fn procedure_tracker(&self) -> MutexGuard<'_, ProcedureTracker> {
+        self.procedure_tracker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn cleanup_procedure(&self, store: &ProcedureStore, id: ProcedureId) -> Result<()> {
+        if store.delete_procedure(id).await? {
+            self.procedure_tracker().finish_cleanup(id);
+        }
+        Ok(())
     }
 
     /// Try to insert the `procedure` to the context if there is no procedure
@@ -445,8 +503,7 @@ impl ManagerContext {
             }
         }
 
-        let mut running_procedures = self.running_procedures.lock().unwrap();
-        running_procedures.insert(procedure_id);
+        self.procedure_tracker().running.insert(procedure_id);
 
         true
     }
@@ -580,11 +637,7 @@ impl ManagerContext {
         let mut finished_procedures = self.finished_procedures.lock().unwrap();
         finished_procedures.extend(procedure_ids.iter().map(|id| (*id, now)));
 
-        // Remove the procedures from the running set.
-        let mut running_procedures = self.running_procedures.lock().unwrap();
-        for procedure_id in procedure_ids {
-            running_procedures.remove(procedure_id);
-        }
+        self.procedure_tracker().begin_cleanup(procedure_ids);
     }
 
     /// Remove metadata of outdated procedures.
@@ -817,15 +870,19 @@ impl LocalManager {
         info!("LocalManager start to recover");
         let recover_start = Instant::now();
 
-        let ProcedureMessages {
-            messages,
-            rollback_messages,
-            finished_ids,
-        } = self.procedure_store.load_messages().await?;
-        let rollback_messages = rollback_messages
+        let (recovered, ids) = self.procedure_store.load_messages_for_recovery().await?;
+        // A recovered repair can acquire its lock before the owner is registered.
+        self.manager_ctx
+            .procedure_tracker()
+            .finish_recovery_scan(ids);
+
+        let finished_ids = recovered.finished_ids;
+        let rollback_messages = recovered
+            .rollback_messages
             .into_iter()
             .map(|(id, message)| (id, message, InitProcedureState::RollingBack));
-        let messages = messages
+        let messages = recovered
+            .messages
             .into_iter()
             .map(|(id, message)| (id, message, InitProcedureState::Running));
         self.submit_recovered_messages(rollback_messages.chain(messages));
@@ -837,7 +894,11 @@ impl LocalManager {
             );
 
             for procedure_id in finished_ids {
-                if let Err(e) = self.procedure_store.delete_procedure(procedure_id).await {
+                if let Err(e) = self
+                    .manager_ctx
+                    .cleanup_procedure(&self.procedure_store, procedure_id)
+                    .await
+                {
                     error!(e; "Failed to delete procedure {}", procedure_id);
                 }
             }
@@ -856,6 +917,31 @@ impl LocalManager {
     pub fn contains_loader(&self, name: &str) -> bool {
         let loaders = self.manager_ctx.loaders.lock().unwrap();
         loaders.contains_key(name)
+    }
+
+    /// Builds an execution context for testing individual steps with the manager's stores.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn context_for_test(&self) -> crate::Context {
+        crate::Context {
+            procedure_id: ProcedureId::random(),
+            provider: self.manager_ctx.clone(),
+            event_context: None,
+        }
+    }
+
+    /// Persists a root checkpoint without registering its runner.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn store_procedure_for_test(&self, submission: &ProcedureWithId) -> Result<()> {
+        self.procedure_store
+            .store_procedure_with_context(
+                submission.id,
+                0,
+                submission.procedure.type_name().to_string(),
+                submission.procedure.dump()?,
+                None,
+                submission.context.clone(),
+            )
+            .await
     }
 
     async fn check_status(&self) -> Result<()> {
@@ -976,6 +1062,59 @@ impl ProcedureManager for LocalManager {
             .values()
             .chain(messages.rollback_messages.values())
             .any(|message| type_names.contains(&message.type_name.as_str())))
+    }
+}
+
+/// Tracks procedure owners from registration through checkpoint cleanup.
+struct ProcedureTracker {
+    /// Only this set counts toward the admission limit.
+    running: HashSet<ProcedureId>,
+    /// Includes checkpoints that recovery could not load or submit.
+    pending_cleanup: HashSet<ProcedureId>,
+    /// Fresh submissions can finish while the startup scan is reading an older snapshot.
+    /// Dropped when the scan has been applied.
+    cleaned_during_scan: Option<HashSet<ProcedureId>>,
+}
+
+impl Default for ProcedureTracker {
+    fn default() -> Self {
+        Self {
+            running: HashSet::new(),
+            pending_cleanup: HashSet::new(),
+            cleaned_during_scan: Some(HashSet::new()),
+        }
+    }
+}
+
+impl ProcedureTracker {
+    fn can_clear_poison(&self, owner: ProcedureId) -> bool {
+        self.cleaned_during_scan.is_none()
+            && !self.running.contains(&owner)
+            && !self.pending_cleanup.contains(&owner)
+    }
+
+    fn finish_recovery_scan(&mut self, mut ids: HashSet<ProcedureId>) {
+        if let Some(cleaned) = self.cleaned_during_scan.take() {
+            for id in cleaned {
+                ids.remove(&id);
+            }
+        }
+        ids.extend(self.pending_cleanup.drain());
+        self.pending_cleanup = ids;
+    }
+
+    fn begin_cleanup(&mut self, ids: &[ProcedureId]) {
+        for id in ids {
+            self.running.remove(id);
+            self.pending_cleanup.insert(*id);
+        }
+    }
+
+    fn finish_cleanup(&mut self, id: ProcedureId) {
+        self.pending_cleanup.remove(&id);
+        if let Some(cleaned) = &mut self.cleaned_during_scan {
+            cleaned.insert(id);
+        }
     }
 }
 
@@ -1163,6 +1302,145 @@ mod tests {
     }
 
     #[test]
+    fn test_recovery_preserves_concurrent_cleanup() {
+        let ctx = new_test_manager_context();
+        let cleaned = ProcedureId::random();
+        let failed = ProcedureId::random();
+        let recovered = ProcedureId::random();
+        ctx.on_procedures_finish(&[cleaned, failed]);
+
+        let mut tracker = ctx.procedure_tracker();
+        tracker.finish_cleanup(cleaned);
+        assert!(!tracker.can_clear_poison(cleaned));
+
+        // The scan saw the deleted checkpoint and missed the failed cleanup.
+        tracker.finish_recovery_scan(HashSet::from([cleaned, recovered]));
+        assert!(tracker.can_clear_poison(cleaned));
+        assert!(!tracker.can_clear_poison(failed));
+        assert!(!tracker.can_clear_poison(recovered));
+    }
+
+    #[tokio::test]
+    async fn test_poison_survives_unreadable_checkpoint() {
+        let dir = create_temp_dir("unreadable_poison_owner");
+        let store = Arc::new(ObjectStateStore::new(test_util::new_object_store(&dir)));
+        let manager = LocalManager::new(
+            ManagerConfig::default(),
+            store.clone(),
+            Arc::new(InMemoryPoisonStore::new()),
+            None,
+            None,
+        );
+        let ctx = &manager.manager_ctx;
+        let key = PoisonKey::new("table/42");
+        let id = ProcedureId::random();
+        ctx.poison_manager
+            .try_put_poison(key.to_string(), id.to_string())
+            .await
+            .unwrap();
+        let path = crate::store::proc_path!(manager.procedure_store, "{id}/0000000000.step");
+        store.put(&path, vec![b'{']).await.unwrap();
+
+        manager.start().await.unwrap();
+        assert!(manager.procedure_watcher(id).is_none());
+        assert_matches!(
+            ctx.get_stale_poison(&key).await.err(),
+            Some(Error::PoisonOwnerUnresolved { procedure_id, .. }) if procedure_id == id
+        );
+        manager.stop().await.unwrap();
+
+        // The commit lets recovery delete known checkpoints, but the unknown key remains.
+        let unknown = crate::store::proc_path!(manager.procedure_store, "{id}/0000000002.unknown");
+        store.put(&unknown, vec![]).await.unwrap();
+        manager
+            .procedure_store
+            .commit_procedure(id, 1)
+            .await
+            .unwrap();
+        // The second scan sees only the unknown key.
+        for _ in 0..2 {
+            manager.start().await.unwrap();
+            assert_matches!(
+                ctx.get_stale_poison(&key).await.err(),
+                Some(Error::PoisonOwnerUnresolved { procedure_id, .. }) if procedure_id == id
+            );
+            manager.stop().await.unwrap();
+        }
+
+        store.delete(&unknown).await.unwrap();
+        manager.start().await.unwrap();
+        assert!(ctx.get_stale_poison(&key).await.unwrap().is_some());
+        manager.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_stale_poison_requires_owner_cleanup() {
+        let dir = create_temp_dir("poison_owner_cleanup");
+        let store = Arc::new(FailingRecoveryStore {
+            inner: ObjectStateStore::new(test_util::new_object_store(&dir)),
+            fail: AtomicBool::new(false),
+        });
+        let manager = LocalManager::new(
+            ManagerConfig::default(),
+            store.clone(),
+            Arc::new(InMemoryPoisonStore::new()),
+            None,
+            None,
+        );
+        manager.start().await.unwrap();
+        let ctx = &manager.manager_ctx;
+        let key = PoisonKey::new("table/42");
+        let mut owner = test_util::procedure_meta_for_test();
+        let id = owner.id;
+        owner.poison_keys = PoisonKeys::new([key.clone()]);
+        assert!(ctx.get_stale_poison(&key).await.unwrap().is_none());
+
+        assert!(ctx.try_insert_procedure(Arc::new(owner)));
+        ctx.try_put_poison(&key, id).await.unwrap();
+        assert_matches!(
+            ctx.get_stale_poison(&key).await.err(),
+            Some(Error::PoisonOwnerUnresolved { procedure_id, .. }) if procedure_id == id
+        );
+
+        ctx.on_procedures_finish(&[id]);
+        assert_eq!(ctx.num_running_procedures(), 0);
+        store.fail.store(true, AtomicOrdering::Relaxed);
+        assert!(
+            ctx.cleanup_procedure(&manager.procedure_store, id)
+                .await
+                .is_err()
+        );
+        assert_matches!(
+            ctx.get_stale_poison(&key).await.err(),
+            Some(Error::PoisonOwnerUnresolved { procedure_id, .. }) if procedure_id == id
+        );
+
+        ctx.cleanup_procedure(&manager.procedure_store, id)
+            .await
+            .unwrap();
+        // Inspecting the owner must not scan the state store again.
+        store.fail.store(true, AtomicOrdering::Relaxed);
+        let poison = ctx.get_stale_poison(&key).await.unwrap().unwrap();
+        poison.clear().await.unwrap();
+        assert!(ctx.get_stale_poison(&key).await.unwrap().is_none());
+
+        let replacement = ProcedureId::random().to_string();
+        ctx.poison_manager
+            .try_put_poison(key.to_string(), replacement.clone())
+            .await
+            .unwrap();
+        assert!(poison.clear().await.is_err());
+        assert_eq!(
+            ctx.poison_manager
+                .get_poison(&key.to_string())
+                .await
+                .unwrap(),
+            Some(replacement)
+        );
+        manager.stop().await.unwrap();
+    }
+
+    #[test]
     fn test_reset_runtime_state() {
         let ctx = new_test_manager_context();
         ctx.set_running();
@@ -1189,7 +1467,7 @@ mod tests {
                 .try_write("test.reset_runtime_state.dynamic".to_string()),
         );
         assert!(ctx.contains_procedure(procedure_id));
-        assert_eq!(1, ctx.running_procedures.lock().unwrap().len());
+        assert_eq!(1, ctx.num_running_procedures());
         assert_eq!(1, ctx.finished_procedures.lock().unwrap().len());
         assert_eq!(1, ctx.runner_tasks.lock().unwrap().len());
         assert_eq!(1, ctx.key_lock.len());
@@ -1198,7 +1476,7 @@ mod tests {
         ctx.reset_runtime_state();
 
         assert!(!ctx.contains_procedure(procedure_id));
-        assert!(ctx.running_procedures.lock().unwrap().is_empty());
+        assert_eq!(ctx.num_running_procedures(), 0);
         assert!(ctx.finished_procedures.lock().unwrap().is_empty());
         assert!(ctx.runner_tasks.lock().unwrap().is_empty());
         assert!(ctx.key_lock.is_empty());
@@ -1912,10 +2190,7 @@ mod tests {
             .unwrap();
 
         assert!(manager.manager_ctx.contains_procedure(procedure_id));
-        assert_eq!(
-            1,
-            manager.manager_ctx.running_procedures.lock().unwrap().len()
-        );
+        assert_eq!(1, manager.manager_ctx.num_running_procedures());
         assert_eq!(1, manager.manager_ctx.runner_tasks.lock().unwrap().len());
         assert_eq!(1, manager.manager_ctx.key_lock.len());
 
@@ -1924,14 +2199,7 @@ mod tests {
         assert!(dropped.load(AtomicOrdering::Relaxed));
         assert!(!manager.manager_ctx.running());
         assert!(!manager.manager_ctx.contains_procedure(procedure_id));
-        assert!(
-            manager
-                .manager_ctx
-                .running_procedures
-                .lock()
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(manager.manager_ctx.num_running_procedures(), 0);
         assert!(
             manager
                 .manager_ctx
@@ -2481,12 +2749,8 @@ mod tests {
         let manager = LocalManager::new(config, state_store, poison_manager, None, None);
         manager.start().await.unwrap();
 
-        manager
-            .manager_ctx
-            .running_procedures
-            .lock()
-            .unwrap()
-            .insert(ProcedureId::random());
+        let running = Arc::new(test_util::procedure_meta_for_test());
+        assert!(manager.manager_ctx.try_insert_procedure(running.clone()));
 
         // Submit a new procedure should fail.
         let mut procedure = ProcedureToLoad::new("submit");
@@ -2502,12 +2766,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::TooManyRunningProcedures { .. }));
 
-        manager
-            .manager_ctx
-            .running_procedures
-            .lock()
-            .unwrap()
-            .clear();
+        manager.manager_ctx.on_procedures_finish(&[running.id]);
 
         // Submit a new procedure should succeed.
         let mut procedure = ProcedureToLoad::new("submit");

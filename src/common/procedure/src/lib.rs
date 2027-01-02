@@ -28,6 +28,7 @@ pub mod test_util;
 
 pub use crate::error::{Error, Result};
 pub use crate::event::ProcedureEvent;
+pub use crate::local::StalePoison;
 pub use crate::procedure::{
     BoxedProcedure, BoxedProcedureLoader, ChildSubmissionOutcome, Context, ContextProvider,
     ContextProviderRef, EventContext, EventTrigger, LockKey, Output, ParseIdError, PoisonKey,

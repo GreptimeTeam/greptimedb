@@ -239,6 +239,16 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Cannot repair '{key}' until cleanup of procedure {procedure_id} is confirmed"
+    ))]
+    PoisonOwnerUnresolved {
+        key: String,
+        procedure_id: ProcedureId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Poison key not defined, key: '{key}', procedure_id: '{procedure_id}'"))]
     PoisonKeyNotDefined {
         key: PoisonKey,
@@ -273,6 +283,7 @@ impl ErrorExt for Error {
             | Error::ManagerNotStart { .. }
             | Error::ManagerPasued { .. }
             | Error::TooManyRunningProcedures { .. }
+            | Error::PoisonOwnerUnresolved { .. }
             | Error::RollbackProcedureRecovered { .. } => StatusCode::IllegalState,
 
             Error::RollbackNotSupported { .. } => StatusCode::Unsupported,

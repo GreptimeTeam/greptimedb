@@ -33,10 +33,10 @@ use crate::DatanodeId;
 use crate::ddl::DdlContext;
 use crate::ddl::utils::region_metadata_lister::RegionMetadataLister;
 use crate::ddl::utils::{
-    MultipleResults, add_peer_context_if_needed, extract_column_metadatas, handle_multiple_results,
-    sync_follower_regions,
+    MultipleResults, add_peer_context_if_needed, ensure_region_leaders, extract_column_metadatas,
+    handle_multiple_results, sync_follower_regions,
 };
-use crate::error::{Error, MetadataCorruptionSnafu, NoLeaderSnafu, Result};
+use crate::error::{Error, MetadataCorruptionSnafu, Result};
 use crate::key::table_info::TableInfoValue;
 use crate::node_manager::NodeManagerRef;
 use crate::peer::Peer;
@@ -73,7 +73,7 @@ impl MetricColumnIds {
     ) -> Result<Self> {
         let table = &physical.table_info;
         let table_id = table.ident.table_id;
-        check_routes(table_id, routes)?;
+        ensure_region_leaders(table_id, routes)?;
         let meta = &table.meta;
         let mut mapping = None;
         let mut legacy_next = next_column_id(meta.column_ids.iter().copied());
@@ -261,7 +261,7 @@ impl MetricColumnIds {
         table_id: TableId,
         routes: &[RegionRoute],
     ) -> Result<()> {
-        check_routes(table_id, routes)?;
+        ensure_region_leaders(table_id, routes)?;
         if self.has_mapping()
             && (!self.legacy_compatible
                 || !self.mapping_unchanged
@@ -475,14 +475,6 @@ fn describe_mismatch(regions: &[RegionMetadata]) -> String {
         }
     }
     "column definitions or primary key order differ".to_string()
-}
-
-fn check_routes(table_id: TableId, routes: &[RegionRoute]) -> Result<()> {
-    ensure!(
-        !routes.is_empty() && routes.iter().all(|r| r.leader_peer.is_some()),
-        NoLeaderSnafu { table_id }
-    );
-    Ok(())
 }
 
 #[cfg(test)]

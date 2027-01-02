@@ -13,15 +13,16 @@
 // limitations under the License.
 
 use common_procedure::{Context as ProcedureContext, Status};
-use common_telemetry::info;
+use common_telemetry::{info, warn};
 use serde::{Deserialize, Serialize};
+use snafu::ResultExt;
 use tonic::async_trait;
 
-use crate::error::Result;
+use crate::error::{ReconcilePoisonSnafu, Result};
 use crate::reconciliation::reconcile_table::{ReconcileTableContext, State};
 
-/// The state of the reconciliation end.
-/// This state is used to indicate that the reconciliation is done.
+/// Clears the poison observed before the region scan once the table schema is consistent.
+/// Reconciliation does not replay the original DDL or synchronize table options.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ReconciliationEnd;
 
@@ -34,6 +35,22 @@ impl State for ReconciliationEnd {
         procedure_ctx: &ProcedureContext,
     ) -> Result<(Box<dyn State>, Status)> {
         let table_id = ctx.table_id();
+        if let Some(scan) = &mut ctx.volatile_ctx.region_scan
+            && let Some(poison) = &scan.stale_poison
+        {
+            poison
+                .clear()
+                .await
+                .context(ReconcilePoisonSnafu { table_id })?;
+            // The runner can retry this state if committing the procedure fails.
+            scan.stale_poison = None;
+            warn!(
+                "Cleared poison for table {} (id {table_id}) after reconciling columns. \
+                 Retry any failed ALTER of table options such as skip_wal to update all regions.",
+                ctx.table_name()
+            );
+        }
+
         let table_name = ctx.table_name();
         let metrics = ctx.metrics();
 

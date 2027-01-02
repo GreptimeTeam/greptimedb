@@ -48,7 +48,7 @@ const ADD_AZ: &str = "ALTER TABLE cpu ADD COLUMN az STRING PRIMARY KEY";
 const ADD_DC: &str = "ALTER TABLE cpu ADD COLUMN dc STRING PRIMARY KEY";
 const ADD_RACK: &str = "ALTER TABLE cpu ADD COLUMN rack STRING PRIMARY KEY";
 
-fn assert_root_error_contains(err: &servers::error::Error, reason: &str) {
+fn assert_root_error_contains(err: &dyn std::error::Error, reason: &str) {
     let root = common_error::root_source(err).unwrap_or(err);
     assert!(root.to_string().contains(reason), "{err:?}");
 }
@@ -123,17 +123,16 @@ impl MetricTable {
             .unwrap()
     }
 
-    async fn reconcile(&self) {
+    async fn reconcile(&self, strategy: ResolveStrategy) -> common_procedure::Result<()> {
         let meta = &self.cluster.metasrv;
         let info = self.physical_table_info().await;
         let id = meta
             .reconciliation_manager()
-            .reconcile_table(info.table_ref(), ResolveStrategy::UseLatest)
+            .reconcile_table(info.table_ref(), strategy)
             .await
             .unwrap();
-        watcher::wait(&mut meta.procedure_manager().procedure_watcher(id).unwrap())
-            .await
-            .unwrap();
+        watcher::wait(&mut meta.procedure_manager().procedure_watcher(id).unwrap()).await?;
+        Ok(())
     }
 
     async fn physical_table_info(&self) -> TableInfo {
@@ -299,7 +298,7 @@ async fn test_partial_alter_then_reconcile() {
     table
         .assert_rejected_without_schema_change(ADD_DC, "Inconsistent physical regions")
         .await;
-    table.reconcile().await;
+    table.reconcile(ResolveStrategy::UseLatest).await.unwrap();
     table.assert_columns(4, &[("az", 3)]).await;
     execute_sql(fe, ADD_DC).await;
     table.assert_columns(5, &[("az", 3), ("dc", 4)]).await;
@@ -408,27 +407,24 @@ async fn test_recover_after_retry_exhaustion() {
     assert_eq!(ids[0]["dc"], 4);
     assert!(!ids[1].contains_key("dc"));
     assert_eq!(table.physical_table_info().await.meta.next_column_id, 4);
-    let store = KvStateStore::new(
-        table
-            .cluster
-            .metasrv
-            .table_metadata_manager()
-            .kv_backend()
-            .clone(),
-    );
+    let store = KvStateStore::new(table.cluster.metasrv.kv_backend().clone());
     let key = table_poison_key(table.id).to_string();
     let token = store.get_poison(&key).await.unwrap().unwrap();
 
     table
         .assert_rejected_without_schema_change(ADD_RACK, "Inconsistent physical regions")
         .await;
-    table.reconcile().await;
-    table.assert_columns(5, &[("dc", 4)]).await;
-    table
-        .assert_rejected_without_schema_change(ADD_RACK, "poison")
-        .await;
+    let err = table
+        .reconcile(ResolveStrategy::AbortOnConflict)
+        .await
+        .unwrap_err();
+    assert_root_error_contains(&err, "Column metadata inconsistencies");
+    assert_eq!(store.get_poison(&key).await.unwrap(), Some(token));
 
-    store.delete_poison(key, token).await.unwrap();
+    table.reconcile(ResolveStrategy::UseLatest).await.unwrap();
+    table.assert_columns(5, &[("dc", 4)]).await;
+    assert!(store.get_poison(&key).await.unwrap().is_none());
+
     execute_sql(&fe, ADD_RACK).await;
     table.assert_columns(6, &[("dc", 4), ("rack", 5)]).await;
 }
