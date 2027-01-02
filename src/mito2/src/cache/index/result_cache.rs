@@ -422,7 +422,11 @@ impl FulltextIndexKey {
                         size_of::<Vec<TokenPhrase>>()
                             + disjunction
                                 .iter()
-                                .map(|phrase| size_of::<TokenPhrase>() + phrase.phrase.len())
+                                .map(|phrase| {
+                                    size_of::<TokenPhrase>()
+                                        + phrase.tokenizer.len()
+                                        + phrase.phrase.len()
+                                })
                                 .sum::<usize>()
                     })
                     .sum::<usize>();

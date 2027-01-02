@@ -55,6 +55,9 @@ pub struct FulltextRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TokenPhrase {
+    /// Keeps cached results of one tokenizer from answering calls of another
+    /// after the column's tokenizer changes.
+    pub tokenizer: String,
     pub phrase: String,
     pub slop: u32,
 }
@@ -461,6 +464,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             (
                 target,
                 TokenPhrase {
+                    tokenizer,
                     phrase: phrase.clone(),
                     slop,
                 },
