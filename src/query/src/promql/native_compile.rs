@@ -640,6 +640,117 @@ fn set_operation(context: &Context, binary: &BinaryExpr, op: SetOp) -> Result<Na
     })
 }
 
+/// Under default `and`, chain two filters on the same aggregate or fold
+/// `A / B > c and B > 0` into `A / (B > 0) > c`. Both remove the last selector.
+///
+/// Each operand must produce one series per match key: otherwise filtering before division
+/// can hide a duplicate-match error. Arithmetic drops metadata labels, so grouping by them
+/// could also change the subsequent `and` match. The order matters: `and` keeps the left value.
+pub(crate) fn chain_same_aggregate_scalar_filters(expr: &PromExpr) -> Option<PromExpr> {
+    let PromExpr::Binary(and) = unparen(expr) else {
+        return None;
+    };
+    if and.op.id() != token::T_LAND
+        || !and.modifier.as_ref().is_none_or(|modifier| {
+            modifier.card == VectorMatchCardinality::ManyToMany
+                && modifier.matching.is_none()
+                && !modifier.return_bool
+                && modifier.fill_values == VectorMatchFillValues::default()
+        })
+    {
+        return None;
+    }
+    let PromExpr::Binary(left) = unparen(&and.lhs) else {
+        return None;
+    };
+    let PromExpr::Binary(right) = unparen(&and.rhs) else {
+        return None;
+    };
+    let left_vector = filter_vector(left)?;
+    let right_vector = filter_vector(right)?;
+    if !same_aggregate_target(right_vector) {
+        return None;
+    }
+    if left_vector == right_vector {
+        return Some(replace_filter_vector(right, unparen(&and.lhs).clone()));
+    }
+    let PromExpr::Binary(division) = left_vector else {
+        return None;
+    };
+    if division.op.id() != token::T_DIV
+        || refuses_modifier(division.modifier.as_ref())
+        || unparen(&division.rhs) != right_vector
+        || !same_aggregate_target(&division.lhs)
+    {
+        return None;
+    }
+    let mut guarded = division.clone();
+    guarded.rhs = Box::new(PromExpr::Binary(right.clone()));
+    Some(replace_filter_vector(left, PromExpr::Binary(guarded)))
+}
+
+/// Clones a filtering comparison and replaces its vector side with `vector`.
+fn replace_filter_vector(comparison: &BinaryExpr, vector: PromExpr) -> PromExpr {
+    let mut replaced = comparison.clone();
+    if replaced.lhs.value_type() == ValueType::Vector {
+        replaced.lhs = Box::new(vector);
+    } else {
+        replaced.rhs = Box::new(vector);
+    }
+    PromExpr::Binary(replaced)
+}
+
+/// The vector side of a constant scalar filtering comparison.
+fn filter_vector(comparison: &BinaryExpr) -> Option<&PromExpr> {
+    if !comparison.op.is_comparison_operator()
+        || comparison.return_bool()
+        || refuses_modifier(comparison.modifier.as_ref())
+    {
+        return None;
+    }
+    let (vector, scalar) = match (comparison.lhs.value_type(), comparison.rhs.value_type()) {
+        (ValueType::Vector, ValueType::Scalar) => {
+            (comparison.lhs.as_ref(), comparison.rhs.as_ref())
+        }
+        (ValueType::Scalar, ValueType::Vector) => {
+            (comparison.rhs.as_ref(), comparison.lhs.as_ref())
+        }
+        _ => return None,
+    };
+    constant_value(scalar)?;
+    Some(unparen(vector))
+}
+
+/// Keep numeric expressions out of the repeated subtree: AST equality does not distinguish
+/// `sum(m / 0)` from `sum(m / -0)`, which can return opposite infinities.
+fn same_aggregate_target(vector: &PromExpr) -> bool {
+    let PromExpr::Aggregate(aggregate) = unparen(vector) else {
+        return false;
+    };
+    let input_matches = match unparen(&aggregate.expr) {
+        PromExpr::VectorSelector(selector) => selector.name.is_some(),
+        PromExpr::Call(call) if call.func.name == "rate" => matches!(
+            call.args.args.as_slice(),
+            [argument] if matches!(unparen(argument.as_ref()), PromExpr::MatrixSelector(matrix) if matrix.vs.name.is_some())
+        ),
+        _ => false,
+    };
+    aggregate.param.is_none()
+        && matches!(
+            aggregate.op.id(),
+            token::T_SUM | token::T_AVG | token::T_MIN | token::T_MAX | token::T_COUNT
+        )
+        && input_matches
+        && match &aggregate.modifier {
+            None => true,
+            Some(LabelModifier::Include(labels)) => labels
+                .labels
+                .iter()
+                .all(|label| !matches!(label.as_str(), "__name__" | "__type__" | "__unit__")),
+            Some(LabelModifier::Exclude(_)) => false,
+        }
+}
+
 /// Binds `op` between two operands, at least one of them a scalar, in written order.
 ///
 /// The output is the vector side's layout, or the left scalar's grid when both are scalars (e.g.
