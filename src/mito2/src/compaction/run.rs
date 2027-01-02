@@ -15,6 +15,7 @@
 //! This file contains code to find sorted runs in a set if ranged items and
 //! along with the best way to merge these items to satisfy the desired run count.
 
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -159,15 +160,6 @@ impl Ranged for FileHandle {
     }
 }
 
-/// Tests exclusive time overlap and inclusive PK overlap in one pinned schema.
-pub(crate) fn files_overlap(
-    lhs: &FileHandle,
-    rhs: &FileHandle,
-    mapper: &PrimaryKeyRangeMapper,
-) -> bool {
-    lhs.overlap(rhs) && file_primary_keys_overlap(lhs, rhs, mapper)
-}
-
 /// Includes touching time and PK boundaries when checking file dependencies.
 pub(crate) fn files_overlap_inclusive(
     lhs: &FileHandle,
@@ -258,11 +250,43 @@ where
     }
 }
 
+/// Groups files using exclusive time overlap and inclusive primary key overlap.
+pub(crate) fn find_sorted_file_runs(
+    files: &mut [FileHandle],
+    mapper: &PrimaryKeyRangeMapper,
+) -> Vec<SortedRun<FileHandle>> {
+    // The sorted positions are stable across runs. Keep each aligned range (including
+    // unknown bounds) only for this mapper, and skip allocation for time-disjoint files.
+    let cache = OnceCell::new();
+    find_sorted_runs_by_index(files, |files, lhs, rhs| {
+        if !files[lhs].overlap(&files[rhs]) {
+            return false;
+        }
+        let ranges = cache.get_or_init(|| {
+            files
+                .iter()
+                .map(|file| file.primary_key_range(mapper))
+                .collect::<Vec<_>>()
+        });
+        match (&ranges[lhs], &ranges[rhs]) {
+            (Some(lhs), Some(rhs)) => primary_key_ranges_overlap(lhs, rhs),
+            _ => true,
+        }
+    })
+}
+
 /// Finds sorted runs using the caller's overlap test within each active time range.
 pub fn find_sorted_runs<T>(items: &mut [T], overlaps: impl Fn(&T, &T) -> bool) -> Vec<SortedRun<T>>
 where
     T: Item,
 {
+    find_sorted_runs_by_index(items, |items, lhs, rhs| overlaps(&items[lhs], &items[rhs]))
+}
+
+fn find_sorted_runs_by_index<T: Item>(
+    items: &mut [T],
+    overlaps: impl Fn(&[T], usize, usize) -> bool,
+) -> Vec<SortedRun<T>> {
     if items.is_empty() {
         return vec![];
     }
@@ -277,7 +301,7 @@ where
     while !selection.all() {
         // until all items are assigned to some sorted run.
         let mut last_pruned_start = None;
-        for (item, mut selected) in items.iter().zip(selection.iter_mut()) {
+        for (item_idx, (item, mut selected)) in items.iter().zip(selection.iter_mut()).enumerate() {
             if *selected {
                 // item is already assigned.
                 continue;
@@ -286,7 +310,7 @@ where
                 // current run is empty, just add current_item
                 selected.set(true);
                 current_run.push_item(item.clone());
-                active_run_item_indices.push(current_run.items.len() - 1);
+                active_run_item_indices.push(item_idx);
             } else {
                 // the current item does not overlap with any item in current run,
                 // then it belongs to current run. Because now we introduced primary
@@ -294,24 +318,18 @@ where
                 let (item_start, _) = item.range();
                 if last_pruned_start != Some(item_start) {
                     active_run_item_indices.retain(|idx| {
-                        let (_, run_item_end) = current_run.items[*idx].range();
+                        let (_, run_item_end) = items[*idx].range();
                         run_item_end > item_start
                     });
                     last_pruned_start = Some(item_start);
                 }
 
-                let mut overlaps_any = false;
-                for idx in &active_run_item_indices {
-                    let run_item = &current_run.items[*idx];
-                    if overlaps(run_item, item) {
-                        overlaps_any = true;
-                        break;
-                    }
-                }
+                let overlaps_any = active_run_item_indices
+                    .iter()
+                    .any(|&idx| overlaps(items, idx, item_idx));
                 if !overlaps_any {
                     // does not overlap, push to current run
                     selected.set(true);
-                    let item_idx = current_run.items.len();
                     current_run.push_item(item.clone());
                     active_run_item_indices.push(item_idx);
                 }
@@ -772,30 +790,6 @@ mod tests {
     }
 
     #[test]
-    fn test_file_overlap_time_overlap_pk_disjoint() {
-        let lhs = new_file_handle_with_size_sequence_and_primary_key_range(
-            FileId::random(),
-            0,
-            100,
-            0,
-            1,
-            10,
-            pk_range(b"a", b"f"),
-        );
-        let rhs = new_file_handle_with_size_sequence_and_primary_key_range(
-            FileId::random(),
-            50,
-            150,
-            0,
-            2,
-            10,
-            pk_range(b"x", b"z"),
-        );
-
-        assert!(!files_overlap(&lhs, &rhs, &primary_key_mapper_for_test()));
-    }
-
-    #[test]
     fn test_find_sorted_runs_collapses_pk_disjoint_files_into_one_run() {
         let mut files = vec![
             new_file_handle_with_size_sequence_and_primary_key_range(
@@ -819,10 +813,51 @@ mod tests {
         ];
 
         let ranges = primary_key_mapper_for_test();
-        let runs = find_sorted_runs(&mut files, |lhs, rhs| files_overlap(lhs, rhs, &ranges));
+        let runs = find_sorted_file_runs(&mut files, &ranges);
 
         assert_eq!(1, runs.len());
         assert_eq!(2, runs[0].items().len());
+    }
+
+    #[test]
+    fn test_sorted_file_runs_keep_key_ranges_local_to_each_pick() {
+        let file = |start, end, keys| {
+            new_file_handle_with_size_sequence_and_primary_key_range(
+                FileId::random(),
+                start,
+                end,
+                0,
+                1,
+                10,
+                keys,
+            )
+        };
+        let unknown = file(4, 6, None);
+        let mut files = [
+            file(10, 12, pk_range(b"a", b"b")),
+            file(1, 9, pk_range(b"b", b"d")),
+            unknown.clone(),
+            file(0, 10, pk_range(b"a", b"b")),
+            file(2, 8, pk_range(b"d", b"f")),
+            file(3, 7, pk_range(b"f", b"g")),
+        ];
+        let mapper = primary_key_mapper_for_test();
+        let mut run_starts = || {
+            find_sorted_file_runs(&mut files, &mapper)
+                .iter()
+                .map(|run| {
+                    run.items()
+                        .iter()
+                        .map(|file| file.time_range().0.value())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        // Touching keys conflict, touching time bounds do not. An unknown range
+        // conflicts with both runs until the file's missing statistics arrive.
+        assert_eq!(run_starts(), [vec![0, 2, 10], vec![1, 3], vec![4]]);
+        unknown.set_primary_key_range(pk_range(b"h", b"i").unwrap());
+        assert_eq!(run_starts(), [vec![0, 2, 4, 10], vec![1, 3]]);
     }
 
     #[test]
@@ -858,7 +893,7 @@ mod tests {
         ];
 
         let ranges = primary_key_mapper_for_test();
-        let runs = find_sorted_runs(&mut files, |lhs, rhs| files_overlap(lhs, rhs, &ranges));
+        let runs = find_sorted_file_runs(&mut files, &ranges);
 
         assert_eq!(2, runs.len());
         assert_eq!(2, runs[0].items().len());
@@ -920,6 +955,8 @@ mod tests {
             pk_range(b"a", b"f"),
         );
 
-        assert!(!files_overlap(&lhs, &rhs, &primary_key_mapper_for_test()));
+        let runs = find_sorted_file_runs(&mut [lhs, rhs], &primary_key_mapper_for_test());
+        assert_eq!(1, runs.len());
+        assert_eq!(2, runs[0].items().len());
     }
 }
