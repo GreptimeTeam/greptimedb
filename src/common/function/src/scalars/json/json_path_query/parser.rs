@@ -18,6 +18,7 @@ use datafusion_common::{Result, exec_datafusion_err, exec_err};
 use regex::RegexBuilder;
 
 use crate::scalars::json::json_path_query::item::{self, Method, Operator};
+use crate::scalars::json::json_path_query::temporal::{Template, TemporalMethod};
 use crate::scalars::json::json_path_query::{
     Accessor, Comparison, Expression, Index, Levels, Predicate, QueryPath, Source, Subscript,
 };
@@ -29,6 +30,8 @@ const MAX_NESTING: usize = 16;
 struct Parser<'a> {
     rest: &'a str,
     in_subscript: bool,
+    needs_identity: bool,
+    needs_temporal: bool,
 }
 
 impl QueryPath {
@@ -36,6 +39,8 @@ impl QueryPath {
         let mut parser = Parser {
             rest: path.trim(),
             in_subscript: false,
+            needs_identity: false,
+            needs_temporal: false,
         };
         let strict = parser.take("strict");
         if !strict {
@@ -47,7 +52,13 @@ impl QueryPath {
         if !parser.rest.is_empty() {
             return exec_err!("Unsupported JSONPath expression {path:?}");
         }
-        Ok(Self { strict, expression })
+        Ok(Self {
+            strict,
+            expression,
+            needs_identity: parser.needs_identity,
+            needs_temporal: parser.needs_temporal,
+            session: None,
+        })
     }
 }
 
@@ -297,9 +308,9 @@ impl Parser<'_> {
                     let quoted = self.rest.starts_with('"');
                     let name = self.name()?;
                     if !quoted && self.take("(") {
-                        let method = self.method(&name)?;
+                        let method = self.method(&name.to_ascii_lowercase())?;
                         self.expect(")")?;
-                        Accessor::Method(method)
+                        method
                     } else {
                         Accessor::Member(Some(name))
                     }
@@ -337,10 +348,45 @@ impl Parser<'_> {
         }
     }
 
-    fn method(&mut self, name: &str) -> Result<Method> {
-        Ok(match name.to_ascii_lowercase().as_str() {
+    fn method(&mut self, name: &str) -> Result<Accessor> {
+        let temporal = match name {
+            "datetime" => {
+                let template = if self.rest.starts_with(')') {
+                    None
+                } else {
+                    Some(Template::compile(&self.string()?)?)
+                };
+                Some(TemporalMethod::Infer(template))
+            }
+            "date" => Some(TemporalMethod::Date),
+            "time" | "time_tz" | "timestamp" | "timestamp_tz" => {
+                let precision = if self.rest.starts_with(')') {
+                    6
+                } else {
+                    if self.rest.starts_with(['+', '-']) {
+                        return exec_err!("time precision must be an unsigned integer");
+                    }
+                    self.integer()?.min(6) as u32
+                };
+                Some(TemporalMethod::Clock {
+                    timestamp: name.starts_with("timestamp"),
+                    zoned: name.ends_with("_tz"),
+                    precision,
+                })
+            }
+            _ => None,
+        };
+        if let Some(method) = temporal {
+            self.needs_temporal = true;
+            return Ok(Accessor::Temporal(method));
+        }
+        Ok(Accessor::Method(match name {
             "type" => Method::Type,
             "size" => Method::Size,
+            "keyvalue" => {
+                self.needs_identity = true;
+                Method::KeyValue
+            }
             "boolean" => Method::Boolean,
             "string" => Method::String,
             "floor" => Method::Floor,
@@ -363,7 +409,7 @@ impl Parser<'_> {
                 }
             }
             _ => return exec_err!("unsupported item method {name:?}"),
-        })
+        }))
     }
 
     // A sign belongs to the number only immediately after an exponent marker.

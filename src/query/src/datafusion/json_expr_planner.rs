@@ -17,7 +17,7 @@ use std::sync::Arc;
 use arrow_schema::Field;
 use arrow_schema::extension::ExtensionType;
 use common_function::scalars::json::json_get::{JsonGetWithType, parse_json_get_path};
-use common_function::scalars::json::{JSON_PATH_QUERY, JsonPathCheck};
+use common_function::scalars::json::{JSON_PATH_QUERY, JSON_PATH_QUERY_TZ, JsonPathCheck};
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::{
     Column, DFSchema, DataFusionError, ExprSchema, Result, ScalarValue, TableReference,
@@ -196,7 +196,7 @@ impl ExprPlanner for JsonExprPlanner {
         mut expr: RawScalarExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
-        if expr.func.name() == JSON_PATH_QUERY {
+        if matches!(expr.func.name(), JSON_PATH_QUERY | JSON_PATH_QUERY_TZ) {
             // Non-outer UNNEST skips null and empty lists but preserves JSON null,
             // which is a non-null binary item. Nested JSON arrays stay single items.
             return Ok(PlannerResult::Planned(datafusion_expr::unnest(
@@ -596,19 +596,26 @@ mod tests {
                 &schema,
             )
         };
-        let PlannerResult::Planned(rows) = plan(JSON_PATH_QUERY)? else {
-            panic!("expected row expansion");
-        };
-        assert_eq!(rows.get_type(&schema)?, DataType::BinaryView);
-        let Expr::Unnest(unnest) = rows else {
-            panic!("expected UNNEST");
-        };
-        assert!(!unnest.outer);
-        assert_eq!(
-            unnest.expr.get_type(&schema)?,
-            DataType::new_list(DataType::BinaryView, true)
-        );
-        for name in ["json_path_query_array", "json_path_query_first"] {
+        for name in [JSON_PATH_QUERY, JSON_PATH_QUERY_TZ] {
+            let PlannerResult::Planned(rows) = plan(name)? else {
+                panic!("expected row expansion");
+            };
+            assert_eq!(rows.get_type(&schema)?, DataType::BinaryView);
+            let Expr::Unnest(unnest) = rows else {
+                panic!("expected UNNEST");
+            };
+            assert!(!unnest.outer);
+            assert_eq!(
+                unnest.expr.get_type(&schema)?,
+                DataType::new_list(DataType::BinaryView, true)
+            );
+        }
+        for name in [
+            "json_path_query_array",
+            "json_path_query_first",
+            "json_path_query_array_tz",
+            "json_path_query_first_tz",
+        ] {
             assert!(matches!(plan(name)?, PlannerResult::Original(_)));
         }
         Ok(())

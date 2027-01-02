@@ -232,15 +232,95 @@ The [silent evaluation rules](#ninth-milestone-suppress-evaluation-errors) apply
 
 `JsonExprPlanner` emits the four-argument calls before type coercion, so views and distributed queries use the same functions as local queries. The two-argument functions keep their legacy JSONB semantics. A **text** left operand still selects GreptimeDB's term matcher: `'cat!' @@ 'cat'` is a text search, not a JSON path. Use `parse_json` for JSON text. Put spaces around the operators to distinguish them from identifiers and `@@` session variables in GreptimeDB's dialect.
 
-## Follow-up milestones
+## Eleventh milestone: object and temporal methods
 
-11. Add `.keyvalue()` after defining object identity across duplicate selections and generated objects. On `[{"x":1},{"x":1}]`, `$[1,0,1].keyvalue().id` must repeat the first ID in the third position and use a different second ID. PostgreSQL uses storage-specific offsets; content equality alone cannot distinguish identical siblings. Treat timezone-dependent date/time conversions separately from immutable functions.
+### Object members
+
+`.keyvalue()` returns one object per member with `key`, `value` and `id` fields. The value retains its JSON type, including JSON null. Pairs follow PostgreSQL JSONB key order: shorter UTF-8 byte strings first, then byte order. An empty object contributes no items. Lax mode unwraps one array level. Applying the method to a non-object raises an item error, subject to the same predicate and `silent` rules as other methods.
+
+```sql
+SELECT json_to_string(json_path_query_array(
+    parse_json('{"price":3,"id":null}'), '$.keyvalue()'
+));
+-- [{"id":0,"key":"id","value":null},{"id":0,"key":"price","value":3}]
+
+SELECT json_to_string(json_path_query(j, '$.meta.keyvalue() ? (@.value != null).key')) AS name
+FROM events;
+```
+
+IDs identify source objects **within one path evaluation**, not across SQL calls or rows. The document root has ID zero. On `[{"x":1},{"x":1}]`, `$[1,0,1].keyvalue().id` repeats the first ID in the third position and uses a different second ID. PostgreSQL uses physical JSONB offsets. GreptimeDB assigns opaque integers by source location, so compare identity relationships, not the exact non-root numbers. The evaluator tracks variables, member names and resolved array indexes only for expressions containing `.keyvalue()`. A filter retains its candidate's location. Each emitted pair is itself a new object for subsequent methods.
+
+### Temporal methods
+
+Temporal methods accept JSON strings. `.datetime()` infers the type from a date (`YYYY-MM-DD`), time (`HH:MM:SS`), or timestamp (date and time separated by `T` or a space). Times and timestamps accept up to six fractional digits and an optional numeric offset, `Z`, `UTC` or `GMT`. The result is a typed scalar **inside** the path. `.type()` distinguishes `date`, `time without time zone`, `time with time zone`, `timestamp without time zone` and `timestamp with time zone`. `.string()` explicitly converts the scalar to text. The query functions return ISO strings in JSON, not a new stored JSON2 type.
+
+| Method | Result |
+| --- | --- |
+| `.datetime("template")` | Infer the type from the template instead of the ISO forms. |
+| `.date()` | Date, including the calendar day of a timestamp. |
+| `.time([p])`, `.time_tz([p])` | Time without or with an offset. A date alone is not a time. |
+| `.timestamp([p])`, `.timestamp_tz([p])` | Timestamp without or with an offset. A date supplies midnight; a time alone has no date. |
+
+The optional precision `p` is an unsigned integer, capped at six. Rounding can produce `24:00:00` for a clock, or carry a timestamp into the next day. Timestamp ties round away from `2000-01-01`, PostgreSQL's epoch. A date compares with an unzoned timestamp at midnight. Zoned timestamps compare by instant, not by the spelling of the offset. Zoned times compare by UTC clock without wrapping, then by seconds west of UTC. Incomparable types produce unknown. For example, on `"2024-01-01"`, `$.date() == "2024-01-01"` produces `[null]`, whereas `$.date() == "2024-01-01".date()` produces `[true]`.
+
+```sql
+SELECT json_to_string(json_path_query_array(
+    parse_json('"2024-02-29T23:59:59.995"'), '$.timestamp(2)'
+));
+-- ["2024-03-01T00:00:00"]
+
+SELECT json_to_string(json_path_query_first(
+    parse_json('"29/02/2024"'), '$.datetime("DD/MM/YYYY")'
+));
+-- "2024-02-29"
+
+SELECT json_to_string(json_path_query_array(
+    parse_json('["2024-02-28","invalid","2024-03-01"]'),
+    '$[*] ? (@.date() >= $cut.date())', parse_json('{"cut":"2024-02-29"}')
+));
+-- ["2024-03-01"]
+```
+
+Templates support calendar years (`Y` through `YYYY`), `MM`, English `MON` and `MONTH`, `DD`, ordinal `DDD`, `HH24`, `HH12` or `HH`, `MI`, `SS`, `MS`, `US`, `FF1` through `FF6`, `AM`/`PM` (also dotted), `TZ`, `TZH` and `TZM`. Punctuation and quoted literals match the input. Use `TZH:TZM` for `+05:30` and `TZHTZM` for `+0530`. This is a subset of PostgreSQL formatting: no localized names, ISO week calendars, era tokens, repeated fields, or server-specific timezone abbreviations. Unsupported template syntax fails at path compilation. Invalid input for a supported template or target is an item error, subject to predicate and `silent` handling.
+
+### Session timezones
+
+The original functions and `@?` / `@@` remain immutable. Reading an explicit offset does not need a session. Assigning an offset to a local timestamp, converting an instant to a local date or clock, and comparing zoned with unzoned values require the session timezone. The immutable calls reject these operations even with `silent = true`. In particular, use a session-aware function to extract `.time_tz()` from a zoned timestamp: PostgreSQL 18.7 also consults the session in that case, even in its ordinary function.
+
+Use `json_path_query_tz`, `json_path_query_array_tz`, `json_path_query_first_tz`, `json_path_exists_tz` and `json_path_match_tz` for these conversions. They are stable functions with the same optional `vars` and `silent` arguments. Both Boolean variants use SQL/JSON even with two arguments. `json_path_query_tz` expands rows in the SELECT list. A named timezone uses the date's historical offset. For skipped local times use the pre-transition offset; for repeated times use the later instant. For a clock without a date the session's current calendar date supplies the offset, sampled once per batch.
+
+```sql
+SET TIME_ZONE = 'Asia/Shanghai';
+SELECT json_to_string(json_path_query_first_tz(
+    parse_json('"2024-02-29T23:59:59Z"'), '$.timestamp()'
+));
+-- "2024-03-01T07:59:59"
+SET TIME_ZONE = 'UTC';
+```
+
+### Separate SQL-standard work
 
 Address SQL-standard `JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY` and `JSON_TABLE` separately: they need SQL grammar, `PASSING`, result coercion, wrappers and `ON EMPTY`/`ON ERROR` policies.
 
 ## Verification
 
-Run `RUST_MIN_STACK=8388608 cargo nextest run -p common-function -p query -p datatypes -p mito2` and `cargo sqlness bare -t ':(atat|json_path_(query|filter|check|methods|rows|projection|silent|operators|operator_scan|operator_compat))$'`. Verify typed and remainder fields before and after flush, SQL nulls, explicit JSON nulls, missing fields, array and object traversal, and strict errors. Keep legacy JSON cases passing. No storage format, protocol or configuration changes are required.
+Run the dedicated SQLness suite on the head of the stack. The prefix selects all `json_path_*.sql` files in `tests/cases/standalone/common/function/json/`, including cases inherited from earlier milestones. SQLness runs the same files in standalone and distributed mode. The broader selection also checks legacy JSON, JSON2 storage, text `@@` and `UNNEST`.
+
+```sh
+cargo sqlness bare -t ':json_path_.*$'
+cargo sqlness bare -t ':(atat|unnest|json.*)$'
+RUST_MIN_STACK=8388608 cargo nextest run -p common-function -p query -p datatypes -p mito2
+```
+
+| Milestones | SQLness cases (omit `json_path_`) | What to check |
+| --- | --- | --- |
+| 1–4 | `query`, `filter`, `check`, `expressions` | Presence, lexical scope, ordered traversal, three-valued predicates, regex flags and evaluation limits |
+| 5–6 | `methods`, `expressions` | Arithmetic, precision, conversions and invalid operands |
+| 7–8 | `rows`, `projection` | Row counts, duplicate order, padding, projected reads and full-document fallback |
+| 9–10 | `silent`, `operators`, `operator_scan`, `operator_compat` | Completed matches, error boundaries, operator dispatch, precedence and protocols |
+| 11 | `keyvalue`, `keyvalue_scan`, `keyvalue_identity` | Member order, source identity, generated pairs and filters over typed and unexpanded members |
+| 11 | `temporal`, `temporal_templates`, `temporal_tz`, `temporal_scan`, `temporal_session` | Typed comparisons, templates, rounding, session changes, daylight saving transitions and view execution |
+| Across milestones | `consumers` | The same dynamic paths, bindings and `silent` flags through all ten functions before and after flush; distinguish SQL `NULL`, JSON null, empty sequences and errors |
 
 Compare the operators directly with PostgreSQL's `doc::jsonb @? p::jsonpath` and `doc::jsonb @@ p::jsonpath`. For a PostgreSQL function reference use `jsonb_path_query`, `jsonb_path_query_array`, `jsonb_path_query_first`, `jsonb_path_exists` and `jsonb_path_match` with equivalent `jsonb` documents and variables. Compare JSON values rather than serialized whitespace. Keep SQL `NULL` distinct from JSON `null`, and compare errors separately. For example, this PostgreSQL 18.7 query demonstrates why testing for a match is different from testing for an item:
 

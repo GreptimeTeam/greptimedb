@@ -16,7 +16,9 @@ mod access;
 mod item;
 mod parser;
 mod predicate;
+mod temporal;
 
+use std::collections::HashMap;
 use std::fmt::{self, Display};
 use std::sync::{Arc, LazyLock};
 
@@ -33,11 +35,12 @@ use jsonb::{OwnedJsonb, RawJsonb};
 use regex::Regex;
 use snafu::Snafu;
 
-use crate::function::Function;
-use crate::scalars::json::JSON_PATH_QUERY;
+use self::temporal::{SessionZone, Temporal, TemporalMethod};
+use crate::function::{Function, find_function_context};
 use crate::scalars::json::json_path_exists::JsonPathExistsFunction;
 use crate::scalars::json::json_path_match::JsonPathMatchFunction;
 use crate::scalars::json::json_path_query::item::{Method, Operator};
+use crate::scalars::json::{JSON_PATH_QUERY, JSON_PATH_QUERY_TZ};
 use crate::scalars::udf::create_udf;
 
 /// Consumes an ordered SQL/JSON item sequence without converting items to SQL scalars.
@@ -75,8 +78,19 @@ impl Function for JsonPathQuery {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        self.invoke(self.name(), args, None)
+    }
+}
+
+impl JsonPathQuery {
+    fn invoke(
+        &self,
+        name: &str,
+        args: ScalarFunctionArgs,
+        session: Option<SessionZone>,
+    ) -> Result<ColumnarValue> {
         let output = BinaryViewBuilder::with_capacity(args.number_rows);
-        map_paths(self.name(), args, output, |path, root, vars, silent| {
+        map_paths(name, args, session, output, |path, root, vars, silent| {
             path.query(root, vars, *self, silent)
         })
     }
@@ -128,17 +142,92 @@ impl Function for JsonPathRows {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        Self::invoke(self.name(), args, None)
+    }
+}
+
+impl JsonPathRows {
+    fn invoke(
+        name: &str,
+        args: ScalarFunctionArgs,
+        session: Option<SessionZone>,
+    ) -> Result<ColumnarValue> {
         let output = ListBuilder::with_capacity(BinaryViewBuilder::new(), args.number_rows);
-        map_paths(self.name(), args, output, |path, root, vars, silent| {
+        map_paths(name, args, session, output, |path, root, vars, silent| {
             let items = path.items(root, vars, silent)?;
             Ok(Some(items.into_iter().map(Some)))
         })
     }
 }
 
+/// Session-aware SQL/JSON functions are stable, not immutable. Unlike the
+/// legacy Boolean overloads, even two arguments select SQL/JSON semantics.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum TzFunction {
+    Query(JsonPathQuery),
+    Rows,
+    Check(JsonPathCheck),
+}
+
+impl Display for TzFunction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name().to_ascii_uppercase())
+    }
+}
+
+impl Function for TzFunction {
+    fn name(&self) -> &str {
+        match self {
+            Self::Query(JsonPathQuery::Array) => "json_path_query_array_tz",
+            Self::Query(JsonPathQuery::First) => "json_path_query_first_tz",
+            Self::Rows => JSON_PATH_QUERY_TZ,
+            Self::Check(JsonPathCheck::Exists) => "json_path_exists_tz",
+            Self::Check(JsonPathCheck::Match) => "json_path_match_tz",
+        }
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: LazyLock<Signature> = LazyLock::new(|| Signature {
+            volatility: Volatility::Stable,
+            ..QUERY_SIGNATURE.clone()
+        });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        validate_types(self.name(), types)?;
+        Ok(self.output_type())
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs<'_>) -> Result<FieldRef> {
+        path_field(self.name(), args, self.output_type())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let session = Some(SessionZone::new(
+            find_function_context(&args)?.query_ctx.timezone(),
+        ));
+        match self {
+            Self::Query(query) => query.invoke(self.name(), args, session),
+            Self::Rows => JsonPathRows::invoke(self.name(), args, session),
+            Self::Check(check) => check.invoke_with_session(self.name(), args, session),
+        }
+    }
+}
+
+impl TzFunction {
+    fn output_type(self) -> DataType {
+        match self {
+            Self::Query(_) => DataType::BinaryView,
+            Self::Rows => DataType::new_list(DataType::BinaryView, true),
+            Self::Check(_) => DataType::Boolean,
+        }
+    }
+}
+
 /// Passing variables opts in to SQL/JSON. The two-argument calls still
 /// use their original JSONB parser, coercions and error policies.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub enum JsonPathCheck {
     Exists,
     Match,
@@ -195,8 +284,17 @@ impl JsonPathCheck {
 
     /// Applies the Boolean consumer to each SQL/JSON sequence in the batch.
     pub(crate) fn invoke(self, name: &str, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        self.invoke_with_session(name, args, None)
+    }
+
+    fn invoke_with_session(
+        self,
+        name: &str,
+        args: ScalarFunctionArgs,
+        session: Option<SessionZone>,
+    ) -> Result<ColumnarValue> {
         let output = BooleanBuilder::with_capacity(args.number_rows);
-        map_paths(name, args, output, |path, root, vars, silent| {
+        map_paths(name, args, session, output, |path, root, vars, silent| {
             self.check(path, root, vars, silent)
         })
     }
@@ -269,6 +367,7 @@ fn path_field(name: &str, args: ReturnFieldArgs<'_>, output: DataType) -> Result
 fn map_paths<T>(
     name: &str,
     args: ScalarFunctionArgs,
+    session: Option<SessionZone>,
     mut output: impl ArrayBuilder + Extend<Option<T>>,
     consume: impl Fn(&QueryPath, RawJsonb<'_>, Option<RawJsonb<'_>>, bool) -> EvalResult<Option<T>>,
 ) -> Result<ColumnarValue> {
@@ -313,7 +412,11 @@ fn map_paths<T>(
             // Reuse a literal path across the batch without retaining arbitrary path columns.
             let compiled = match &cached {
                 Some((previous, compiled)) if *previous == path => compiled,
-                _ => &cached.insert((path, QueryPath::parse(path)?)).1,
+                _ => {
+                    let mut compiled = QueryPath::parse(path)?;
+                    compiled.session = session.clone();
+                    &cached.insert((path, compiled)).1
+                }
             };
             consume(compiled, RawJsonb::new(doc), parameters, silent)
                 .map_err(|e| exec_datafusion_err!("Failed to evaluate JSONPath {path:?}: {e}"))
@@ -345,6 +448,7 @@ pub fn projected_json_path_member(function: &str, path: &str) -> Option<String> 
             Accessor::Member(_)
             | Accessor::Array(None)
             | Accessor::Method(_)
+            | Accessor::Temporal(_)
             | Accessor::Descendants(_) => true,
             Accessor::Array(Some(indices)) => indices.iter().all(|i| {
                 matches!(i.start, Index::Position(_))
@@ -356,6 +460,9 @@ pub fn projected_json_path_member(function: &str, path: &str) -> Option<String> 
 }
 
 struct QueryPath {
+    needs_identity: bool,
+    needs_temporal: bool,
+    session: Option<SessionZone>,
     strict: bool,
     expression: Expression,
 }
@@ -386,6 +493,7 @@ enum Accessor {
     Array(Option<Vec<Subscript>>),
     Descendants(Levels),
     Method(Method),
+    Temporal(TemporalMethod),
     Filter(Predicate),
 }
 
@@ -397,7 +505,7 @@ impl Accessor {
     fn unwraps_array(&self) -> bool {
         match self {
             Self::Method(Method::Type | Method::Size) => false,
-            Self::Method(_) | Self::Member(_) | Self::Filter(_) => true,
+            Self::Method(_) | Self::Temporal(_) | Self::Member(_) | Self::Filter(_) => true,
             Self::Array(_) | Self::Descendants(_) => false,
         }
     }
@@ -447,6 +555,8 @@ enum PathError {
     Item { reason: &'static str },
     #[snafu(display("{reason}"))]
     Parameters { reason: String },
+    #[snafu(display("conversion requires a session time zone; use a json_path_*_tz function"))]
+    TimezoneRequired,
     #[snafu(display("expected a single Boolean result"))]
     ExpectedBoolean,
     #[snafu(display("JSONPath evaluation limit exceeded"))]
@@ -468,6 +578,8 @@ type EvalResult<T> = Result<T, PathError>;
 #[derive(Clone, Copy)]
 struct Scope<'a> {
     current: RawJsonb<'a>,
+    current_id: u64,
+    current_time: Option<Temporal>,
     last: Option<i64>,
     descended: bool,
     /// The caller handles evaluation errors (a predicate or a silent query).
@@ -479,11 +591,54 @@ struct Evaluation<'a> {
     root: RawJsonb<'a>,
     vars: Option<RawJsonb<'a>>,
     remaining: usize,
+    identities: Option<Box<ObjectIds>>,
+    needs_temporal: bool,
+    session: Option<&'a SessionZone>,
+}
+
+// Binary accessors return owned copies. Neither their addresses nor their
+// contents identify the source object. Intern each navigation edge per row,
+// sharing the same namespace between all operands and filter candidates.
+#[derive(Hash, Eq, PartialEq)]
+enum Edge {
+    Variable(String),
+    Member(u64, String),
+    Index(u64, usize),
+}
+
+#[derive(Default)]
+struct ObjectIds {
+    next: u64,
+    locations: HashMap<Edge, u64>,
+}
+
+impl ObjectIds {
+    fn child(&mut self, edge: Edge) -> u64 {
+        *self.locations.entry(edge).or_insert_with(|| {
+            self.next += 1;
+            self.next
+        })
+    }
+
+    fn generated(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+}
+
+/// Metadata preserved by filters, recursive descent and lax singleton wrapping.
+/// Only paths containing keyvalue() allocate child IDs. A temporal scalar carries
+/// its type alongside the ISO string, never inside stored JSON.
+#[derive(Default)]
+struct Lineage {
+    parent: u64,
+    children: Vec<u64>,
+    temporal: Option<Temporal>,
 }
 
 impl QueryPath {
     fn context<'a>(
-        &self,
+        &'a self,
         root: RawJsonb<'a>,
         vars: Option<RawJsonb<'a>>,
         silent: bool,
@@ -501,9 +656,14 @@ impl QueryPath {
             root,
             vars,
             remaining: 1 << 20,
+            identities: self.needs_identity.then(Box::default),
+            needs_temporal: self.needs_temporal,
+            session: self.session.as_ref(),
         };
         let scope = Scope {
             current: root,
+            current_id: 0,
+            current_time: None,
             last: None,
             descended: false,
             suppress_errors: silent,
@@ -551,6 +711,14 @@ impl Evaluation<'_> {
     fn charge(&mut self, units: usize) -> EvalResult<()> {
         self.remaining = self.remaining.checked_sub(units).ok_or(PathError::Limit)?;
         Ok(())
+    }
+
+    /// Bound bulk identity allocations before expanding a wildcard or range.
+    fn track_children(&mut self, count: usize) -> EvalResult<Option<&mut ObjectIds>> {
+        if self.identities.is_some() {
+            self.charge(count)?;
+        }
+        Ok(self.identities.as_deref_mut())
     }
 
     /// Follow just the leftmost branch of a simple lax path. A miss (including
@@ -604,7 +772,7 @@ impl Evaluation<'_> {
             return self.evaluate(expr, scope);
         }
         let mut items = Vec::new();
-        let result = self.visit(expr, scope, &mut |item| {
+        let result = self.visit(expr, scope, &mut |item, _| {
             items.push(item);
             false
         });
@@ -631,13 +799,15 @@ impl Evaluation<'_> {
             }
             Expression::Unary { negative, operand } => self.unary(*negative, operand, scope),
             Expression::Arithmetic(first, rest) => self.arithmetic(first, rest, scope),
-            // A recursive descent can recover at the starting container even
-            // within an operand. Propagate any error from its descendants.
+            // The visitor carries object identity across branches. It also
+            // handles level-zero recovery in recursive predicate operands.
             Expression::Path(_, steps)
-                if scope.suppress_errors && steps.iter().any(Accessor::includes_self) =>
+                if self.identities.is_some()
+                    || self.needs_temporal
+                    || (scope.suppress_errors && steps.iter().any(Accessor::includes_self)) =>
             {
                 let mut items = Vec::new();
-                self.visit(expr, scope, &mut |item| {
+                self.visit(expr, scope, &mut |item, _| {
                     items.push(item);
                     false
                 })?;
@@ -716,11 +886,11 @@ impl Evaluation<'_> {
             && let Some(values) = item.array_values()?
         {
             for value in values {
-                self.apply_one(step, value.as_raw(), scope, out)?;
+                self.apply_one(step, value.as_raw(), scope, out, &mut Lineage::default())?;
             }
             Ok(())
         } else {
-            self.apply_one(step, item, scope, out)
+            self.apply_one(step, item, scope, out, &mut Lineage::default())
         }
     }
 
@@ -730,6 +900,7 @@ impl Evaluation<'_> {
         item: RawJsonb<'_>,
         scope: Scope<'_>,
         out: &mut Vec<OwnedJsonb>,
+        lineage: &mut Lineage,
     ) -> EvalResult<()> {
         self.charge(1)?;
         match step {
@@ -738,6 +909,8 @@ impl Evaluation<'_> {
                     condition,
                     Scope {
                         current: item,
+                        current_id: lineage.parent,
+                        current_time: lineage.temporal,
                         ..scope
                     },
                 )? == Some(true)
@@ -746,20 +919,47 @@ impl Evaluation<'_> {
                 }
                 Ok(())
             }
-            Accessor::Member(name) => {
-                Self::member(name.as_deref(), item, self.strict && !scope.descended, out)
+            Accessor::Member(name) => self.member(
+                name.as_deref(),
+                item,
+                self.strict && !scope.descended,
+                out,
+                lineage,
+            ),
+            Accessor::Temporal(method) => {
+                self.charge(1 + item.len() / 64 + method.cost())?;
+                let value = method.convert(item, lineage.temporal, self.session)?;
+                lineage.temporal = Some(value);
+                out.push(jsonb::to_owned_jsonb(&value.to_string())?);
+                Ok(())
             }
-            Accessor::Method(method) => self.method(*method, item, scope, out),
-            Accessor::Array(indices) => self.array(indices.as_deref(), item, scope, out),
-            Accessor::Descendants(levels) => self.descendants(levels, item, out),
+            Accessor::Method(Method::KeyValue) => self.key_value(item, out, lineage),
+            Accessor::Method(method) => match (method, lineage.temporal.take()) {
+                (Method::Type, Some(value)) => {
+                    out.push(jsonb::to_owned_jsonb(&value.type_name())?);
+                    Ok(())
+                }
+                (Method::String, Some(_)) => {
+                    out.push(item.to_owned());
+                    Ok(())
+                }
+                (_, Some(_)) if !matches!(method, Method::Size) => Err(PathError::Item {
+                    reason: "cannot convert a temporal scalar to a number or Boolean",
+                }),
+                _ => self.method(*method, item, scope, out),
+            },
+            Accessor::Array(indices) => self.array(indices.as_deref(), item, scope, out, lineage),
+            Accessor::Descendants(levels) => self.descendants(levels, item, out, lineage),
         }
     }
 
     fn member(
+        &mut self,
         name: Option<&str>,
         item: RawJsonb<'_>,
         strict: bool,
         out: &mut Vec<OwnedJsonb>,
+        lineage: &mut Lineage,
     ) -> EvalResult<()> {
         // Both jsonb accessors already return None for a non-object. Only
         // strict mode needs to distinguish that from a missing member.
@@ -771,6 +971,11 @@ impl Evaluation<'_> {
         }
         if let Some(name) = name {
             if let Some(value) = item.get_by_name(name, false)? {
+                if let Some(ids) = &mut self.identities {
+                    lineage
+                        .children
+                        .push(ids.child(Edge::Member(lineage.parent, name.to_owned())));
+                }
                 out.push(value);
             } else if strict {
                 return StructuralSnafu {
@@ -779,7 +984,15 @@ impl Evaluation<'_> {
                 .fail();
             }
         } else if let Some(entries) = item.object_each()? {
-            out.extend(entries.into_iter().map(|(_, value)| value));
+            let mut tracking = self.track_children(entries.len())?;
+            for (name, value) in entries {
+                if let Some(ids) = &mut tracking {
+                    lineage
+                        .children
+                        .push(ids.child(Edge::Member(lineage.parent, name)));
+                }
+                out.push(value);
+            }
         }
         Ok(())
     }
@@ -980,23 +1193,11 @@ mod tests {
             "strict $[*] == $[*]",
         ] {
             let expr = QueryPath::parse(path).unwrap();
-            let mut evaluation = Evaluation {
-                root: doc.as_raw(),
-                vars: None,
-                strict: expr.strict,
-                remaining: 5,
-            };
+            let (mut evaluation, scope) = expr.context(doc.as_raw(), None, false).unwrap();
+            evaluation.remaining = 5;
             assert!(
                 matches!(
-                    evaluation.evaluate(
-                        &expr.expression,
-                        Scope {
-                            current: doc.as_raw(),
-                            last: None,
-                            descended: false,
-                            suppress_errors: false,
-                        }
-                    ),
+                    evaluation.evaluate(&expr.expression, scope),
                     Err(PathError::Limit)
                 ),
                 "{path}"
@@ -1224,6 +1425,260 @@ mod tests {
                 "{doc} {path}"
             );
         }
+    }
+
+    #[test]
+    fn test_temporal_values() {
+        for (input, path, expected) in [
+            ("2024-02-29", "$.datetime().type()", r#"["date"]"#),
+            ("2024-02-29", r#"$.date() == "2024-02-29""#, "[null]"),
+            (
+                "2024-02-29",
+                r#"$.date() == "2024-02-29T00:00:00".datetime()"#,
+                "[true]",
+            ),
+            (
+                "2024-02-29",
+                r#"$.date() ? (@ == $.date())[0].type()"#,
+                r#"["date"]"#,
+            ),
+            ("2024-02-29", r#"$.date() like_regex "2024""#, "[null]"),
+            (
+                "2024-02-29",
+                r#"$.date().string() like_regex "2024""#,
+                "[true]",
+            ),
+            (
+                "2024-02-29T23:59:59.995",
+                "$.timestamp(2)",
+                r#"["2024-03-01T00:00:00"]"#,
+            ),
+            (
+                "1999-12-31 23:59:59.5",
+                "$.timestamp(0)",
+                r#"["1999-12-31T23:59:59"]"#,
+            ),
+            (
+                "2000-01-01 00:00:00.5",
+                "$.timestamp(0)",
+                r#"["2000-01-01T00:00:01"]"#,
+            ),
+            ("23:59:59.999999", "$.time(2)", r#"["24:00:00"]"#),
+            (
+                "12:34:56.000001-00:30",
+                "$.time_tz(9)",
+                r#"["12:34:56.000001-00:30"]"#,
+            ),
+            (
+                "12:00:00+02",
+                r#"$.time_tz() < "10:00:00Z".time_tz()"#,
+                "[true]",
+            ),
+            (
+                "2024-02-29T23:30:00-02:00",
+                r#"$.timestamp_tz() == "2024-03-01T01:30:00Z".datetime()"#,
+                "[true]",
+            ),
+            ("20240229", r#"$.datetime("YYYYMMDD")"#, r#"["2024-02-29"]"#),
+            ("20240229", r#"$.datetime("YYYYDDD")"#, r#"["2024-08-16"]"#),
+            (
+                "23:59:59.9999",
+                r#"$.datetime("HH24:MI:SS.FF3")"#,
+                r#"["24:00:00"]"#,
+            ),
+            (
+                "29-Feb-24 01:12 PM",
+                r#"$.datetime("DD-Mon-YY HH12:MI AM")"#,
+                r#"["2024-02-29T13:12:00"]"#,
+            ),
+            (
+                "2024-02-29T12:00:00Z",
+                r#"$.datetime("YYYY-MM-DD\"T\"HH24:MI:SSTZ")"#,
+                r#"["2024-02-29T12:00:00+00:00"]"#,
+            ),
+            (
+                "2024/02/29 12:00:00.12+0530",
+                r#"$.datetime("YYYY/MM/DD HH24:MI:SS.MSTZHTZM")"#,
+                r#"["2024-02-29T12:00:00.12+05:30"]"#,
+            ),
+        ] {
+            let doc = serde_json::to_string(input).unwrap();
+            assert_eq!(
+                query(&doc, path, JsonPathQuery::Array).as_deref(),
+                Some(expected),
+                "{input} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_temporal_errors() {
+        for path in [
+            "$.time(-1)",
+            "$.time(1.5)",
+            "$.date(0)",
+            "$.datetime(1)",
+            r#"$.datetime("bogus")"#,
+        ] {
+            assert!(QueryPath::parse(path).is_err(), "{path}");
+        }
+        for text in [
+            "2023-02-29",
+            "2024-01-32",
+            "12:00",
+            "24:00:00",
+            "12:00:60",
+            "12:00:00+16",
+            "12:00:00+00:60",
+            "12:00:00.1234567",
+            "2024-01-01T12:00:00junk",
+        ] {
+            let input = jsonb::to_owned_jsonb(&text).unwrap();
+            let path = QueryPath::parse("$.datetime()").unwrap();
+            assert!(
+                matches!(
+                    path.items(input.as_raw(), None, false),
+                    Err(PathError::Item { .. })
+                ),
+                "{text}"
+            );
+            assert!(path.items(input.as_raw(), None, true).unwrap().is_empty());
+        }
+        let doc = r#"["2024-01-01","bad","2024-03-01"]"#.parse::<OwnedJsonb>().unwrap();
+        let path = QueryPath::parse("strict $[*].date()").unwrap();
+        let prefix = path
+            .query(doc.as_raw(), None, JsonPathQuery::Array, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prefix.to_string(), r#"["2024-01-01"]"#);
+        assert_eq!(
+            JsonPathCheck::Exists
+                .check(&path, doc.as_raw(), None, true)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_temporal_timezone_boundary() {
+        use common_time::Timezone;
+        assert_eq!(TzFunction::Rows.signature().volatility, Volatility::Stable);
+        assert_eq!(JsonPathRows.signature().volatility, Volatility::Immutable);
+        let zone = SessionZone::new(Timezone::from_tz_string("America/New_York").unwrap());
+        for (input, path, expected) in [
+            (
+                "2024-01-01",
+                "$.timestamp_tz()",
+                r#"["2024-01-01T00:00:00-05:00"]"#,
+            ),
+            (
+                "2024-07-01",
+                "$.timestamp_tz()",
+                r#"["2024-07-01T00:00:00-04:00"]"#,
+            ),
+            (
+                "2024-03-10T02:30:00",
+                "$.timestamp_tz()",
+                r#"["2024-03-10T02:30:00-05:00"]"#,
+            ),
+            (
+                "2024-11-03T01:30:00",
+                "$.timestamp_tz()",
+                r#"["2024-11-03T01:30:00-05:00"]"#,
+            ),
+            ("2024-03-01T02:30:00Z", "$.date()", r#"["2024-02-29"]"#),
+            ("2024-03-01T02:30:00Z", "$.time()", r#"["21:30:00"]"#),
+            (
+                "2024-03-01",
+                r#"$.date() == "2024-03-01T05:00:00Z".datetime()"#,
+                "[true]",
+            ),
+        ] {
+            let input = jsonb::to_owned_jsonb(&input).unwrap();
+            let mut path = QueryPath::parse(path).unwrap();
+            assert!(matches!(
+                path.items(input.as_raw(), None, true),
+                Err(PathError::TimezoneRequired)
+            ));
+            path.session = Some(zone.clone());
+            let result = path
+                .query(input.as_raw(), None, JsonPathQuery::Array, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn test_key_value_pairs() {
+        let array = |doc, path| query(doc, path, JsonPathQuery::Array).unwrap();
+        assert_eq!(array("{}", "$.keyvalue()"), "[]");
+        assert_eq!(
+            array(r#"{"long":[1,null],"x":true}"#, "$.keyvalue()"),
+            r#"[{"id":0,"key":"x","value":true},{"id":0,"key":"long","value":[1,null]}]"#
+        );
+        assert_eq!(
+            array(
+                r#"{"a.b":null,"c":{"x":1}}"#,
+                r#"$.keyvalue() ? (@.key == "a.b").value"#
+            ),
+            "[null]"
+        );
+        assert!(QueryPath::parse("$.keyvalue(1)").is_err());
+        assert!(!QueryPath::parse("$.keyvalue").unwrap().needs_identity);
+        let empty = "{}".parse::<OwnedJsonb>().unwrap();
+        let path = QueryPath::parse("$.keyvalue()").unwrap();
+        let (mut eval, _) = path.context(empty.as_raw(), None, true).unwrap();
+        eval.remaining = 2;
+        assert!(matches!(eval.track_children(3), Err(PathError::Limit)));
+        let path = QueryPath::parse("strict $[*].keyvalue().value").unwrap();
+        let root = r#"[{"x":true},2,{"y":false}]"#.parse::<OwnedJsonb>().unwrap();
+        assert!(matches!(
+            path.items(root.as_raw(), None, false),
+            Err(PathError::Item { .. })
+        ));
+        assert_eq!(
+            path.items(root.as_raw(), None, true).unwrap(),
+            vec!["true".parse::<OwnedJsonb>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn test_key_value_locations() {
+        let root = r#"[{"x":1},{"x":1}]"#.parse::<OwnedJsonb>().unwrap();
+        for path in [
+            "$[1,0,1].keyvalue().id",
+            "$[last,0 to last].keyvalue().id",
+            "$[1,0,1] ? (@.x == 1).keyvalue().id",
+        ] {
+            let path = QueryPath::parse(path).unwrap();
+            for silent in [false, true] {
+                let ids = path.items(root.as_raw(), None, silent).unwrap();
+                assert_eq!(ids.len(), 3);
+                assert_eq!(ids[0], ids[2]);
+                assert_ne!(ids[0], ids[1]);
+            }
+        }
+        for path in [
+            "$[0].keyvalue().id != $[1].keyvalue().id",
+            "$.keyvalue().id == $[1].keyvalue().id",
+            "strict $.**{1}.keyvalue().id == $[0].keyvalue().id",
+            "$[*] ? (@.keyvalue().id == $[1].keyvalue().id).keyvalue().id == $[1].keyvalue().id",
+        ] {
+            let expr = QueryPath::parse(path).unwrap();
+            assert_eq!(
+                JsonPathCheck::Match
+                    .check(&expr, root.as_raw(), None, false)
+                    .unwrap(),
+                Some(true),
+                "{path}"
+            );
+        }
+        let generated = QueryPath::parse("$[1,1].keyvalue().keyvalue().id").unwrap();
+        let ids = generated.items(root.as_raw(), None, false).unwrap();
+        assert_eq!(ids.len(), 6);
+        assert_eq!(ids[0], ids[2]);
+        assert_ne!(ids[0], ids[3]);
     }
 
     #[test]

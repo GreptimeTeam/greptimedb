@@ -16,7 +16,7 @@ use jsonb::core::JsonbItemType;
 use jsonb::{Number, OwnedJsonb, RawJsonb};
 
 use crate::scalars::json::json_path_query::{
-    EvalResult, Evaluation, Index, Levels, Scope, StructuralSnafu, Subscript,
+    Edge, EvalResult, Evaluation, Index, Levels, Lineage, Scope, StructuralSnafu, Subscript,
 };
 
 impl Index {
@@ -39,6 +39,7 @@ impl Evaluation<'_> {
         item: RawJsonb<'_>,
         scope: Scope<'_>,
         out: &mut Vec<OwnedJsonb>,
+        lineage: &mut Lineage,
     ) -> EvalResult<()> {
         let len = item.array_length()?;
         if self.strict && len.is_none() {
@@ -51,6 +52,13 @@ impl Evaluation<'_> {
             .fail();
         }
         let Some(indices) = indices else {
+            if let Some(len) = len
+                && let Some(ids) = self.track_children(len)?
+            {
+                lineage
+                    .children
+                    .extend((0..len).map(|i| ids.child(Edge::Index(lineage.parent, i))));
+            }
             match item.array_values()? {
                 Some(values) if out.is_empty() => *out = values,
                 Some(values) => out.extend(values),
@@ -83,6 +91,14 @@ impl Evaluation<'_> {
             let (start, end) = (start.max(0), end.min(size - 1));
             if start > end {
                 continue;
+            }
+            if len.is_some()
+                && let Some(ids) = self.track_children((end - start + 1) as usize)?
+            {
+                lineage.children.extend(
+                    (start as usize..=end as usize)
+                        .map(|i| ids.child(Edge::Index(lineage.parent, i))),
+                );
             }
             if len.is_none() {
                 self.charge(1 + item.len() / 64)?;
@@ -133,11 +149,12 @@ impl Evaluation<'_> {
         levels: &Levels,
         item: RawJsonb<'_>,
         out: &mut Vec<OwnedJsonb>,
+        lineage: &mut Lineage,
     ) -> EvalResult<()> {
         // A reversed stack gives depth-first document order without recursive calls
         // on arbitrarily nested input. Level zero is the input itself.
-        let mut stack = vec![(item.to_owned(), 0)];
-        while let Some((value, depth)) = stack.pop() {
+        let mut stack = vec![(item.to_owned(), 0, lineage.parent)];
+        while let Some((value, depth, id)) = stack.pop() {
             self.charge(1 + value.len() / 64)?;
             let raw = value.as_raw();
             let kind = raw.jsonb_item_type()?;
@@ -151,12 +168,27 @@ impl Evaluation<'_> {
             };
             if visit_children {
                 if let Some(children) = raw.array_values()? {
-                    stack.extend(children.into_iter().rev().map(|v| (v, depth + 1)));
+                    let mut tracking = self.track_children(children.len())?;
+                    for (i, child) in children.into_iter().enumerate().rev() {
+                        let child_id = tracking
+                            .as_mut()
+                            .map_or(0, |ids| ids.child(Edge::Index(id, i)));
+                        stack.push((child, depth + 1, child_id));
+                    }
                 } else if let Some(entries) = raw.object_each()? {
-                    stack.extend(entries.into_iter().rev().map(|(_, v)| (v, depth + 1)));
+                    let mut tracking = self.track_children(entries.len())?;
+                    for (name, child) in entries.into_iter().rev() {
+                        let child_id = tracking
+                            .as_mut()
+                            .map_or(0, |ids| ids.child(Edge::Member(id, name)));
+                        stack.push((child, depth + 1, child_id));
+                    }
                 }
             }
             if select {
+                if self.identities.is_some() {
+                    lineage.children.push(id);
+                }
                 out.push(value);
             }
         }
