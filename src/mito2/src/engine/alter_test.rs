@@ -604,6 +604,280 @@ async fn check_sync_columns_primary_key_order(flat_format: bool, explicit_primar
 }
 
 #[tokio::test]
+async fn test_sync_columns_rejects_field_id_rebind_preserves_sst_and_manifest() {
+    use api::v1::value::ValueData;
+    use api::v1::{ColumnDataType, ColumnSchema as PbColumnSchema, Row, Value};
+    use store_api::region_request::RegionCompactRequest;
+
+    for flat_format in [false, true] {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                default_flat_format: flat_format,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1052, 9);
+        let request = CreateRequestBuilder::new().build();
+        let table_dir = request.table_dir.clone();
+        env.get_schema_metadata_manager()
+            .register_region_table_info(
+                region_id.table_id(),
+                "ot_rebind_guard",
+                "greptime",
+                "public",
+                None,
+                env.get_kv_backend(),
+            )
+            .await;
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Alter(RegionAlterRequest {
+                    kind: AlterKind::AddColumns {
+                        columns: vec![AddColumn {
+                            column_metadata: ColumnMetadata {
+                                column_schema: ColumnSchema::new(
+                                    "col_a",
+                                    ConcreteDataType::string_datatype(),
+                                    true,
+                                ),
+                                semantic_type: SemanticType::Field,
+                                column_id: 4140,
+                            },
+                            location: None,
+                        }],
+                    },
+                }),
+            )
+            .await
+            .unwrap();
+
+        let schema = vec![
+            PbColumnSchema {
+                column_name: "tag_0".to_string(),
+                datatype: ColumnDataType::String as i32,
+                semantic_type: SemanticType::Tag as i32,
+                ..Default::default()
+            },
+            PbColumnSchema {
+                column_name: "field_0".to_string(),
+                datatype: ColumnDataType::Float64 as i32,
+                semantic_type: SemanticType::Field as i32,
+                ..Default::default()
+            },
+            PbColumnSchema {
+                column_name: "ts".to_string(),
+                datatype: ColumnDataType::TimestampMillisecond as i32,
+                semantic_type: SemanticType::Timestamp as i32,
+                ..Default::default()
+            },
+            PbColumnSchema {
+                column_name: "col_a".to_string(),
+                datatype: ColumnDataType::String as i32,
+                semantic_type: SemanticType::Field as i32,
+                ..Default::default()
+            },
+        ];
+
+        // Flush row 1 to Parquet SST, keep row 2 in MemTable.
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: vec![Row {
+                    values: vec![
+                        Value {
+                            value_data: Some(ValueData::StringValue("k1".into())),
+                        },
+                        Value {
+                            value_data: Some(ValueData::F64Value(1.5)),
+                        },
+                        Value {
+                            value_data: Some(ValueData::TimestampMillisecondValue(1000)),
+                        },
+                        Value {
+                            value_data: Some(ValueData::StringValue("val_from_sst".into())),
+                        },
+                    ],
+                }],
+            },
+        )
+        .await;
+        flush_region(&engine, region_id, None).await;
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema,
+                rows: vec![Row {
+                    values: vec![
+                        Value {
+                            value_data: Some(ValueData::StringValue("k2".into())),
+                        },
+                        Value {
+                            value_data: Some(ValueData::F64Value(2.5)),
+                        },
+                        Value {
+                            value_data: Some(ValueData::TimestampMillisecondValue(2000)),
+                        },
+                        Value {
+                            value_data: Some(ValueData::StringValue("val_from_mem".into())),
+                        },
+                    ],
+                }],
+            },
+        )
+        .await;
+
+        let before_meta = engine.get_region(region_id).unwrap().metadata();
+        let before_manifest = engine
+            .get_region(region_id)
+            .unwrap()
+            .region_ctx
+            .manifest_version()
+            .await;
+        let before_rows = RecordBatches::try_collect(
+            engine
+                .scan_to_stream(region_id, ScanRequest::default())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .pretty_print()
+        .unwrap();
+
+        // Compact before rejected reconciliation.
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Compact(RegionCompactRequest::default()),
+            )
+            .await
+            .unwrap();
+        let manifest_after_pre_compact = engine
+            .get_region(region_id)
+            .unwrap()
+            .region_ctx
+            .manifest_version()
+            .await;
+
+        // Same-type rebind (String -> String) must be rejected.
+        let mut same_type_rebind = before_meta.column_metadatas.clone();
+        same_type_rebind
+            .iter_mut()
+            .find(|c| c.column_id == 4140)
+            .unwrap()
+            .column_schema
+            .name = "col_b".to_string();
+        let err = engine
+            .handle_request(
+                region_id,
+                RegionRequest::Alter(RegionAlterRequest {
+                    kind: AlterKind::SyncColumns {
+                        column_metadatas: same_type_rebind,
+                        primary_key: vec![],
+                    },
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        let msg = format!("{err:?}");
+        assert!(msg.contains("4140"), "{msg}");
+        assert!(msg.contains("col_a"), "{msg}");
+        assert!(msg.contains("col_b"), "{msg}");
+
+        // Different-type rebind (String -> Int64) must also be rejected.
+        let mut diff_type_rebind = before_meta.column_metadatas.clone();
+        diff_type_rebind
+            .iter_mut()
+            .find(|c| c.column_id == 4140)
+            .unwrap()
+            .column_schema =
+            ColumnSchema::new("col_c_int", ConcreteDataType::int64_datatype(), true);
+        let err = engine
+            .handle_request(
+                region_id,
+                RegionRequest::Alter(RegionAlterRequest {
+                    kind: AlterKind::SyncColumns {
+                        column_metadatas: diff_type_rebind,
+                        primary_key: vec![],
+                    },
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+
+        // Metadata, manifest version, and scan output must be completely unchanged.
+        let after_meta = engine.get_region(region_id).unwrap().metadata();
+        let after_manifest = engine
+            .get_region(region_id)
+            .unwrap()
+            .region_ctx
+            .manifest_version()
+            .await;
+        assert_eq!(after_meta, before_meta);
+        assert_eq!(after_manifest, manifest_after_pre_compact);
+        assert!(after_manifest >= before_manifest);
+
+        // Compact after rejected reconciliation and reopen from disk.
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Compact(RegionCompactRequest::default()),
+            )
+            .await
+            .unwrap();
+        reopen_region(&engine, region_id, table_dir.clone(), true, HashMap::new()).await;
+        let reopened_meta = engine.get_region(region_id).unwrap().metadata();
+        assert_eq!(reopened_meta.column_metadatas, before_meta.column_metadatas);
+        let reopened_rows = RecordBatches::try_collect(
+            engine
+                .scan_to_stream(region_id, ScanRequest::default())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .pretty_print()
+        .unwrap();
+        assert_eq!(reopened_rows, before_rows);
+
+        // Valid SyncColumns (drop col_a + add col_b with fresh ID 4141) still succeeds.
+        let mut valid_drop_readd = reopened_meta.column_metadatas.clone();
+        valid_drop_readd.retain(|c| c.column_id != 4140);
+        valid_drop_readd.push(ColumnMetadata {
+            column_schema: ColumnSchema::new("col_b", ConcreteDataType::string_datatype(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 4141,
+        });
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Alter(RegionAlterRequest {
+                    kind: AlterKind::SyncColumns {
+                        column_metadatas: valid_drop_readd,
+                        primary_key: vec![],
+                    },
+                }),
+            )
+            .await
+            .unwrap();
+        let final_meta = engine.get_region(region_id).unwrap().metadata();
+        assert!(final_meta.column_by_name("col_a").is_none());
+        assert_eq!(final_meta.column_by_name("col_b").unwrap().column_id, 4141);
+    }
+}
+
+#[tokio::test]
 async fn test_alter_region() {
     test_alter_region_with_format(false).await;
     test_alter_region_with_format(true).await;

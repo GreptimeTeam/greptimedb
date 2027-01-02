@@ -561,4 +561,52 @@ mod test {
             1
         );
     }
+
+    #[tokio::test]
+    async fn test_metric_sync_columns_rejects_field_id_rebind() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let physical_region_id = env.default_physical_region_id();
+        let data_region_id = utils::to_data_region_id(physical_region_id);
+
+        let before = env.mito().get_metadata(data_region_id).await.unwrap();
+        let field = before
+            .column_metadatas
+            .iter()
+            .find(|c| c.semantic_type == SemanticType::Field)
+            .unwrap();
+        let field_id = field.column_id;
+        let field_name = field.column_schema.name.clone();
+
+        let mut rebound = before.column_metadatas.clone();
+        rebound
+            .iter_mut()
+            .find(|c| c.column_id == field_id)
+            .unwrap()
+            .column_schema
+            .name = "rebound_field".to_string();
+
+        let err = env
+            .data_region()
+            .alter_region_options(
+                physical_region_id,
+                RegionAlterRequest {
+                    kind: AlterKind::SyncColumns {
+                        column_metadatas: rebound,
+                        primary_key: vec![],
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        let msg = format!("{err:?}");
+        assert!(msg.contains(&field_id.to_string()), "{msg}");
+        assert!(msg.contains(&field_name), "{msg}");
+        assert!(msg.contains("rebound_field"), "{msg}");
+
+        let after = env.mito().get_metadata(data_region_id).await.unwrap();
+        assert_eq!(after.schema_version, before.schema_version);
+        assert_eq!(after.column_metadatas, before.column_metadatas);
+    }
 }

@@ -1111,6 +1111,141 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_replayed_reconcile_regions_rejects_field_id_rebind_before_dispatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let table_id = 42;
+        let r0 = RegionId::new(table_id, 0);
+        let r1 = RegionId::new(table_id, 1);
+        let mut table_info = new_test_table_info_with_name(table_id, "ot_replay");
+        table_info.meta.engine = MITO_ENGINE.to_string();
+        table_info.meta.column_ids = vec![0, 1, 2];
+        let name_to_ids = table_info.name_to_ids().unwrap();
+        let base = build_column_metadata_from_table_info(
+            table_info.meta.schema.column_schemas(),
+            &table_info.meta.primary_key_indices,
+            &name_to_ids,
+        )
+        .unwrap();
+        let mut r0_cols = base.clone();
+        r0_cols.push(ColumnMetadata {
+            column_schema: ColumnSchema::new("col_a", ConcreteDataType::string_datatype(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 3,
+        });
+        let mut r1_cols = base;
+        r1_cols.push(ColumnMetadata {
+            column_schema: ColumnSchema::new("col_b", ConcreteDataType::string_datatype(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 3,
+        });
+
+        let mut r0_meta = build_region_metadata(r0, &r0_cols);
+        r0_meta.schema_version = 1;
+        let mut r1_meta = build_region_metadata(r1, &r1_cols);
+        r1_meta.schema_version = 2;
+
+        let alter_count = Arc::new(AtomicUsize::new(0));
+        let alter_count_clone = alter_count.clone();
+        let (tx, _rx) = mpsc::channel(8);
+        let handler = DatanodeWatcher::new(tx).with_handler(move |_, req| match req.body {
+            Some(Body::ListMetadata(list)) => {
+                let metas = list
+                    .region_ids
+                    .iter()
+                    .map(|id| {
+                        if *id == r0.as_u64() {
+                            Some(r0_meta.clone())
+                        } else {
+                            Some(r1_meta.clone())
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let mut resp = RegionResponse::new(0);
+                resp.metadata = serde_json::to_vec(&metas).unwrap();
+                Ok(resp)
+            }
+            Some(Body::Alter(_)) => {
+                alter_count_clone.fetch_add(1, Ordering::SeqCst);
+                panic!("SyncColumns must not be dispatched on conflicting Field ID");
+            }
+            _ => Ok(RegionResponse::new(0)),
+        });
+
+        let ddl_context = new_ddl_context(Arc::new(MockDatanodeManager::new(handler)));
+        let route = |region_id, peer_id| RegionRoute {
+            region: Region::new_test(region_id),
+            leader_peer: Some(Peer::empty(peer_id)),
+            ..Default::default()
+        };
+        let table_metadata_manager = ddl_context.table_metadata_manager.clone();
+        let routes = vec![route(r0, 1), route(r1, 2)];
+        table_metadata_manager
+            .create_table_metadata(
+                table_info,
+                TableRouteValue::physical(routes.clone()),
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+        let table_info_val = table_metadata_manager
+            .table_info_manager()
+            .get(table_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let replay_json = json!({
+            "state": {
+                "reconcile_table_state": "ReconcileRegions",
+                "column_metadatas": r1_cols,
+                "region_ids": [r0],
+            },
+            "persistent_ctx": {
+                "table_id": table_id,
+                "table_name": {
+                    "catalog_name": "greptime",
+                    "schema_name": "public",
+                    "table_name": "ot_replay",
+                },
+                "resolve_strategy": "UseLatest",
+                "table_info_value": table_info_val,
+                "physical_table_route": PhysicalTableRouteValue::new(routes),
+                "is_subprocedure": false,
+            }
+        })
+        .to_string();
+
+        let mut procedure = ReconcileTableProcedure::from_json(
+            Context {
+                node_manager: ddl_context.node_manager,
+                table_metadata_manager: ddl_context.table_metadata_manager,
+                cache_invalidator: ddl_context.cache_invalidator,
+            },
+            &replay_json,
+        )
+        .unwrap();
+        let procedure_ctx = new_test_procedure_context();
+        let mut got_err = None;
+        for _ in 0..4 {
+            match procedure.execute(&procedure_ctx).await {
+                Ok(status) if status.is_done() => break,
+                Ok(_) => continue,
+                Err(e) => {
+                    got_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let err = got_err.expect("replayed procedure must reject Field ID rebind");
+        let msg = format!("{err:?}");
+        assert!(msg.contains('3'), "{msg}");
+        assert!(msg.contains("col_a"), "{msg}");
+        assert!(msg.contains("col_b"), "{msg}");
+        assert_eq!(alter_count.load(Ordering::SeqCst), 0);
+    }
+
     fn test_procedure(is_subprocedure: bool) -> ReconcileTableProcedure {
         ReconcileTableProcedure::new(
             test_context(),

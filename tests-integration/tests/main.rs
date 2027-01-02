@@ -34,6 +34,7 @@ mod json2;
 mod jsonbench;
 mod metadata_aggr;
 mod metric_column_ids;
+mod reconcile_field_id;
 #[macro_use]
 mod sql;
 #[macro_use]
