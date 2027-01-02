@@ -15,7 +15,7 @@
 //! Per-thread execution token observed by SIGPROF. Zero means unbound.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use uuid::Uuid;
 
@@ -48,7 +48,12 @@ impl Token {
         }
         let mut registry = self.registry();
         let capturing = registry.finished.is_some();
-        let Some(meta) = registry.active.get_mut(&self.0) else {
+        let Some(meta) = registry
+            .active
+            .get_mut(self.index())
+            .and_then(Option::as_mut)
+            .filter(|m| m.token == self)
+        else {
             return;
         };
         // The weak reference keeps the allocation address unique, but not its contents.
@@ -66,14 +71,14 @@ impl Token {
         let weak = Arc::downgrade(plan);
         let mut lazy = Plan {
             address,
-            display: Arc::new(move || weak.upgrade().map(|p| display(&p))),
+            display: Box::new(move || weak.upgrade().map(|p| display(&p))),
             snapshot: None,
         };
         let pending = capturing.then(|| lazy.prepare());
         meta.plan = Some(lazy);
         drop(registry);
         if let Some((format, snapshot)) = pending {
-            snapshot.get_or_init(|| format());
+            snapshot.get_or_init(format);
         }
     }
 
@@ -97,7 +102,18 @@ impl Token {
     }
 }
 
-type Formatter = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+// Clone the weak plan handle only when starting a capture.
+trait FormatPlan: Fn() -> Option<String> + Send + Sync {
+    fn clone_box(&self) -> Box<dyn FormatPlan>;
+}
+
+impl<F: Fn() -> Option<String> + Clone + Send + Sync + 'static> FormatPlan for F {
+    fn clone_box(&self) -> Box<dyn FormatPlan> {
+        Box::new(self.clone())
+    }
+}
+
+type Formatter = Box<dyn FormatPlan>;
 type Snapshot = Arc<OnceLock<Option<String>>>;
 
 struct Plan {
@@ -112,12 +128,13 @@ impl Plan {
     fn prepare(&mut self) -> (Formatter, Snapshot) {
         let snapshot = Snapshot::default();
         self.snapshot = Some(snapshot.clone());
-        (self.display.clone(), snapshot)
+        (self.display.clone_box(), snapshot)
     }
 }
 
 #[cfg_attr(not(all(unix, feature = "pprof")), allow(dead_code))]
 struct Metadata {
+    token: Token,
     query_id: Uuid,
     statement_number: usize,
     plan: Option<Plan>,
@@ -128,6 +145,10 @@ type Statements = HashMap<u64, Metadata>;
 // Tokens encode a generation and a slot. Only the first and last owner
 // touch a shard for lifecycle management. Its children share one atomic, not a registry lock.
 const SHARDS: usize = 64;
+// Reuse hot metadata for a short burst, then spread long-lived executions
+// and completed samples across the per-shard budgets.
+const SHARD_BATCH: usize = 32;
+static CAPTURING: AtomicBool = AtomicBool::new(false);
 const MAX_ENTRIES: usize = 1 << 16;
 const PER_SHARD: usize = MAX_ENTRIES / SHARDS;
 const COUNT_BITS: u32 = 24;
@@ -135,9 +156,8 @@ const COUNT_MASK: u64 = (1 << COUNT_BITS) - 1;
 
 #[derive(Default)]
 struct Registry {
-    allocated: usize,
     free: Vec<usize>,
-    active: Statements,
+    active: Vec<Option<Metadata>>,
     finished: Option<Statements>,
 }
 
@@ -153,6 +173,9 @@ impl Token {
     fn slot(self) -> usize {
         self.0 as usize % MAX_ENTRIES
     }
+    fn index(self) -> usize {
+        self.slot() % PER_SHARD
+    }
     fn registry(self) -> std::sync::MutexGuard<'static, Registry> {
         REGISTRY[self.slot() / PER_SHARD].0.lock().unwrap()
     }
@@ -161,41 +184,52 @@ impl Token {
 #[cfg(test)]
 static TEST_REGISTRY: Mutex<()> = Mutex::new(());
 
+#[cfg(test)]
+fn reuse_slot(old: Token) -> Registration {
+    (0..SHARDS * SHARD_BATCH)
+        .map(|_| Registration::new(Uuid::default(), 2))
+        .find(|r| r.token().slot() == old.slot())
+        .unwrap()
+}
+
 pub struct Registration(Token);
 
 impl Registration {
     pub fn new(query_id: Uuid, statement_number: usize) -> Self {
-        // Spread requests from one thread across shards too: their children
-        // may be running on different workers and outlive the submitter.
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         thread_local! {
-            static CURSOR: std::cell::Cell<usize> = std::cell::Cell::new(NEXT.fetch_add(1, Ordering::Relaxed));
+            static CURSOR: std::cell::Cell<usize> = std::cell::Cell::new(
+                NEXT.fetch_add(1, Ordering::Relaxed).wrapping_mul(SHARD_BATCH + 1)
+            );
         }
-        let start =
-            CURSOR.with(|cursor| cursor.replace(cursor.get().wrapping_add(1) % SHARDS) % SHARDS);
+        let cursor = CURSOR.with(|cursor| cursor.replace(cursor.get().wrapping_add(1)));
+        // During capture, distribute even short bursts across retention budgets.
+        let start = if CAPTURING.load(Ordering::Relaxed) {
+            cursor
+        } else {
+            cursor / SHARD_BATCH
+        } % SHARDS;
         for offset in 0..SHARDS {
             let shard = (start + offset) % SHARDS;
             let mut registry = REGISTRY[shard].0.lock().unwrap();
             let slot = if let Some(slot) = registry.free.pop() {
                 slot
-            } else if registry.allocated < PER_SHARD {
-                let slot = shard * PER_SHARD + registry.allocated;
-                registry.allocated += 1;
+            } else if registry.active.len() < PER_SHARD {
+                let slot = shard * PER_SHARD + registry.active.len();
+                registry.active.push(None);
                 slot
             } else {
                 continue;
             };
             let generation = (OWNERS[slot].load(Ordering::Relaxed) >> COUNT_BITS) + 1;
             let id = generation * MAX_ENTRIES as u64 + slot as u64;
-            registry.active.insert(
-                id,
-                Metadata {
-                    query_id,
-                    statement_number,
-                    plan: None,
-                    conflicting: false,
-                },
-            );
+            registry.active[Token(id).index()] = Some(Metadata {
+                token: Token(id),
+                query_id,
+                statement_number,
+                plan: None,
+                conflicting: false,
+            });
             OWNERS[slot].store((generation << COUNT_BITS) | 1, Ordering::Release);
             return Self(Token(id));
         }
@@ -240,7 +274,7 @@ impl Drop for Registration {
         if previous >> COUNT_BITS < u64::MAX >> COUNT_BITS {
             registry.free.push(slot);
         }
-        if let Some(labels) = registry.active.remove(&token.0)
+        if let Some(labels) = registry.active[token.index()].take()
             && let Some(finished) = registry.finished.as_mut()
             && finished.len() < PER_SHARD
         {
@@ -252,9 +286,7 @@ impl Drop for Registration {
 #[cfg(all(unix, feature = "pprof"))]
 pub(crate) mod capture {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
-    static CAPTURING: AtomicBool = AtomicBool::new(false);
     pub(crate) struct Capture(());
     impl Capture {
         pub(crate) fn begin() -> pprof::Result<Self> {
@@ -269,12 +301,13 @@ pub(crate) mod capture {
                     registry.finished = Some(HashMap::new());
                     registry
                         .active
-                        .values_mut()
+                        .iter_mut()
+                        .flatten()
                         .filter_map(|meta| meta.plan.as_mut().map(Plan::prepare))
                         .collect::<Vec<_>>()
                 };
                 for (format, snapshot) in pending {
-                    snapshot.get_or_init(|| format());
+                    snapshot.get_or_init(format);
                 }
             }
             // No samples exist yet. A busy shard may have filled its entire
@@ -300,7 +333,9 @@ pub(crate) mod capture {
                         let registry = Token(id).registry();
                         let meta = registry
                             .active
-                            .get(&id)
+                            .get(Token(id).index())
+                            .and_then(Option::as_ref)
+                            .filter(|m| m.token.0 == id)
                             .or_else(|| registry.finished.as_ref()?.get(&id))?;
                         (
                             meta.query_id,
@@ -330,7 +365,12 @@ pub(crate) mod capture {
             for shard in REGISTRY.iter() {
                 let mut registry = shard.0.lock().unwrap();
                 let finished = registry.finished.take();
-                for plan in registry.active.values_mut().filter_map(|m| m.plan.as_mut()) {
+                for plan in registry
+                    .active
+                    .iter_mut()
+                    .flatten()
+                    .filter_map(|m| m.plan.as_mut())
+                {
                     plan.snapshot = None;
                 }
                 drop(registry);
@@ -372,6 +412,34 @@ pub(crate) mod capture {
             .get(&token.0)?
             .iter()
             .find_map(|(key, value)| (*key == "physical_plan").then(|| value.clone()))
+    }
+
+    #[test]
+    fn capture_spreads_short_bursts_across_shards() {
+        let _test = TEST_REGISTRY.lock().unwrap();
+        let _capture = Capture::begin().unwrap();
+        let shards: std::collections::HashSet<_> = (0..SHARDS)
+            .map(|_| Registration::new(Uuid::default(), 1).token().slot() / PER_SHARD)
+            .collect();
+        assert_eq!(shards.len(), SHARDS);
+    }
+
+    #[test]
+    fn recycled_slot_keeps_finished_and_active_labels_separate() {
+        let _test = TEST_REGISTRY.lock().unwrap();
+        let capture = Capture::begin().unwrap();
+        let old = Registration::new(Uuid::default(), 1).token();
+        let replacement = reuse_slot(old);
+        let new = replacement.token();
+        old.record_plan(&Arc::new(1), ToString::to_string);
+        new.record_plan(&Arc::new(2), ToString::to_string);
+        let mut report = sample_report(&[old, new]);
+        capture.resolve(&mut report);
+        assert_eq!(physical_plan(&report, old), None);
+        assert_eq!(physical_plan(&report, new).as_deref(), Some("2"));
+        let labels = report.context_labels.unwrap();
+        assert_eq!(labels[&old.0][1].1, "1");
+        assert_eq!(labels[&new.0][1].1, "2");
     }
 
     #[test]
@@ -451,10 +519,7 @@ mod tests {
         let old = Registration::new(Uuid::default(), 1).token();
         // Register until the same slot is reused. Keep this test isolated
         // from concurrent registrations in the other tests.
-        let replacement = (0..SHARDS)
-            .map(|_| Registration::new(Uuid::default(), 2))
-            .find(|r| r.token().slot() == old.slot())
-            .unwrap();
+        let replacement = reuse_slot(old);
         assert_ne!(old, replacement.token());
         assert!(old.enter(Registration::inherit).is_none());
         assert_eq!(
@@ -479,7 +544,7 @@ mod tests {
                     gate.wait();
                     if let Some(child) = token.enter(Registration::inherit) {
                         assert_eq!(child.token(), token);
-                        assert!(token.registry().active.contains_key(&token.0));
+                        assert!(token.registry().active[token.index()].is_some());
                     }
                     gate.wait();
                 }
@@ -491,7 +556,7 @@ mod tests {
                 barrier.wait();
                 drop(parent);
                 barrier.wait();
-                assert!(!token.registry().active.contains_key(&token.0));
+                assert!(!token.registry().active[token.index()].is_some());
                 assert!(token.enter(Registration::inherit).is_none());
             }
             drop(tx);
