@@ -19,6 +19,7 @@ use std::time::Duration;
 use common_meta::key::TableMetadataManagerRef;
 use common_meta::peer::Peer;
 use common_meta::rpc::router::RegionRoute;
+use common_telemetry::debug;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::{RegionId, TableId};
 
@@ -136,6 +137,8 @@ pub(crate) struct RegionMigrationAnalysis {
     pub(crate) region_not_found: Vec<RegionId>,
     /// Regions still pending migration.
     pub(crate) pending: Vec<RegionId>,
+    /// `from_peer` with an address, as recorded in the route of a pending region.
+    pub(crate) route_from_peer: Option<Peer>,
 }
 
 fn leader_peer(region_route: &RegionRoute) -> Result<&Peer> {
@@ -150,21 +153,49 @@ fn leader_peer(region_route: &RegionRoute) -> Result<&Peer> {
         })
 }
 
-/// Returns true if the region has already been migrated to `to_peer`.
-pub(crate) fn has_migrated(region_route: &RegionRoute, to_peer_id: u64) -> Result<bool> {
-    if region_route.is_leader_downgrading() {
-        return Ok(false);
-    }
-
-    let leader_peer = leader_peer(region_route)?;
-    Ok(leader_peer.id == to_peer_id)
+/// Where a leader migration of one region stands against the region's current route.
+pub(crate) enum LeaderMigrationState<'a> {
+    /// The leader is on `to_peer` and not downgrading.
+    Migrated,
+    LeaderChanged {
+        leader_id: u64,
+    },
+    /// `to_peer` is a follower of the region.
+    PeerConflict,
+    /// The region can be migrated; `leader` is `from_peer` as recorded in the route.
+    Pending {
+        leader: &'a Peer,
+    },
 }
 
-/// Returns true if the leader peer of the region has changed.
-fn has_leader_changed(region_route: &RegionRoute, from_peer_id: u64) -> Result<bool> {
-    let leader_peer = leader_peer(region_route)?;
+/// Classifies a leader migration; shared by single-region and batch submissions.
+pub(crate) fn classify_leader_migration(
+    region_route: &RegionRoute,
+    from_peer_id: u64,
+    to_peer_id: u64,
+) -> Result<LeaderMigrationState<'_>> {
+    let leader = leader_peer(region_route)?;
+    if !region_route.is_leader_downgrading() && leader.id == to_peer_id {
+        return Ok(LeaderMigrationState::Migrated);
+    }
+    if leader.id != from_peer_id {
+        return Ok(LeaderMigrationState::LeaderChanged {
+            leader_id: leader.id,
+        });
+    }
+    if region_route.is_follower(to_peer_id) {
+        return Ok(LeaderMigrationState::PeerConflict);
+    }
+    Ok(LeaderMigrationState::Pending { leader })
+}
 
-    Ok(leader_peer.id != from_peer_id)
+/// Replaces a `from_peer` without an address, such as a failover source missing from the
+/// lease table after a metasrv leader switch, with the route's leader of the same id.
+pub(crate) fn fill_from_peer_addr(from_peer: &mut Peer, route_leader: &Peer) {
+    if from_peer.addr.is_empty() {
+        debug!("Using the route leader {route_leader} as the `from_peer` without an address");
+        *from_peer = route_leader.clone();
+    }
 }
 
 /// Updates the verification result based on a single region route.
@@ -174,19 +205,18 @@ fn update_result_with_region_route(
     from_peer_id: u64,
     to_peer_id: u64,
 ) -> Result<()> {
-    if has_migrated(region_route, to_peer_id)? {
-        result.migrated.push(region_route.region.id);
-        return Ok(());
+    let region_id = region_route.region.id;
+    match classify_leader_migration(region_route, from_peer_id, to_peer_id)? {
+        LeaderMigrationState::Migrated => result.migrated.push(region_id),
+        LeaderMigrationState::LeaderChanged { .. } => result.leader_changed.push(region_id),
+        LeaderMigrationState::PeerConflict => result.peer_conflict.push(region_id),
+        LeaderMigrationState::Pending { leader } => {
+            result.pending.push(region_id);
+            if result.route_from_peer.is_none() && !leader.addr.is_empty() {
+                result.route_from_peer = Some(leader.clone());
+            }
+        }
     }
-    if has_leader_changed(region_route, from_peer_id)? {
-        result.leader_changed.push(region_route.region.id);
-        return Ok(());
-    }
-    if region_route.is_follower(to_peer_id) {
-        result.peer_conflict.push(region_route.region.id);
-        return Ok(());
-    }
-    result.pending.push(region_route.region.id);
     Ok(())
 }
 
@@ -562,6 +592,7 @@ mod tests {
                 region_not_found: vec![RegionId::new(1024, 5)],
                 table_not_found: vec![RegionId::new(1025, 1)],
                 migrating: vec![],
+                route_from_peer: None,
             }
         );
     }
