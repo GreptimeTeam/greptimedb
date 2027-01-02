@@ -2207,7 +2207,7 @@ async fn exact_full_frame_releases_completed_identity_while_other_chains_stay_op
     let context = task_context(&pool);
     let mut frames = plan.execute(0, Arc::clone(&context)).unwrap();
     wait_until("A and the open B/C prefixes are retained", || {
-        pool.reserved() > 0
+        switch.prefixes_consumed.load(Ordering::Acquire) == 3
     })
     .await;
     let reserved_before = pool.reserved();
@@ -2329,7 +2329,7 @@ async fn completed_identity_is_published_before_inputs_finish() {
     let held_rows = 3 * 2;
     wait_until(
         "completed A and open held fragments are retained before handoff",
-        || pool.reserved() > 0,
+        || switch.prefixes_consumed.load(Ordering::Acquire) == 3,
     )
     .await;
     let reserved_before_a = pool.reserved();
@@ -2786,6 +2786,7 @@ async fn one_output_keeps_every_chunk_and_its_chains_whole() {
 /// A switch a test opens to let gated input streams produce.
 #[derive(Default)]
 struct Switch {
+    prefixes_consumed: AtomicUsize,
     open: AtomicBool,
     wakers: Mutex<Vec<Waker>>,
 }
@@ -2865,6 +2866,7 @@ fn gated_with_schema(
     TestChild::evaluated(series_schema, partitions.len(), move |partition| {
         let steps = partitions[partition].clone();
         GatedScript {
+            prefix_consumed: false,
             before: steps.before.into_iter(),
             after: steps.after.into_iter(),
             switch: steps.switch.unwrap_or_else(|| Arc::clone(&switch)),
@@ -2875,6 +2877,7 @@ fn gated_with_schema(
 
 /// One partition of a [`gated`] child.
 struct GatedScript {
+    prefix_consumed: bool,
     before: std::vec::IntoIter<Step>,
     after: std::vec::IntoIter<Step>,
     switch: Arc<Switch>,
@@ -2889,8 +2892,14 @@ impl Stream for GatedScript {
         if let Some(step) = this.before.next() {
             return Poll::Ready(Some(step_answer(step)));
         }
-        // Nothing of the second half is handed over before the test opens the switch, so the read
-        // can be started and then left waiting on a source that has not produced anything yet.
+        // The producer asks for the next chunk only after charging the preceding one.
+        // A pending stream can be polled again before the gate opens.
+        if !this.prefix_consumed {
+            this.prefix_consumed = true;
+            this.switch
+                .prefixes_consumed
+                .fetch_add(1, Ordering::Release);
+        }
         this.switch.wait(cx);
         if !this.switch.is_open() {
             return Poll::Pending;
