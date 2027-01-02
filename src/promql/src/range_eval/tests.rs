@@ -926,20 +926,40 @@ fn complete_float_windows_match_per_window_after_partial_evaluation() {
 /// mid-batch flush to the per-window path, and random chunk splits make `advance` drop samples
 /// under pending spans.
 #[test]
-fn batch_counter_functions_match_the_per_window_path_on_random_input() {
+fn batch_functions_match_the_per_window_path_on_random_input() {
+    use RangeFunction::*;
+    for function in [
+        Rate,
+        Increase,
+        Delta,
+        Irate,
+        Idelta,
+        CountOverTime,
+        PresentOverTime,
+        FirstOverTime,
+        LastOverTime,
+        SumOverTime,
+        AvgOverTime,
+        MinOverTime,
+        MaxOverTime,
+        StddevOverTime,
+        Changes,
+        Resets,
+        StdvarOverTime,
+    ] {
+        check_batch_function(function);
+    }
+}
+
+fn check_batch_function(function: RangeFunction) {
     let mut batch_calls = 0;
-    for seed in 0..200 {
+    for seed in 0..100 {
         let mut rng = StdRng::seed_from_u64(seed);
         let fields = rng.random_range(1..=3);
         let (grid, mut window) = random_window(&mut rng);
         // An anchored selector reads one window and installs no batch kernel, so both paths would
         // run the same code; every seed stays on the grid-driven batch path.
         window.anchor_ms = None;
-        let function = if rng.random_bool(0.5) {
-            RangeFunction::Rate
-        } else {
-            RangeFunction::Increase
-        };
         let mut batched =
             RangeEvaluator::try_new(&raw_schema(fields), grid.clone(), window, function).unwrap();
         let mut per_window =
@@ -963,7 +983,7 @@ fn batch_counter_functions_match_the_per_window_path_on_random_input() {
             let batched_result = fold_chunks(&batched_chunks, batched.output_schema());
             let per_window_result = fold_chunks(&per_window_chunks, per_window.output_schema());
 
-            let context = format!("seed {seed} host {host}");
+            let context = format!("{function:?} seed {seed} host {host}");
             assert_same_series(
                 batched_result.as_ref(),
                 per_window_result.as_ref(),
@@ -975,8 +995,8 @@ fn batch_counter_functions_match_the_per_window_path_on_random_input() {
     // The comparison is worth nothing unless the batch kernel ran at all: counting the calls is
     // what tells a batch-path comparison from one that silently fell back to per-window.
     assert!(
-        batch_calls > 300,
-        "only {batch_calls} batch kernel calls: the batch path was barely reached"
+        batch_calls > 150,
+        "{function:?}: only {batch_calls} batch kernel calls: the batch path was barely reached"
     );
 }
 
@@ -1927,7 +1947,7 @@ fn a_function_without_a_batch_form_stays_on_the_per_window_path() {
             anchor_ms: None,
             modifier: None,
         },
-        RangeFunction::SumOverTime,
+        RangeFunction::QuantileOverTime(0.5),
     )
     .unwrap();
     evaluator.push(&chunk(&rows, 1, 0, true)).unwrap();
