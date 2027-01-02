@@ -17,6 +17,7 @@ pub mod dummy_catalog;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use common_catalog::consts::{METRIC_ENGINE, MITO_ENGINE, MITO2_ENGINE};
 use common_catalog::format_full_table_name;
 use common_query::logical_plan::{SubstraitPlanDecoderRef, rename_logical_plan_columns};
 use datafusion::common::{ResolvedTableReference, TableReference};
@@ -76,17 +77,13 @@ impl DfTableSourceProvider {
         &self.query_ctx
     }
 
-    /// The logical metric tables of `schema`: the metric engine's own tables, not their physical
-    /// backing. A selector that names no metric is answered by enumerating these.
-    pub async fn logical_metric_tables(&self, schema: &str) -> Result<Vec<TableRef>> {
+    /// The tables of `schema` a selector naming no metric reads: the metric engine's logical
+    /// tables and the ordinary tables [`is_tql_discoverable`] admits. A selector that names no
+    /// metric is answered by enumerating these.
+    pub async fn discoverable_tables(&self, schema: &str) -> Result<Vec<TableRef>> {
         self.catalog_manager
             .tables(&self.default_catalog, schema, Some(&self.query_ctx))
-            .try_filter(|table| {
-                std::future::ready(
-                    table.table_info().meta.engine == common_catalog::consts::METRIC_ENGINE
-                        && !table.table_info().is_physical_table(),
-                )
-            })
+            .try_filter(|table| std::future::ready(is_tql_discoverable(table)))
             .try_collect()
             .await
     }
@@ -218,4 +215,50 @@ impl DfTableSourceProvider {
             Some(view_info.definition.clone()),
         )))
     }
+}
+
+/// Whether a selector that names no metric may discover `table`.
+///
+/// Discovery reads every table it enumerates, so a table the native route would decline to scan,
+/// or refuse, has to be left out here: a decline drops the whole statement back to a route that
+/// rejects a name matcher.
+pub fn is_tql_discoverable(table: &TableRef) -> bool {
+    let info = table.table_info();
+    let meta = &info.meta;
+    if info.is_physical_table() {
+        return false;
+    }
+    if meta.engine == METRIC_ENGINE {
+        return true;
+    }
+    if !matches!(meta.engine.as_str(), MITO_ENGINE | MITO2_ENGINE) {
+        return false;
+    }
+    // Match the tag and field restrictions in `try_to_named_series_scan`. A refused
+    // source would fail the entire selector, including its other matching tables.
+    let reserved = |name: &str| {
+        name == "__name__"
+            || store_api::metric_engine_consts::is_metric_engine_internal_column(name)
+            || store_api::storage::consts::is_internal_column(name)
+    };
+    if meta.row_key_column_names().any(|name| reserved(name)) {
+        return false;
+    }
+    // A table with no numeric field has no readable source. A mixed table stays a candidate:
+    // `discover_metric_tables` checks the field types a selector actually selects, after its
+    // `__field__` filter.
+    let mut has_numeric_field = false;
+    for name in meta.field_column_names() {
+        if reserved(name) {
+            return false;
+        }
+        if meta
+            .schema
+            .column_schema_by_name(name)
+            .is_some_and(|column| column.data_type.is_numeric())
+        {
+            has_numeric_field = true;
+        }
+    }
+    has_numeric_field
 }

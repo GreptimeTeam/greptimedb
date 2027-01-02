@@ -92,7 +92,7 @@ use table::metadata::TableInfo;
 use crate::dist_plan::requires_single_region_route;
 use crate::parser::AliasExpr;
 use crate::promql::error::{
-    DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
+    CatalogSnafu, DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
     UnsupportedExprSnafu,
 };
 use crate::promql::native_compile::{
@@ -783,29 +783,30 @@ impl PromPlanner {
             let info = table.table_info();
             let logical_name = info.name.as_str();
             let logical_schema = table.schema();
+            let table_ref = if let Some(schema_name) = &schema_name {
+                TableReference::partial(schema_name.as_str(), logical_name)
+            } else {
+                TableReference::bare(logical_name)
+            };
             let Some(time_column) = logical_schema.timestamp_column() else {
-                let table_ref = if let Some(schema_name) = &schema_name {
-                    TableReference::partial(schema_name.as_str(), logical_name)
-                } else {
-                    TableReference::bare(logical_name)
-                };
                 return TimeIndexNotFoundSnafu {
                     table: table_ref.to_quoted_string(),
                 }
                 .fail();
             };
             let time = time_column.name.clone();
+            // A metric engine logical table reads the physical table behind it; any other
+            // discovered table is its own backing.
+            let metric_engine_logical = info.meta.engine == METRIC_ENGINE_NAME;
             let logical_fields: Vec<String> = info.meta.field_column_names().cloned().collect();
             let tags: Vec<String> = info
                 .meta
                 .row_key_column_names()
-                .filter(|column| {
-                    column.as_str() != DATA_SCHEMA_TABLE_ID_COLUMN_NAME
-                        && column.as_str() != DATA_SCHEMA_TSID_COLUMN_NAME
-                })
+                // `__table_id` and `__tsid` are the metric engine's own columns, never labels.
+                .filter(|column| !is_metric_engine_internal_column(column.as_str()))
                 .cloned()
                 .collect();
-            let physical = if info.meta.engine == METRIC_ENGINE_NAME {
+            let physical = if metric_engine_logical {
                 match info
                     .meta
                     .options
@@ -822,13 +823,8 @@ impl PromPlanner {
                         match cached {
                             Some(resolved) => resolved,
                             None => {
-                                let logical_ref = if let Some(schema_name) = &schema_name {
-                                    TableReference::partial(schema_name.as_str(), logical_name)
-                                } else {
-                                    TableReference::bare(logical_name)
-                                };
                                 let resolved =
-                                    match self.metric_physical_scan(&logical_ref, &table).await? {
+                                    match self.metric_physical_scan(&table_ref, &table).await? {
                                         Some((table_ref, source)) => {
                                             let schema = source.schema();
                                             Some(DiscoveredPhysical {
@@ -850,7 +846,7 @@ impl PromPlanner {
                     None => None,
                 }
             } else {
-                None
+                Some(self.own_physical_table(&table_ref).await?)
             };
             let Some(physical) = physical else {
                 return Ok(declined("discovered_metric_has_no_physical_backing"));
@@ -885,6 +881,8 @@ impl PromPlanner {
                 matchers,
                 alternative_groups,
                 |name| {
+                    // The metric engine's internal columns are never logical columns a matcher
+                    // can name.
                     if is_metric_engine_internal_column(name) {
                         return None;
                     }
@@ -1028,6 +1026,7 @@ impl PromPlanner {
         };
         selector_tags.sort();
         selector_tags.dedup();
+        let expected_table = Arc::clone(&first_metric);
         let metric = single_metric.then_some(first_metric);
         let mut sources = Vec::with_capacity(groups.len());
         for group in &groups {
@@ -1045,7 +1044,7 @@ impl PromPlanner {
         let union_unit =
             RawTimeUnit::finest(sources.iter().map(|(_, _, unit)| *unit)).unwrap_or_default();
         let mut plans = Vec::with_capacity(sources.len());
-        for (source, group_fields, unit) in sources {
+        for ((source, group_fields, unit), group) in sources.into_iter().zip(&groups) {
             let time_unit = (unit != union_unit).then_some((unit, union_unit));
             let source = if group_fields == fields && time_unit.is_none() {
                 source
@@ -1058,8 +1057,8 @@ impl PromPlanner {
                 })
             } else {
                 return Err(DataFusionError::Plan(format!(
-                    "discovered metric has an unsupported field layout; expected {:?}, found {:?}",
-                    fields, group_fields,
+                    "discovered metrics {expected_table} and {} have an unsupported field layout; expected {:?}, found {:?}",
+                    group.members[0].metric, fields, group_fields,
                 )))
                 .context(DataFusionPlanningSnafu);
             };
@@ -1098,6 +1097,27 @@ impl PromPlanner {
             },
             regional,
         )))
+    }
+
+    /// The backing of a discovered table that carries its own rows: the table itself, resolved
+    /// through the provider every other scan reads through.
+    async fn own_physical_table(
+        &mut self,
+        table_ref: &TableReference,
+    ) -> Result<DiscoveredPhysical> {
+        let source = self
+            .table_provider
+            .resolve_table(table_ref.clone())
+            .await
+            .context(CatalogSnafu)?;
+        let table = self.table_from_source(&source)?;
+        let schema = source.schema();
+        Ok(DiscoveredPhysical {
+            table_ref: table_ref.clone(),
+            source,
+            schema,
+            table,
+        })
     }
 
     /// Builds the one source a compatible group of discovered metrics reads.
@@ -1149,17 +1169,21 @@ impl PromPlanner {
             .context(DataFusionPlanningSnafu)?;
         let projected_scan = LogicalPlan::TableScan(scan.clone());
         let scan_schema = projected_scan.schema();
-        let id_column = DfExpr::Column(Column::from_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME));
-        let id_filter = if let [member] = members {
-            id_column.eq(datafusion::prelude::lit(member.logical_id))
-        } else {
-            let ids = members
-                .iter()
-                .map(|member| datafusion::prelude::lit(member.logical_id))
-                .collect();
-            id_column.in_list(ids, false)
-        };
-        let mut filters = vec![id_filter];
+        // A metric engine physical table's rows are told apart by `__table_id`.
+        let mut filters = Vec::new();
+        if physical.table.table_info().meta.engine == METRIC_ENGINE_NAME {
+            let id_column = DfExpr::Column(Column::from_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME));
+            let id_filter = if let [member] = members {
+                id_column.eq(datafusion::prelude::lit(member.logical_id))
+            } else {
+                let ids = members
+                    .iter()
+                    .map(|member| datafusion::prelude::lit(member.logical_id))
+                    .collect();
+                id_column.in_list(ids, false)
+            };
+            filters.push(id_filter);
+        }
         filters.extend(Self::matchers_to_expr(matchers.clone(), scan_schema)?);
         filters.extend(alternative_conjuncts(alternative_groups, scan_schema)?);
         filters.extend(time_filter);
@@ -2727,7 +2751,7 @@ impl PromPlanner {
                 if let Some(reason) = alternatives.merge_refusal() {
                     return Ok(declined(reason));
                 }
-                // A nameless selector enumerates the schema's logical metric tables. Compatible
+                // A nameless selector enumerates the schema's discoverable tables. Compatible
                 // metrics on one physical table share a scan, and the groups union into one input.
                 let prepared_input = if discovers_metric_name(selector) {
                     let Some((matchers, metrics)) =
@@ -2794,7 +2818,7 @@ impl PromPlanner {
         preparation
     }
 
-    /// Enumerates the schema's logical metric tables that a discovered selector's matchers keep.
+    /// Enumerates the schema's discoverable tables that a discovered selector's matchers keep.
     async fn discover_metric_tables(
         &mut self,
         alternatives: &AlternativeFilters,
@@ -2824,7 +2848,7 @@ impl PromPlanner {
         }
         let mut metrics = self
             .table_provider
-            .logical_metric_tables(&effective_schema)
+            .discoverable_tables(&effective_schema)
             .await
             .map_err(|error| DataFusionError::External(Box::new(error)))
             .context(DataFusionPlanningSnafu)?;
@@ -2874,10 +2898,10 @@ impl PromPlanner {
                         .map(|group| &group.rows)
                         .any(keeps))
         });
-        // A discovered table carries one value field, so a `__field__` selection
-        // decides whether the table is a source of this selector at all: the `=~`
-        // matchers union, a `!~` matcher leaves out the tables its regex selects, and
-        // a selection no field passes matches no table.
+        // A `__field__` selection decides whether the table is a source of this
+        // selector at all: the `=~` matchers union, a `!~` matcher leaves out the
+        // fields its regex selects, and a selection no field of the table passes
+        // matches no table.
         if let Some(matchers) = self.ctx.field_column_matcher.as_deref() {
             let carries = |table: &table::TableRef, matcher: &Matcher| {
                 table
@@ -2898,35 +2922,53 @@ impl PromPlanner {
                 // It names a column the table must carry, so discovery leaves every
                 // candidate to the per-table resolution, where a table without the
                 // column declines with `field_selector_names_a_column_the_table_lacks`
-                // and a table whose one field is that column reads no field.
+                // and a table whose every field is that column reads no field.
+                let stated = matchers
+                    .iter()
+                    .any(|matcher| matches!(matcher.op, MatchOp::Re(_)));
                 let keeps = |table: &table::TableRef| {
                     // `is_match` states what each operator selects, `!~` included. A
-                    // `=~` matcher selecting the field keeps the table, as
+                    // `=~` matcher selecting a value field keeps the table, as
                     // `field_columns_selected_by` unions them, a `!~` matcher
-                    // selecting it drops the table, and stated positives selecting
-                    // nothing leave the table no source - where discovery stops short
-                    // of reading every field.
-                    let info = table.table_info();
-                    let field = info
-                        .meta
-                        .field_column_names()
-                        .next()
-                        .expect("a logical metric table carries one value field");
-                    let stated = matchers
-                        .iter()
-                        .any(|matcher| matches!(matcher.op, MatchOp::Re(_)));
-                    let selected = matchers.iter().any(|matcher| {
-                        matches!(matcher.op, MatchOp::Re(_)) && matcher.is_match(field)
-                    });
-                    let left = matchers
-                        .iter()
-                        .filter(|matcher| matches!(matcher.op, MatchOp::NotRe(_)))
-                        .all(|matcher| matcher.is_match(field));
-                    left && (!stated || selected)
+                    // selecting it drops that field, and stated positives selecting
+                    // none of the table's fields leave it no source - where discovery
+                    // stops short of reading every field.
+                    table.table_info().meta.field_column_names().any(|field| {
+                        let selected = matchers.iter().any(|matcher| {
+                            matches!(matcher.op, MatchOp::Re(_)) && matcher.is_match(field)
+                        });
+                        let left = matchers
+                            .iter()
+                            .filter(|matcher| matches!(matcher.op, MatchOp::NotRe(_)))
+                            .all(|matcher| matcher.is_match(field));
+                        left && (!stated || selected)
+                    })
                 };
                 metrics.retain(keeps);
             }
         }
+        // Mixed Mito tables are readable when `__field__` selects only numeric fields.
+        // Logical metrics retain their own type rules, including native histograms.
+        metrics.retain(|table| {
+            let info = table.table_info();
+            if info.meta.engine == METRIC_ENGINE_NAME {
+                return true;
+            }
+            let mut fields = info.meta.field_column_names().cloned().collect::<Vec<_>>();
+            if let Some(matchers) = self.ctx.field_column_matcher.as_deref() {
+                let Ok(selected) = Self::field_columns_selected_by(matchers, &fields) else {
+                    // Preserve per-table errors for missing literal field names.
+                    return true;
+                };
+                fields = selected;
+            }
+            fields.iter().all(|name| {
+                info.meta
+                    .schema
+                    .column_schema_by_name(name)
+                    .is_some_and(|column| column.data_type.is_numeric())
+            })
+        });
         metrics.sort_by_key(|table| table.table_info().name.clone());
         Ok(Some((matchers, metrics)))
     }

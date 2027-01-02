@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub use catalog_api::table_source::{DfTableSourceProvider, dummy_catalog};
+pub use catalog_api::table_source::{DfTableSourceProvider, dummy_catalog, is_tql_discoverable};
 
 #[cfg(test)]
 mod tests {

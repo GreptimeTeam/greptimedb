@@ -2061,12 +2061,10 @@ impl Instance {
                 .context(CatalogSnafu)?;
             tables.sort_by_key(|table| table.table_info().name.clone());
             for table in tables {
-                let info = table.table_info();
-                if info.meta.engine != store_api::metric_engine_consts::METRIC_ENGINE_NAME
-                    || info.is_physical_table()
-                {
+                if !catalog::table_source::is_tql_discoverable(&table) {
                     continue;
                 }
+                let info = table.table_info();
                 if info.catalog_name != query_ctx.current_catalog() || info.schema_name != schema {
                     continue;
                 }
@@ -8853,6 +8851,66 @@ mod tests {
                 .unwrap()
                 .get(NATIVE_PROMQL_OPTION),
             "the route stays on the engine default"
+        );
+
+        Ok(())
+    }
+
+    /// An ordinary Mito table discovery may read: a numeric field alongside a text field, which is
+    /// the plain table branch of `is_tql_discoverable`. A logical metric table takes the
+    /// metric-engine branch instead, so only a table shaped like this one says anything about
+    /// bounding a discovered ordinary table.
+    fn test_discoverable_mito_table(table_id: u32, table_name: &str) -> TestResult<TableRef> {
+        let mut table_info = test_table_info(table_id, table_name)?;
+        let mut columns = table_info.meta.schema.column_schemas().to_vec();
+        columns.push(ColumnSchema::new(
+            "cpu",
+            ConcreteDataType::float64_datatype(),
+            false,
+        ));
+        columns.push(ColumnSchema::new(
+            "note",
+            ConcreteDataType::string_datatype(),
+            true,
+        ));
+        table_info.meta.schema = Arc::new(GtSchema::new(columns));
+        table_info.meta.value_indices = vec![1, 2, 3];
+        table_info.meta.engine = common_catalog::consts::MITO2_ENGINE.to_string();
+        let table = EmptyTable::from_table_info(&table_info);
+        assert!(
+            catalog::table_source::is_tql_discoverable(&table),
+            "the fixture has to be a table discovery reads"
+        );
+        Ok(table)
+    }
+
+    /// Bounding discovery covers ordinary Mito tables, not only logical metric tables: a selector
+    /// that names no metric keeps the table the caller may read and drops the one it may not.
+    #[tokio::test]
+    async fn test_discovery_scope_bounds_ordinary_mito_tables() -> TestResult<()> {
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectUnresolvedPermissionChecker));
+        let instance = test_instance_with_plugins_and_metric_names(
+            test_discoverable_mito_table(1024, "denied")?,
+            test_discoverable_mito_table(1025, "target")?,
+            plugins,
+            None,
+        )
+        .await?;
+        let mut ctx = test_query_ctx(1);
+        ctx.configuration_parameter()
+            .set_query_option(NATIVE_PROMQL_OPTION, "true")
+            .unwrap();
+        let expr = promql_parser::parser::parse(r#"{__name__=~".+"}"#).unwrap();
+
+        instance
+            .prepare_metric_discovery_scope(&expr, &mut ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            vec!["target".to_string()],
+            allowed_tables(ctx.metric_discovery_scope())
         );
 
         Ok(())

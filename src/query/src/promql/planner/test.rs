@@ -4128,6 +4128,312 @@ async fn native_metric_discovery_keeps_the_time_unit_widening_on_the_frontend() 
     );
 }
 
+/// Registers an ordinary Mito table shaped like the discovery fixtures into `catalog_list`: one
+/// `tag_0` tag, a time index and the given `Float64` fields.
+fn register_ordinary_table(
+    catalog_list: &MemoryCatalogManager,
+    name: &str,
+    table_id: u32,
+    fields: &[&str],
+) {
+    let fields = fields
+        .iter()
+        .map(|field| (*field, ConcreteDataType::float64_datatype()))
+        .collect::<Vec<_>>();
+    register_typed_ordinary_table(catalog_list, name, table_id, &fields);
+}
+
+/// Registers an ordinary Mito table with one `tag_0` tag, a time index and typed fields.
+fn register_typed_ordinary_table(
+    catalog_list: &MemoryCatalogManager,
+    name: &str,
+    table_id: u32,
+    fields: &[(&str, ConcreteDataType)],
+) {
+    let mut columns = vec![
+        ColumnSchema::new(
+            "tag_0".to_string(),
+            ConcreteDataType::string_datatype(),
+            false,
+        ),
+        ColumnSchema::new(
+            "timestamp".to_string(),
+            ConcreteDataType::timestamp_millisecond_datatype(),
+            false,
+        )
+        .with_time_index(true),
+    ];
+    for (field, data_type) in fields {
+        columns.push(ColumnSchema::new(
+            (*field).to_string(),
+            data_type.clone(),
+            true,
+        ));
+    }
+    let table_meta = TableMetaBuilder::empty()
+        .schema(Arc::new(Schema::new(columns)))
+        .engine(NATIVE_ENGINE.to_string())
+        .primary_key_indices(vec![0])
+        .value_indices((2..2 + fields.len()).collect())
+        .next_column_id(1024)
+        .build()
+        .unwrap();
+    let table_info = TableInfoBuilder::default()
+        .name(name.to_string())
+        .table_id(table_id)
+        .meta(table_meta)
+        .build()
+        .unwrap();
+    let request = RegisterTableRequest {
+        catalog: DEFAULT_CATALOG_NAME.to_string(),
+        schema: DEFAULT_SCHEMA_NAME.to_string(),
+        table_name: name.to_string(),
+        table_id,
+        table: EmptyTable::from_table_info(&table_info),
+    };
+    assert!(catalog_list.register_table_sync(request).is_ok());
+}
+
+/// A provider whose `public` schema holds the named ordinary Mito tables, read under `scope`.
+async fn ordinary_table_discovery_provider(
+    tables: &[(&str, &[&str])],
+    scope: MetricDiscoveryScope,
+) -> DfTableSourceProvider {
+    let catalog_list = MemoryCatalogManager::with_default_setup();
+    for (idx, (name, fields)) in tables.iter().enumerate() {
+        register_ordinary_table(&catalog_list, name, 1024 + idx as u32, fields);
+    }
+    let mut ctx = (*QueryContext::arc()).clone();
+    ctx.set_metric_discovery_scope(scope);
+    DfTableSourceProvider::new(
+        catalog_list,
+        false,
+        Arc::new(ctx),
+        DummyDecoder::arc(),
+        false,
+    )
+}
+
+/// [`ordinary_table_discovery_provider`] with each field's data type stated.
+async fn typed_ordinary_table_discovery_provider(
+    tables: &[(&str, &[(&str, ConcreteDataType)])],
+    scope: MetricDiscoveryScope,
+) -> DfTableSourceProvider {
+    let catalog_list = MemoryCatalogManager::with_default_setup();
+    for (idx, (name, fields)) in tables.iter().enumerate() {
+        register_typed_ordinary_table(&catalog_list, name, 1024 + idx as u32, fields);
+    }
+    let mut ctx = (*QueryContext::arc()).clone();
+    ctx.set_metric_discovery_scope(scope);
+    DfTableSourceProvider::new(
+        catalog_list,
+        false,
+        Arc::new(ctx),
+        DummyDecoder::arc(),
+        false,
+    )
+}
+
+/// A selector naming no metric discovers the ordinary tables the native route can scan.
+#[tokio::test]
+async fn native_metric_discovery_reads_ordinary_tables() {
+    let plan = build_native_fused_plan_with_provider(
+        r#"{__name__=~"test"}"#,
+        true,
+        ordinary_table_discovery_provider(
+            &[("test", &["field_0"])],
+            MetricDiscoveryScope::Unrestricted,
+        )
+        .await,
+    )
+    .await;
+    let mut bindings = Vec::new();
+    discovered_bindings(&plan, &mut bindings);
+    assert_eq!(
+        vec![("test".to_string(), vec!["field_0".to_string()])],
+        bindings,
+        "{}",
+        plan.display_indent()
+    );
+}
+
+/// A mixed ordinary table stays a source when `__field__` selects its numeric field, while its
+/// text field is not readable, and neither the mixed table nor a text-only table poisons a broad
+/// selector over the schema.
+#[tokio::test]
+async fn native_metric_discovery_checks_selected_field_types_of_ordinary_tables() {
+    let cpu = [
+        ("usage", ConcreteDataType::float64_datatype()),
+        ("note", ConcreteDataType::string_datatype()),
+    ];
+    let memory = [("used", ConcreteDataType::float64_datatype())];
+    let logs = [("message", ConcreteDataType::string_datatype())];
+    for (query, expected) in [
+        (
+            r#"{__name__=~"cpu", __field__="usage"}"#,
+            vec![("cpu".to_string(), vec!["usage".to_string()])],
+        ),
+        (
+            r#"{__name__=~"cpu", __field__=~"usage"}"#,
+            vec![("cpu".to_string(), vec!["usage".to_string()])],
+        ),
+        (r#"{__name__=~"cpu", __field__="note"}"#, vec![]),
+        (r#"{__name__=~"cpu"}"#, vec![]),
+        (
+            r#"{__name__=~"cpu|memory|logs"}"#,
+            vec![("memory".to_string(), vec!["used".to_string()])],
+        ),
+        (r#"{__name__=~"logs"}"#, vec![]),
+    ] {
+        let plan = build_native_fused_plan_with_provider(
+            query,
+            true,
+            typed_ordinary_table_discovery_provider(
+                &[
+                    ("cpu", &cpu[..]),
+                    ("memory", &memory[..]),
+                    ("logs", &logs[..]),
+                ],
+                MetricDiscoveryScope::Unrestricted,
+            )
+            .await,
+        )
+        .await;
+        let display = plan.display_indent().to_string();
+        assert!(
+            find_fused_series(&plan).is_some(),
+            "`{query}` should keep the native route: {display}"
+        );
+        let mut bindings = Vec::new();
+        discovered_bindings(&plan, &mut bindings);
+        assert_eq!(expected, bindings, "`{query}`: {display}");
+    }
+}
+
+/// A broad selector over tables with incompatible field layouts names both tables, so whichever
+/// table carries the multiple fields, the error says what to exclude or field-select.
+#[tokio::test]
+async fn native_metric_discovery_layout_error_names_both_tables() {
+    for single in ["alpha", "memory"] {
+        let query = format!(r#"{{__name__=~"cpu|{single}"}}"#);
+        let error = PromPlanner::stmt_to_plan_with_annotations(
+            ordinary_table_discovery_provider(
+                &[("cpu", &["user", "system"]), (single, &["used"])],
+                MetricDiscoveryScope::Unrestricted,
+            )
+            .await,
+            &build_eval_stmt(&query),
+            &build_query_engine_state(),
+            None,
+            true,
+        )
+        .await
+        .expect_err("tables with incompatible field layouts cannot share one statement");
+        let message = planning_error_message(error);
+        assert!(
+            message.contains("unsupported field layout"),
+            "`{query}`: {message}"
+        );
+        for name in ["cpu", single] {
+            assert!(
+                message.contains(name),
+                "`{query}`: the error names {name}: {message}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_discovery_skips_ordinary_tables_with_reserved_fields() {
+    let provider = ordinary_table_discovery_provider(
+        &[
+            ("readable", &["value"]),
+            ("name_collision", &["__name__"]),
+            ("tsid_collision", &[DATA_SCHEMA_TSID_COLUMN_NAME]),
+            ("id_collision", &[DATA_SCHEMA_TABLE_ID_COLUMN_NAME]),
+        ],
+        MetricDiscoveryScope::Unrestricted,
+    )
+    .await;
+    let tables = provider
+        .discoverable_tables(DEFAULT_SCHEMA_NAME)
+        .await
+        .unwrap();
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].table_info().name, "readable");
+}
+
+/// A `__field__` regex is resolved against every value field an ordinary table stores, not only its
+/// first: `=~` keeps the field it selects and `!~` drops the one it excludes.
+#[tokio::test]
+async fn native_metric_discovery_selects_the_field_of_a_multi_field_ordinary_table() {
+    for (matchers, selected) in [
+        (r#"__field__=~"field_[1-9]""#, "field_1"),
+        (r#"__field__=~"field_.*", __field__!~"field_0""#, "field_1"),
+    ] {
+        let query = format!(r#"{{__name__=~"multi_field", {matchers}}}"#);
+        let plan = build_native_fused_plan_with_provider(
+            &query,
+            true,
+            ordinary_table_discovery_provider(
+                &[("multi_field", &["field_0", "field_1"])],
+                MetricDiscoveryScope::Unrestricted,
+            )
+            .await,
+        )
+        .await;
+        let mut bindings = Vec::new();
+        discovered_bindings(&plan, &mut bindings);
+        assert_eq!(
+            vec![("multi_field".to_string(), vec![selected.to_string()])],
+            bindings,
+            "`{query}`: the table is read under the field its matchers select: {}",
+            plan.display_indent()
+        );
+    }
+}
+
+/// Ordinary and logical tables discovered by one selector: the logical table's rewritten scan keeps
+/// the `__table_id` that tells its series from the other logical tables sharing the backing, while
+/// the ordinary table's own scan has no such column to filter.
+#[tokio::test]
+async fn native_metric_discovery_mixes_ordinary_and_logical_table_scans() {
+    let (provider, catalog, _) =
+        metric_discovery_provider_with_catalog(&["logical"], "tag_0").await;
+    let memory = catalog
+        .as_any()
+        .downcast_ref::<MemoryCatalogManager>()
+        .expect("the metric fixture registers into a memory catalog");
+    register_ordinary_table(memory, "plain", 2048, &["field_0"]);
+    let plan =
+        build_native_fused_plan_with_provider(r#"{__name__=~"logical|plain"}"#, true, provider)
+            .await;
+    let display = plan.display_indent().to_string();
+    let scans = table_scans(&plan);
+    let id_filters = |table: &str| {
+        let scan = scans
+            .iter()
+            .find(|scan| scan.table_name.table() == table)
+            .unwrap_or_else(|| panic!("missing scan of {table}: {display}"));
+        scan.filters
+            .iter()
+            .filter(|filter| {
+                filter
+                    .column_refs()
+                    .iter()
+                    .any(|column| column.name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        id_filters("phy"),
+        vec![col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(datafusion::prelude::lit(1024_u32))],
+        "{display}"
+    );
+    assert!(id_filters("plain").is_empty(), "{display}");
+}
+
 /// The typed empty input a discovered selector that matched no metric is planned as, executed.
 ///
 /// The fixture's two metric tables carry one tag `tag_0` and no `job` column, so a `job` matcher
