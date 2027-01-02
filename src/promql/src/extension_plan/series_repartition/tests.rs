@@ -2197,17 +2197,13 @@ async fn exact_full_frame_releases_completed_identity_while_other_chains_stay_op
             }
         })
         .collect();
-    let child = gated(
-        partitions,
-        Arc::clone(&switch),
-        Arc::new(AtomicUsize::new(0)),
-    );
+    let (child, parked) = gated_with_progress(partitions, Arc::clone(&switch));
     let plan = node(child, 1);
     let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
     let context = task_context(&pool);
     let mut frames = plan.execute(0, Arc::clone(&context)).unwrap();
     wait_until("A and the open B/C prefixes are retained", || {
-        pool.reserved() > 0
+        parked.load(Ordering::Acquire) == 3
     })
     .await;
     let reserved_before = pool.reserved();
@@ -2316,11 +2312,7 @@ async fn completed_identity_is_published_before_inputs_finish() {
             }
         })
         .collect::<Vec<_>>();
-    let child = gated(
-        partitions,
-        Arc::clone(&switch),
-        Arc::new(AtomicUsize::new(0)),
-    );
+    let (child, parked) = gated_with_progress(partitions, Arc::clone(&switch));
     let plan = node(child, 2);
     let owner = routing.output_labels(&metric);
     let mut stream = output(&plan, owner, &context);
@@ -2329,7 +2321,7 @@ async fn completed_identity_is_published_before_inputs_finish() {
     let held_rows = 3 * 2;
     wait_until(
         "completed A and open held fragments are retained before handoff",
-        || pool.reserved() > 0,
+        || parked.load(Ordering::Acquire) == 3,
     )
     .await;
     let reserved_before_a = pool.reserved();
@@ -2854,6 +2846,35 @@ fn gated(
     dropped: Arc<AtomicUsize>,
 ) -> Arc<dyn ExecutionPlan> {
     gated_with_schema(partitions, switch, dropped, schema())
+}
+
+/// Count each partition's first pending read after packing. The packer can reach the gate
+/// while it still holds a batch that the repartition reader has not charged yet.
+fn gated_with_progress(
+    partitions: Vec<GatedPartition>,
+    switch: Arc<Switch>,
+) -> (Arc<dyn ExecutionPlan>, Arc<AtomicUsize>) {
+    let count = partitions.len();
+    let child = gated(partitions, switch, Arc::new(AtomicUsize::new(0)));
+    let parked = Arc::new(AtomicUsize::new(0));
+    let progress = Arc::clone(&parked);
+    let plan = TestChild::plan(child.schema(), count, move |partition| {
+        let mut frames = child.execute(partition, Arc::new(TaskContext::default()))?;
+        let mut first_pending = Some(Arc::clone(&progress));
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            frames.schema(),
+            futures::stream::poll_fn(move |cx| {
+                let next = frames.as_mut().poll_next(cx);
+                if next.is_pending()
+                    && let Some(counter) = first_pending.take()
+                {
+                    counter.fetch_add(1, Ordering::Release);
+                }
+                next
+            }),
+        )))
+    });
+    (plan, parked)
 }
 
 fn gated_with_schema(
