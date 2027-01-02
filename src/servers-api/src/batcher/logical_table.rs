@@ -150,6 +150,8 @@ impl LogicalTablePendingRowsBatcher {
             FLOW_NOTIFICATION_DROPPED.clone(),
         )?;
 
+        let flow_notification_tx =
+            flow_notification_tx.with_cache(table_flownode_set_cache.clone());
         let pending_rows_batch_sync = pending_rows_batch_sync_enabled();
         let workers = Arc::new(WorkerRegistry::new());
         PENDING_WORKERS.set(0);
@@ -571,8 +573,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_full_queue_does_not_count_null_timestamps_as_drops() {
+    #[tokio::test]
+    async fn test_full_queue_does_not_count_null_timestamps_as_drops() {
         let dropped = prometheus::IntCounterVec::new(
             prometheus::Opts::new("test_drops", "Dropped notifications"),
             &["reason"],
@@ -589,7 +591,7 @@ mod tests {
         let accepted = table(batch.clone());
         let rejected = table(batch);
         let batch = mock_timestamp_batch(vec![None]);
-        enqueue_flow_notifications(vec![accepted, table(batch), rejected], &tx);
+        enqueue_flow_notifications(vec![accepted, table(batch), rejected], &[true], &tx).await;
         assert_eq!(rx.len(), 1);
         assert_eq!(dropped.with_label_values(&["full"]).get(), 1);
     }

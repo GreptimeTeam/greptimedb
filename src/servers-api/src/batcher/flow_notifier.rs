@@ -34,6 +34,7 @@ pub(in crate::batcher) struct FlowNotifier {
     dropped: IntCounterVec,
     full_log: Arc<NotificationLog>,
     closed_log: Arc<NotificationLog>,
+    cache: Option<TableFlownodeSetCacheRef>,
 }
 
 impl FlowNotifier {
@@ -49,9 +50,28 @@ impl FlowNotifier {
                 dropped,
                 full_log: Arc::default(),
                 closed_log: Arc::default(),
+                cache: None,
             },
             receiver,
         ))
+    }
+
+    /// Attaches a table-flownode cache so [`Self::may_have_flow`] skips tables
+    /// with a warm empty entry instead of always returning `true`.
+    pub fn with_cache(mut self, cache: TableFlownodeSetCacheRef) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    /// Only a warm empty entry rules out delivery. Cold loads belong to the worker.
+    pub async fn may_have_flow(&self, table_id: TableId) -> bool {
+        let Some(cache) = &self.cache else {
+            return true;
+        };
+        cache
+            .get_cached(&table_id)
+            .await
+            .is_none_or(|flows| !flows.is_empty())
     }
 
     /// Extracts timestamps only after reserving a slot without waiting.

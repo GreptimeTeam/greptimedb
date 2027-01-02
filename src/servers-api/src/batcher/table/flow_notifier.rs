@@ -51,17 +51,23 @@ impl FlowNotifier {
     ) -> Option<Self> {
         let (notifier, receiver) =
             NotificationQueue::try_new(capacity.get(), FLOW_NOTIFICATION_DROPPED.clone())?;
+        let notifier = notifier.with_cache(cache.clone());
         start_flow_notification_worker(receiver, cache, node_manager);
         Some(Self { notifier })
     }
 
-    /// Enqueues one notification for batches from the same table.
-    /// Never waits for queue capacity or delivery and never changes the write result.
-    pub fn notify<'a>(
+    /// Enqueues one notification for batches from the same table, or returns
+    /// without enqueueing when the flow cache has a warm empty entry for the
+    /// table. Never waits for queue capacity or delivery and never changes the
+    /// write result.
+    pub async fn notify<'a>(
         &self,
         table_info: TableInfoRef,
         batches: impl IntoIterator<Item = &'a RecordBatch>,
     ) {
+        if !self.notifier.may_have_flow(table_info.table_id()).await {
+            return;
+        }
         let Some(timestamp_column) = table_info.meta.schema.timestamp_column() else {
             return;
         };
@@ -312,8 +318,56 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_notification_preserves_native_timestamp_units() {
+    #[tokio::test]
+    async fn test_table_flow_cache_cold_empty_and_create() {
+        use common_meta::instruction::{CacheIdent, CreateFlow};
+
+        let cache = mock_table_flownode_cache(1, vec![]).await;
+        let (queue, mut rx) =
+            NotificationQueue::try_new(1, FLOW_NOTIFICATION_DROPPED.clone()).unwrap();
+        let notifier = FlowNotifier {
+            notifier: queue.with_cache(cache.clone()),
+        };
+        let mut table = new_test_table_info(1, "cpu", [0].into_iter());
+        table.meta.schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+        ]));
+        let batch = RecordBatch::try_new(
+            table.meta.schema.arrow_schema().clone(),
+            vec![Arc::new(TimestampMillisecondArray::from(vec![42]))],
+        )
+        .unwrap();
+        let table = Arc::new(table);
+        notifier.notify(table.clone(), [&batch]).await;
+        assert_eq!(rx.try_recv().unwrap().timestamps, [42]);
+        assert!(cache.get_cached(&1).await.is_none());
+        cache.get(1).await.unwrap();
+        notifier
+            .notify(
+                table.clone(),
+                std::iter::once_with(|| panic!("unexpected timestamp extraction")),
+            )
+            .await;
+        assert!(rx.is_empty());
+        cache
+            .invalidate(&[CacheIdent::CreateFlow(CreateFlow {
+                flow_id: 1,
+                source_table_ids: vec![1],
+                partition_to_peer_mapping: vec![(0, Peer::empty(7))],
+            })])
+            .await
+            .unwrap();
+        notifier.notify(table, [&batch]).await;
+        assert_eq!(rx.try_recv().unwrap().timestamps, [42]);
+    }
+
+    #[tokio::test]
+    async fn test_notification_preserves_native_timestamp_units() {
         let cases: Vec<(ColumnDataType, ArrayRef)> = vec![
             (
                 ColumnDataType::TimestampSecond,
@@ -347,10 +401,10 @@ mod tests {
                 NotificationQueue::try_new(1, FLOW_NOTIFICATION_DROPPED.clone()).unwrap();
             let notifier = FlowNotifier { notifier };
             let table = Arc::new(table);
-            notifier.notify(table.clone(), [&batch, &batch]);
+            notifier.notify(table.clone(), [&batch, &batch]).await;
             let full = FLOW_NOTIFICATION_DROPPED.with_label_values(&["full"]);
             let before = full.get();
-            notifier.notify(table, [&batch.slice(1, 1)]);
+            notifier.notify(table, [&batch.slice(1, 1)]).await;
             assert_eq!(full.get(), before);
             let notification = receiver.try_recv().unwrap();
             assert_eq!(notification.table_id, 1);

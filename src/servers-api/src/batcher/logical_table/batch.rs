@@ -138,21 +138,12 @@ pub(crate) async fn flush_batch(
                     .inc_by(result.affected_rows as u64);
                 let _ = waiter.response_tx.send(result);
             }
-            let accepted = table_batches
-                .into_iter()
-                .filter_map(|mut table| {
-                    table
-                        .batches
-                        .retain(|batch| successful.get(batch.owner) == Some(&true));
-                    table.row_count = table
-                        .batches
-                        .iter()
-                        .map(|batch| batch.batch.num_rows())
-                        .sum();
-                    (!table.batches.is_empty()).then_some(table)
-                })
-                .collect();
-            flow_notifier::enqueue_flow_notifications(accepted, &flow_notification_tx);
+            flow_notifier::enqueue_flow_notifications(
+                table_batches,
+                &successful,
+                &flow_notification_tx,
+            )
+            .await;
         }
         Err(err) => {
             metrics::FLUSH_FAILURES.inc();
