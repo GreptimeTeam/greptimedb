@@ -6252,7 +6252,11 @@ async fn dropping_a_raw_open_chain_cancels_and_releases_its_reservation() {
         || producer_stopped(&execution(&plan)),
     )
     .await;
-    assert_eq!(0, pool.reserved());
+    // A task is counted out before the last of what it holds is dropped.
+    wait_until("what the open chain reserved is released", || {
+        pool.reserved() == 0
+    })
+    .await;
 }
 
 #[tokio::test]

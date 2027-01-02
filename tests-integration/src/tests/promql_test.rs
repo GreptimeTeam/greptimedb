@@ -24055,9 +24055,9 @@ async fn assert_wide_label_queries_match_reference(instance: &Arc<Instance>) {
             let cells = rows.iter().flatten();
             let empty = cells.filter(|cell| cell.as_deref() == Some("")).count();
             // One of the two series has the empty label.
-            let expected = if keeps_empty { rows.len() / 2 } else { 0 };
+            let expected = if keeps_empty { rows.len() } else { 0 };
             assert!(!rows.is_empty(), "{query} over {range}");
-            assert_eq!(empty, expected, "{query} over {range}: {rows:?}");
+            assert_eq!(empty * 2, expected, "{query} over {range}: {rows:?}");
             let filtered = format!("{query} >= 0");
             let late = native_rows_with_empty_labels(instance, range, &filtered).await;
             assert_eq!(late, rows, "{filtered} over {range}");
