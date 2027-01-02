@@ -99,7 +99,6 @@ impl QuantileOverTime {
         // samples are not simply its slots.
         let has_nulls = value_array.null_count() > 0;
         let mut result_builder = Float64Builder::with_capacity(ts_range.len());
-        let mut scratch = Vec::new();
         let mut samples = Vec::new();
 
         match quantile_col {
@@ -125,17 +124,15 @@ impl QuantileOverTime {
                         )),
                     )?;
 
-                    let window = window_samples(
+                    let result = window_quantile(
                         value_array,
                         has_nulls,
                         value_offset,
                         value_len,
+                        quantile,
                         &mut samples,
                     );
-                    match window_quantile(window, quantile, &mut scratch) {
-                        Some(value) => result_builder.append_value(value),
-                        None => result_builder.append_null(),
-                    }
+                    result_builder.append_option(result);
                 }
             }
             ColumnarValue::Array(quantile_array) => {
@@ -176,17 +173,15 @@ impl QuantileOverTime {
                     } else {
                         quantile_array.value(index)
                     };
-                    let window = window_samples(
+                    let result = window_quantile(
                         value_array,
                         has_nulls,
                         value_offset,
                         value_len,
+                        quantile,
                         &mut samples,
                     );
-                    match window_quantile(window, quantile, &mut scratch) {
-                        Some(value) => result_builder.append_value(value),
-                        None => result_builder.append_null(),
-                    }
+                    result_builder.append_option(result);
                 }
             }
         }
@@ -196,50 +191,50 @@ impl QuantileOverTime {
     }
 }
 
-/// Returns the samples of the window `[offset, offset + len)`, collecting the non-null ones
-/// into `samples` when the backing array has nulls and borrowing the slice otherwise.
-fn window_samples<'a>(
-    values: &'a Float64Array,
+/// Prometheus returns an empty vector for a window without float samples, even if
+/// the quantile is invalid. Null slots are padding and must never enter the ranking.
+fn window_quantile(
+    values: &Float64Array,
     has_nulls: bool,
     offset: usize,
     len: usize,
-    samples: &'a mut Vec<f64>,
-) -> &'a [f64] {
-    let raw_values = values.values();
-    if !has_nulls {
-        return &raw_values[offset..offset + len];
-    }
-    samples.clear();
-    samples.extend(
-        (offset..offset + len)
-            .filter(|index| values.is_valid(*index))
-            .map(|index| raw_values[index]),
-    );
-    samples
-}
-
-/// Quantile of one range window, or `None` when the window holds no sample.
-///
-/// Prometheus returns an empty vector for a range without float samples rather than the NaN
-/// that [`quantile_impl`] yields for an empty slice, so the emptiness check belongs here and
-/// not in the shared kernel.
-fn window_quantile(values: &[f64], quantile: f64, scratch: &mut Vec<f64>) -> Option<f64> {
-    if values.is_empty() {
+    quantile: f64,
+    samples: &mut Vec<f64>,
+) -> Option<f64> {
+    if len == 0 {
         return None;
     }
-    quantile_with_scratch(values, quantile, scratch)
+    let range = offset..offset + len;
+    let raw_values = values.values();
+    samples.clear();
+    if has_nulls {
+        samples.extend(
+            range
+                .filter(|index| values.is_valid(*index))
+                .map(|index| raw_values[index]),
+        );
+        return (!samples.is_empty()).then(|| quantile_impl(samples, quantile));
+    }
+    let window = &raw_values[range];
+    Some(
+        quantile_without_partition(window, quantile).unwrap_or_else(|| {
+            samples.extend_from_slice(window);
+            select_quantile(samples, quantile)
+        }),
+    )
 }
 
-/// Refer to <https://github.com/prometheus/prometheus/blob/6e2905a4d4ff9b47b1f6d201333f5bd53633f921/promql/quantile.go#L357-L386>
-pub(crate) fn quantile_impl(values: &[f64], quantile: f64) -> Option<f64> {
-    let mut scratch = Vec::new();
-    quantile_with_scratch(values, quantile, &mut scratch)
+/// Computes the PromQL quantile in place, returning NaN for an empty aggregate.
+/// See <https://github.com/prometheus/prometheus/blob/6e2905a4d4ff9b47b1f6d201333f5bd53633f921/promql/quantile.go#L357-L386>.
+pub(crate) fn quantile_impl(values: &mut [f64], quantile: f64) -> f64 {
+    quantile_without_partition(values, quantile)
+        .unwrap_or_else(|| select_quantile(values, quantile))
 }
 
-/// Same as [quantile_impl] but reuses a caller-provided scratch buffer to avoid
-/// per-call allocation.
-fn quantile_with_scratch(values: &[f64], quantile: f64, scratch: &mut Vec<f64>) -> Option<f64> {
-    if quantile.is_nan() || values.is_empty() {
+/// Monotonic series such as counters already expose both ranks without copying
+/// or partitioning the window. The order must distinguish signed zeros and NaNs.
+fn quantile_without_partition(values: &[f64], quantile: f64) -> Option<f64> {
+    if values.is_empty() || quantile.is_nan() {
         return Some(f64::NAN);
     }
     if quantile < 0.0 {
@@ -249,19 +244,60 @@ fn quantile_with_scratch(values: &[f64], quantile: f64, scratch: &mut Vec<f64>) 
         return Some(f64::INFINITY);
     }
 
-    scratch.clear();
-    scratch.extend_from_slice(values);
-    scratch.sort_unstable_by(f64::total_cmp);
+    let last = values.len() - 1;
+    // One or two samples are always monotonic. For other small windows, a
+    // stack sort avoids testing for order and scanning a partition.
+    const SMALL_WINDOW: usize = 16;
+    if (3..=SMALL_WINDOW).contains(&values.len()) {
+        let mut scratch = [0.0; SMALL_WINDOW];
+        let sorted = &mut scratch[..values.len()];
+        sorted.copy_from_slice(values);
+        sorted.sort_unstable_by(f64::total_cmp);
+        return Some(interpolate(last, quantile, |lo, hi| {
+            (sorted[lo], sorted[hi])
+        }));
+    }
+    if values.is_sorted_by(|a, b| a.total_cmp(b).is_le()) {
+        Some(interpolate(last, quantile, |lo, hi| {
+            (values[lo], values[hi])
+        }))
+    } else if values.is_sorted_by(|a, b| a.total_cmp(b).is_ge()) {
+        Some(interpolate(last, quantile, |lo, hi| {
+            (values[last - lo], values[last - hi])
+        }))
+    } else {
+        None
+    }
+}
 
-    let length = scratch.len();
-    let rank = quantile * (length - 1) as f64;
+/// Selecting one rank leaves its neighbor at the extreme of one partition.
+/// Scan the shorter side, falling back to the last value for a quantile of one.
+fn select_quantile(values: &mut [f64], quantile: f64) -> f64 {
+    interpolate(values.len() - 1, quantile, |lower, upper| {
+        if lower < values.len() / 2 {
+            let (left, hi, _) = values.select_nth_unstable_by(upper, f64::total_cmp);
+            let lo = left.iter().copied().max_by(f64::total_cmp).unwrap_or(*hi);
+            (lo, *hi)
+        } else {
+            let (_, lo, right) = values.select_nth_unstable_by(lower, f64::total_cmp);
+            let hi = right.iter().copied().min_by(f64::total_cmp).unwrap_or(*lo);
+            (*lo, hi)
+        }
+    })
+}
 
-    let lower_index = rank.floor() as usize;
-    let upper_index = (length - 1).min(lower_index + 1);
+fn interpolate(
+    last: usize,
+    quantile: f64,
+    neighbors: impl FnOnce(usize, usize) -> (f64, f64),
+) -> f64 {
+    let rank = quantile * last as f64;
+    let lower = rank.floor() as usize;
+    let upper = last.min(lower + 1);
+    let (lo, hi) = neighbors(lower, upper);
     let weight = rank - rank.floor();
-
-    let result = scratch[lower_index] * (1.0 - weight) + scratch[upper_index] * weight;
-    Some(result)
+    // Even with an integral rank, the neighboring value matters (e.g. infinity * 0).
+    lo * (1.0 - weight) + hi * weight
 }
 
 #[cfg(test)]
@@ -273,51 +309,92 @@ mod tests {
 
     #[test]
     fn test_quantile_impl_empty() {
-        let values = &[];
+        let values = &mut [];
         let q = 0.5;
-        assert!(quantile_impl(values, q).unwrap().is_nan());
+        assert!(quantile_impl(values, q).is_nan());
     }
 
     #[test]
     fn test_quantile_impl_nan() {
-        let values = &[1.0, 2.0, 3.0];
+        let values = &mut [1.0, 2.0, 3.0];
         let q = f64::NAN;
-        assert!(quantile_impl(values, q).unwrap().is_nan());
+        assert!(quantile_impl(values, q).is_nan());
     }
 
     #[test]
     fn test_quantile_impl_negative_quantile() {
-        let values = &[1.0, 2.0, 3.0];
+        let values = &mut [1.0, 2.0, 3.0];
         let q = -0.5;
-        assert_eq!(quantile_impl(values, q).unwrap(), f64::NEG_INFINITY);
+        assert_eq!(quantile_impl(values, q), f64::NEG_INFINITY);
     }
 
     #[test]
     fn test_quantile_impl_greater_than_one_quantile() {
-        let values = &[1.0, 2.0, 3.0];
+        let values = &mut [1.0, 2.0, 3.0];
         let q = 1.5;
-        assert_eq!(quantile_impl(values, q).unwrap(), f64::INFINITY);
+        assert_eq!(quantile_impl(values, q), f64::INFINITY);
     }
 
     #[test]
     fn test_quantile_impl_single_element() {
-        let values = &[1.0];
+        let values = &mut [1.0];
         let q = 0.8;
-        assert_eq!(quantile_impl(values, q).unwrap(), 1.0);
+        assert_eq!(quantile_impl(values, q), 1.0);
     }
 
     #[test]
     fn test_quantile_impl_even_length() {
-        let values = &[3.0, 1.0, 5.0, 2.0];
+        let values = &mut [3.0, 1.0, 5.0, 2.0];
         let q = 0.5;
-        assert_eq!(quantile_impl(values, q).unwrap(), 2.5);
+        assert_eq!(quantile_impl(values, q), 2.5);
     }
 
     #[test]
     fn test_quantile_impl_odd_length() {
-        let values = &[4.0, 1.0, 3.0, 2.0, 5.0];
+        let values = &mut [4.0, 1.0, 3.0, 2.0, 5.0];
         let q = 0.25;
-        assert_eq!(quantile_impl(values, q).unwrap(), 2.0);
+        assert_eq!(quantile_impl(values, q), 2.0);
+    }
+
+    #[test]
+    fn quantile_matches_total_order_at_both_ends_and_across_ties() {
+        let mut values = (0..100).map(|i| ((i * 37) % 25) as f64).collect::<Vec<_>>();
+        values.extend([-f64::NAN, f64::NEG_INFINITY, -0.0, f64::INFINITY, f64::NAN]);
+        let mut sorted = values.clone();
+        sorted.sort_unstable_by(f64::total_cmp);
+        let mut reversed = sorted.clone();
+        reversed.reverse();
+
+        for input in [values, sorted.clone(), reversed] {
+            for q in [0.0_f64, 0.01, 0.025, 0.25, 0.49, 0.5, 0.51, 0.9, 0.99, 1.0] {
+                let rank = q * (sorted.len() - 1) as f64;
+                let lower = rank.floor() as usize;
+                let upper = (lower + 1).min(sorted.len() - 1);
+                let weight = rank - rank.floor();
+                let expected = sorted[lower] * (1.0 - weight) + sorted[upper] * weight;
+                let actual = quantile_impl(&mut input.clone(), q);
+                if expected.is_nan() {
+                    assert!(actual.is_nan(), "q={q}");
+                } else {
+                    assert_eq!(actual.to_bits(), expected.to_bits(), "q={q}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quantile_keeps_zero_weight_neighbor_and_signed_zero() {
+        let mut values = [1.0; 33];
+        values[0] = 0.0;
+        values[5] = f64::INFINITY;
+        values[6] = -0.0;
+        values[20] = -0.0;
+        let mut lower = values;
+        assert_eq!(
+            quantile_impl(&mut lower, 0.0).to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        assert!(quantile_impl(&mut values, 31.0 / 32.0).is_nan());
     }
 
     #[test]

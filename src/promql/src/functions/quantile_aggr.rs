@@ -107,11 +107,11 @@ impl DfAccumulator for QuantileAccumulator {
     }
 
     fn evaluate(&mut self) -> DfResult<ScalarValue> {
-        let values: Vec<_> = self.values.iter().map(|v| v.unwrap_or(0.0)).collect();
+        let mut values: Vec<_> = self.values.iter().map(|v| v.unwrap_or(0.0)).collect();
 
-        let result = quantile_impl(&values, self.q);
+        let result = quantile_impl(&mut values, self.q);
 
-        ScalarValue::new_primitive::<Float64Type>(result, &DataType::Float64)
+        ScalarValue::new_primitive::<Float64Type>(Some(result), &DataType::Float64)
     }
 
     fn size(&self) -> usize {
