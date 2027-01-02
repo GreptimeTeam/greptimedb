@@ -138,11 +138,6 @@ impl WriteDispatcher {
         self
     }
 
-    /// Returns whether queue ownership is enabled on this dispatcher.
-    pub(crate) fn queue_enabled(&self) -> bool {
-        self.queue.is_some()
-    }
-
     /// Enables shared remote sends and retries using frontend configuration and caches.
     pub fn with_retry(
         mut self,

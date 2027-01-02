@@ -1920,10 +1920,7 @@ impl Inserter {
         pending_keys.apply(&mut normal_requests);
 
         let planning = (self.distributed_writes
-            && !ctx.confirmed_writes()
-            && self.write_dispatcher.queue_enabled()
             && instant_requests.requests.is_empty()
-            && !flow_notification_task.has_subscribers()
             && !flow_notification_task.unresolved_flows)
             .then_some(table_infos);
         self.dispatch_normal_region_requests(

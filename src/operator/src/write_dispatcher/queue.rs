@@ -233,8 +233,7 @@ impl QueueCallSnapshot {
                 .regions
                 .get(&id)
                 .ok_or_else(|| inconsistent_metadata(format!("unexpected prepared region {id}")))?;
-            if attempt.request.region_id != id.as_u64()
-                || entry.peer.id != region.leader_peer.id
+            if entry.peer.id != region.leader_peer.id
                 || entry.peer.addr != region.leader_peer.addr
                 || attempt.request.partition_expr_version.map(|v| v.value)
                     != Some(region.partition_expr_version)

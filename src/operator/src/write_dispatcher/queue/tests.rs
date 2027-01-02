@@ -373,24 +373,14 @@ impl Datanode for RecordingHandler {
         let Some(Body::Inserts(inserts)) = &request.body else {
             panic!("expected insert request");
         };
-        let replies = inserts
-            .requests
-            .iter()
-            .map(|insert| {
-                let region_id = RegionId::from_u64(insert.region_id);
-                *self
-                    .replies
-                    .get(&region_id.as_u64())
-                    .unwrap_or(&Reply::Applied)
-            })
-            .collect::<Vec<_>>();
-        if let [Reply::UnknownRetryable] = replies.as_slice() {
-            return Err(retryable_error(inserts.requests[0].region_id));
-        }
         let mut failures = Vec::new();
         let mut affected_rows = 0usize;
-        for (slot, (insert, reply)) in inserts.requests.iter().zip(replies).enumerate() {
-            match reply {
+        for (slot, insert) in inserts.requests.iter().enumerate() {
+            match self
+                .replies
+                .get(&insert.region_id)
+                .unwrap_or(&Reply::Applied)
+            {
                 Reply::Applied => {
                     affected_rows += insert.rows.as_ref().map_or(0, |rows| rows.rows.len())
                 }
@@ -401,16 +391,14 @@ impl Datanode for RecordingHandler {
                     assert!(inserts.requests.len() > 1);
                     failures.push((slot, retryable_error(insert.region_id)));
                 }
-                Reply::UnknownRetryable => panic!("expected a single-entry RPC"),
+                Reply::UnknownRetryable => {
+                    assert_eq!(inserts.requests.len(), 1, "expected a single-entry RPC");
+                    return Err(retryable_error(insert.region_id));
+                }
             }
         }
         if failures.is_empty() {
-            Ok(api::region::RegionResponse {
-                affected_rows: affected_rows as _,
-                extensions: Default::default(),
-                metadata: Vec::new(),
-                sketch: None,
-            })
+            Ok(api::region::RegionResponse::new(affected_rows as _))
         } else {
             Err(Error::PartialRegion {
                 response: Box::new(api::region::BatchRegionResponse {
@@ -1457,15 +1445,9 @@ async fn test_oversized_request_keeps_legacy_retries() {
 
 #[tokio::test]
 async fn test_queue_owned_call_captures_first_round_without_inline_retry() {
+    let env = two_regions(1).await;
+    let region = RegionId::new(TABLE_1, 1);
     for max_retries in [0, 3] {
-        let env = create_env(vec![TableSpec {
-            table_id: TABLE_1,
-            engine: MITO2_ENGINE,
-            table_version: 5,
-            regions: vec![(1, 1)],
-        }])
-        .await;
-        let region = RegionId::new(TABLE_1, 1);
         let handler = RecordingHandler::new(vec![(region, Reply::UnknownRetryable)]);
         let runtime = Arc::new(WriteQueueRuntime::new(1 << 20));
         let dispatcher = env.dispatcher(handler.clone(), &runtime, max_retries);
@@ -1495,13 +1477,7 @@ async fn test_queue_owned_call_captures_first_round_without_inline_retry() {
 
 #[tokio::test]
 async fn test_owner_remains_immutable_and_closed_queue_refuses_before_rpc() {
-    let env = create_env(vec![TableSpec {
-        table_id: TABLE_1,
-        engine: MITO2_ENGINE,
-        table_version: 5,
-        regions: vec![(1, 1)],
-    }])
-    .await;
+    let env = two_regions(1).await;
     let region = RegionId::new(TABLE_1, 1);
     let handler = RecordingHandler::new(vec![(region, Reply::UnknownRetryable)]);
     let runtime = Arc::new(WriteQueueRuntime::new(1 << 20));
