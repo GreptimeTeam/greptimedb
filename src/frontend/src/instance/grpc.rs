@@ -744,24 +744,16 @@ impl Instance {
 }
 
 fn map_flight_stream_error(e: tonic::Status) -> crate::error::Error {
-    // tonic reports a request message over `max_recv_message_size` without our headers: as
-    // `OutOfRange` when it is too large on the wire, or `ResourceExhausted` when it is too large
-    // once decompressed. The shared status mapping can't treat these as client errors, because
-    // clients also get `OutOfRange` when a response is too large. Memory limiter errors are
-    // `ResourceExhausted` too, but carry our error code header.
-    let oversized = match e.code() {
-        tonic::Code::OutOfRange | tonic::Code::ResourceExhausted => {
-            !e.metadata().contains_key(GREPTIME_DB_HEADER_ERROR_CODE)
+    // Only a classified server error can tell us it is safe to retry. A bare
+    // transport failure may arrive after earlier batches were written.
+    if e.metadata().contains_key(GREPTIME_DB_HEADER_ERROR_CODE) {
+        ExternalSnafu.into_error(BoxedError::new(client::Error::from(e)))
+    } else {
+        IncompleteGrpcRequestSnafu {
+            err_msg: format!("Stream error: {e:?}"),
         }
-        _ => false,
-    };
-    if oversized {
-        return IncompleteGrpcRequestSnafu {
-            err_msg: format!("Stream error: {:?}", e),
-        }
-        .build();
+        .build()
     }
-    ExternalSnafu.into_error(BoxedError::new(client::Error::from(e)))
 }
 
 #[cfg(test)]
@@ -771,6 +763,22 @@ mod tests {
     use snafu::IntoError;
 
     use super::map_flight_stream_error;
+
+    #[test]
+    fn test_map_flight_stream_error_does_not_advise_replaying_a_partial_write() {
+        let disconnected = tonic::Status::unavailable("stream interrupted");
+        let err = map_flight_stream_error(disconnected);
+        assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+
+        let status = common_error::status_code::with_error_metadata(
+            tonic::Status::resource_exhausted("memory in use"),
+            StatusCode::RateLimited,
+            RetryHint::NonRetryable,
+        );
+        let err = map_flight_stream_error(status);
+        assert_eq!(err.status_code(), StatusCode::RateLimited);
+        assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+    }
 
     #[test]
     fn test_map_flight_stream_error_preserves_client_and_memory_errors() {
