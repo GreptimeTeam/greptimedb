@@ -149,9 +149,44 @@ pub struct SeriesIndexCache {
     sets: usize,
 }
 
+/// Maximum number of region owners reserved in the registry budget.
+///
+/// Sized for up to ~1,000 regions per frontend/datanode with 2x headroom (`256 KiB`),
+/// leaving nearly all of a multi-GiB cache budget for exact series slots.
+const MAX_REGISTRY_OWNERS: usize = 2_048;
+const MAX_REGISTRY_RESERVE_BYTES: usize = MAX_REGISTRY_OWNERS * REGISTRY_OWNER_BYTES;
+/// Cap the in-flight uncommitted delta budget (`128 MiB`, ~8.39M series) so large caches
+/// do not strand gigabytes of unused memory in `pending_limit`.
+const MAX_PENDING_RESERVE_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheBudget {
+    registry_bytes: usize,
+    pending_limit: usize,
+    sets_per_shard: usize,
+    owner_capacity: usize,
+}
+
+impl CacheBudget {
+    fn compute(capacity_bytes: usize) -> Self {
+        let quarter = capacity_bytes / 4;
+        let registry_bytes = quarter.min(MAX_REGISTRY_RESERVE_BYTES);
+        let pending_limit = quarter.min(MAX_PENDING_RESERVE_BYTES);
+        let set_budget = capacity_bytes.saturating_sub(registry_bytes + pending_limit);
+        let sets_per_shard = (set_budget / size_of::<Set>() / SHARDS).max(1);
+        let owner_capacity = (registry_bytes / REGISTRY_OWNER_BYTES).max(1);
+        Self {
+            registry_bytes,
+            pending_limit,
+            sets_per_shard,
+            owner_capacity,
+        }
+    }
+}
+
 impl SeriesIndexCache {
-    /// Builds a cache of at most `capacity_bytes`, split into fixed `capacity_bytes` worth of
-    /// sets and the rest of the budget for the registry, probe scratch and uncommitted deltas.
+    /// Builds a cache of at most `capacity_bytes`, capping the registry and uncommitted-delta
+    /// reserves for up to ~1,000 regions per node and giving the rest of the budget to sets.
     pub fn new(
         capacity_bytes: usize,
         bucket_seconds: i64,
@@ -164,13 +199,9 @@ impl SeriesIndexCache {
                 "series index cache budget {capacity_bytes}B is below the {MIN_CACHE_BYTES}B minimum"
             ),
         )?;
-        let set_bytes = size_of::<Set>();
-        // Half pays for the sets, a quarter for the registry, and a quarter for the rows that wait
-        // for their manifest edit to be published.
-        let reserve = capacity_bytes / 4;
-        let set_budget = capacity_bytes - 2 * reserve;
-        let sets_per_shard = (set_budget / set_bytes / SHARDS).max(1);
-        let owner_capacity = (reserve / REGISTRY_OWNER_BYTES).max(1);
+        let budget = CacheBudget::compute(capacity_bytes);
+        let sets_per_shard = budget.sets_per_shard;
+        let owner_capacity = budget.owner_capacity;
         let shards = (0..SHARDS)
             .map(|_| RwLock::new(vec![Set::default(); sets_per_shard]))
             .collect::<Vec<_>>();
@@ -194,7 +225,7 @@ impl SeriesIndexCache {
             write_cover_counter,
             owner_capacity,
             pending_bytes: AtomicUsize::new(0),
-            pending_limit: reserve,
+            pending_limit: budget.pending_limit,
             sets: sets_per_shard * SHARDS,
         }))
     }
@@ -1599,12 +1630,31 @@ mod tests {
     #[test]
     fn capacity_is_bounded_by_the_budget() {
         for bytes in [MIN_CACHE_BYTES, 64 * 1024, 1024 * 1024, 128 * 1024 * 1024] {
+            let budget = CacheBudget::compute(bytes);
             let cache = SeriesIndexCache::new(bytes, HOUR, "datanode").unwrap();
-            assert!(cache.table_bytes() + 2 * (bytes / 4) <= bytes, "{bytes}");
+            assert!(
+                cache.table_bytes() + budget.registry_bytes + cache.pending_limit <= bytes,
+                "{bytes}"
+            );
             assert!(cache.sets_per_shard >= 1, "{bytes}");
             assert!(cache.capacity() >= WAYS);
             assert_eq!(size_of::<Set>(), 136);
         }
+    }
+
+    #[test]
+    fn large_budget_allocates_almost_all_memory_to_sets() {
+        let capacity_bytes = 8 * 1024 * 1024 * 1024usize;
+        let budget = CacheBudget::compute(capacity_bytes);
+        let table_bytes = budget.sets_per_shard * SHARDS * size_of::<Set>();
+        let slots = budget.sets_per_shard * SHARDS * WAYS;
+        assert_eq!(budget.owner_capacity, MAX_REGISTRY_OWNERS);
+        assert_eq!(budget.registry_bytes, MAX_REGISTRY_RESERVE_BYTES);
+        assert_eq!(budget.pending_limit, MAX_PENDING_RESERVE_BYTES);
+        assert!(table_bytes + budget.registry_bytes + budget.pending_limit <= capacity_bytes);
+        // >98% of an 8 GiB cache goes directly into series slots (~497M slots vs 252M before).
+        assert!(table_bytes * 100 / capacity_bytes >= 98);
+        assert!(slots >= 490_000_000, "unexpected slot count: {slots}");
     }
 
     /// The occupancy snapshot separates the slots that still have a published row underneath.
