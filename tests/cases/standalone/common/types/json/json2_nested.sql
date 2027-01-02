@@ -23,7 +23,32 @@ SELECT j.a.b FROM json2_nested_fallback ORDER BY ts;
 
 SELECT j.a, j.a.b FROM json2_nested_fallback ORDER BY ts;
 
+-- Sort the distinct projected path, including a qualified projection with an alias.
+SELECT DISTINCT j.a.b FROM json2_nested_fallback ORDER BY j.a.b;
+
+SELECT DISTINCT (t.j.a.b) AS "Value" FROM json2_nested_fallback t ORDER BY J.a.b DESC;
+
 DROP TABLE json2_nested_fallback;
+
+-- The catalog and a JSON2 column share the name greptime. The two paths sort in opposite orders.
+CREATE TABLE json2_sort (
+    ts TIMESTAMP TIME INDEX,
+    j JSON2,
+    greptime JSON2
+) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+INSERT INTO json2_sort VALUES
+    (1, '{"a":1}', '{"public":{"json2_sort":{"j":{"a":2}}}}'),
+    (2, '{"a":2}', '{"public":{"json2_sort":{"j":{"a":1}}}}');
+
+SELECT DISTINCT
+    greptime.public.json2_sort.j.a AS v,
+    json2_sort.greptime.public.json2_sort.j.a AS w
+FROM greptime.public.json2_sort
+ORDER BY json2_sort.greptime.public.json2_sort.j.a
+LIMIT 1;
+
+DROP TABLE json2_sort;
 
 -- Multiple roots and nested paths with mixed exact and fallback reads.
 CREATE TABLE json2_nested_fallback_multi (

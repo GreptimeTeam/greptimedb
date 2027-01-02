@@ -1522,6 +1522,8 @@ mod tests {
             LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
         };
 
+        use operator::batcher::logical_table::{LogicalTableAlter, LogicalTableCreate};
+
         struct UnexpectedSchemaAlterer;
 
         #[async_trait]
@@ -1534,7 +1536,7 @@ mod tests {
                 &self,
                 _: &str,
                 _: &str,
-                _: &[(&str, &[ColumnSchema])],
+                _: &[LogicalTableCreate],
                 _: QueryContextRef,
             ) -> Result<()> {
                 unreachable!()
@@ -1544,7 +1546,7 @@ mod tests {
                 &self,
                 _: &str,
                 _: &str,
-                _: &[(&str, &[String])],
+                _: &[LogicalTableAlter],
                 _: QueryContextRef,
             ) -> Result<()> {
                 unreachable!()

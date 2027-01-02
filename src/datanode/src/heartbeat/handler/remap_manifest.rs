@@ -15,7 +15,7 @@
 use common_meta::instruction::{
     InstructionError, InstructionReply, RemapManifest, RemapManifestReply,
 };
-use common_telemetry::{error, info, warn};
+use common_telemetry::{error, info};
 use store_api::region_engine::RemapManifestsRequest;
 
 use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
@@ -36,6 +36,7 @@ impl InstructionHandler for RemapManifestHandler {
             new_partition_exprs,
             validate_only,
             use_remap_staging_blob,
+            split_phase,
         } = request;
         info!(
             "Datanode received remap manifest request, region_id: {}, input_regions: {}, target_regions: {}, validate_only: {}",
@@ -44,24 +45,16 @@ impl InstructionHandler for RemapManifestHandler {
             new_partition_exprs.len(),
             validate_only
         );
-        let Some(leader) = ctx.region_server.is_region_leader(region_id) else {
-            warn!("Region: {} is not found", region_id);
-            return Some(InstructionReply::RemapManifest(RemapManifestReply {
-                exists: false,
-                manifest_paths: Default::default(),
-                error: None,
-            }));
-        };
-
-        if !leader {
-            warn!("Region: {} is not leader", region_id);
-            return Some(InstructionReply::RemapManifest(RemapManifestReply {
-                exists: true,
-                manifest_paths: Default::default(),
-                error: Some(InstructionError::legacy_internal_retryable(
-                    "Region is not leader",
-                )),
-            }));
+        if let Err(reply) =
+            ctx.check_region_leader(region_id, "Region is not leader", |exists, error| {
+                RemapManifestReply {
+                    exists,
+                    manifest_paths: Default::default(),
+                    error,
+                }
+            })
+        {
+            return Some(InstructionReply::RemapManifest(reply));
         }
 
         let reply = match ctx
@@ -69,6 +62,7 @@ impl InstructionHandler for RemapManifestHandler {
             .remap_manifests(RemapManifestsRequest {
                 validate_only,
                 use_remap_staging_blob,
+                split_phase,
                 region_id,
                 input_regions,
                 region_mapping,
@@ -104,7 +98,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use common_meta::instruction::RemapManifest;
+    use common_meta::instruction::{RemapManifest, SPLIT_BASE_PREFIX};
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use datatypes::value::Value;
     use mito2::config::MitoConfig;
@@ -112,7 +106,7 @@ mod tests {
     use mito2::test_util::{CreateRequestBuilder, TestEnv};
     use partition::expr::{PartitionExpr, col};
     use store_api::path_utils::table_dir;
-    use store_api::region_engine::RegionRole;
+    use store_api::region_engine::{RegionRole, SplitPhase};
     use store_api::region_request::{
         EnterStagingRequest, RegionRequest, StagingPartitionDirective,
     };
@@ -137,6 +131,7 @@ mod tests {
                 RemapManifest {
                     validate_only: false,
                     use_remap_staging_blob: false,
+                    split_phase: None,
                     region_id,
                     input_regions: vec![],
                     region_mapping: HashMap::new(),
@@ -169,6 +164,7 @@ mod tests {
                 RemapManifest {
                     validate_only: false,
                     use_remap_staging_blob: false,
+                    split_phase: None,
                     region_id,
                     input_regions: vec![],
                     region_mapping: HashMap::new(),
@@ -235,6 +231,7 @@ mod tests {
                 RemapManifest {
                     validate_only: false,
                     use_remap_staging_blob: false,
+                    split_phase: None,
                     region_id,
                     input_regions: vec![region_id, region_id2],
                     region_mapping: HashMap::from([
@@ -261,6 +258,7 @@ mod tests {
                 RemapManifest {
                     validate_only: false,
                     use_remap_staging_blob: false,
+                    split_phase: None,
                     region_id,
                     input_regions: vec![region_id],
                     region_mapping: HashMap::from([
@@ -279,5 +277,46 @@ mod tests {
         assert!(reply.exists);
         assert!(reply.error.is_some());
         assert!(reply.manifest_paths.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_split_base() {
+        let mut region_server = mock_region_server();
+        let region_id = RegionId::new(1024, 1);
+        let mut engine_env = TestEnv::new().await;
+        let engine = engine_env.create_engine(MitoConfig::default()).await;
+        region_server.register_engine(Arc::new(engine));
+        let mut create = CreateRequestBuilder::new().build();
+        create.table_dir = table_dir("test", 1024);
+        region_server
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+
+        let targets = [(2, 0, 50), (3, 50, 100)]
+            .map(|(number, start, end)| (RegionId::new(1024, number), range_expr("x", start, end)));
+        let request = RemapManifest {
+            split_phase: Some(SplitPhase::Base),
+            region_id,
+            input_regions: vec![region_id],
+            region_mapping: [(region_id, targets.iter().map(|(id, _)| *id).collect())].into(),
+            new_partition_exprs: targets
+                .iter()
+                .map(|(id, expr)| (*id, expr.as_json_str().unwrap()))
+                .collect(),
+            ..Default::default()
+        };
+        let kv_backend = Arc::new(MemoryKvBackend::new());
+        let handler_context = HandlerContext::new_for_test(region_server, kv_backend);
+        let reply = RemapManifestHandler
+            .handle(&handler_context, request)
+            .await
+            .unwrap()
+            .expect_remap_manifest_reply();
+        assert!(reply.error.is_none(), "{:?}", reply.error);
+        assert_eq!(reply.manifest_paths.len(), 2);
+        for (target, _) in targets {
+            assert!(reply.manifest_paths[&target].starts_with(SPLIT_BASE_PREFIX));
+        }
     }
 }

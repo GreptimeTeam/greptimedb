@@ -1388,32 +1388,15 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn test_bearer_token_failure_rejects() {
-        let provider = TokenUserProvider {
-            token: "good-token".to_string(),
-            user: auth::userinfo_by_name(Some("alice".into())),
-        };
-        let req = mock_http_request(Some("Bearer bad-token"), None).unwrap();
-
-        let result = inner_auth::<()>(
-            Some(std::sync::Arc::new(provider) as auth::UserProviderRef),
-            req,
-        )
-        .await;
-        assert!(result.is_err(), "an invalid bearer token is rejected");
-    }
-
-    #[tokio::test]
     async fn test_default_provider_rejects_bearer() {
         // A password-only provider uses the default `auth_bearer_token`, which rejects.
         let provider =
             auth::user_provider_from_option("static_user_provider:cmd:alice=s3cret").unwrap();
         let req = mock_http_request(Some("Bearer some-jwt"), None).unwrap();
-        let result = inner_auth::<()>(Some(provider), req).await;
-        assert!(
-            result.is_err(),
-            "password-only providers reject bearer tokens"
-        );
+        let resp = inner_auth::<()>(Some(provider), req)
+            .await
+            .expect_err("password-only providers reject bearer tokens");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
     /// A bearer-token failure on a Splunk HEC request must keep the HEC

@@ -43,6 +43,7 @@ use crate::sst::file::{FileFormat, FileTimeRange};
 use crate::sst::index::IndexOutput;
 use crate::sst::parquet::parallel_writer::EncodeRuntime;
 
+mod dictionary_count;
 pub mod file_range;
 pub mod flat_format;
 pub mod format;
@@ -1764,7 +1765,11 @@ mod tests {
             let reads_before = reads.load(std::sync::atomic::Ordering::Relaxed);
             let fetch_metrics = ParquetFetchMetrics::default();
             let mut reader = range
-                .flat_reader_with_prefetched(None, Some(&fetch_metrics), prefetched)
+                .flat_reader_with_prefetched(
+                    None,
+                    Some(&fetch_metrics),
+                    prefetched.map(push_decoder::FirstFetch::Ahead),
+                )
                 .await
                 .unwrap()
                 .unwrap();
@@ -1819,6 +1824,35 @@ mod tests {
         assert!(tracker.optional_current() > 0);
         drop(reader);
         assert_eq!(tracker.optional_current(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_time_topk_reads_only_proven_rows_of_small_row_groups() {
+        use crate::sst::parquet::reader::{ProvenRows, TimeTopKSelection};
+
+        let mut env = TestEnv::new().await;
+        let store = env.init_object_store_manager();
+        // The file has more proven rows than `fetch` but no row group of 64
+        // does.
+        let proven = ProvenRows::TimeTopK(TimeTopKSelection {
+            rows: Arc::new([0, 2, 64, 70].into_iter().collect()),
+            fetch: 3,
+            descending: true,
+        });
+        let ranges = read_ahead_test_ranges(store, 8, None, Some(proven)).await;
+        let mut rows = Vec::new();
+        for range in &ranges {
+            let Some(mut reader) = range.flat_reader(None, None).await.unwrap() else {
+                rows.push(0);
+                continue;
+            };
+            let mut read = 0;
+            while let Some(batch) = reader.next_batch().await.unwrap() {
+                read += batch.num_rows();
+            }
+            rows.push(read);
+        }
+        assert_eq!(rows, [2, 2, 0, 0]);
     }
 
     #[tokio::test]
@@ -4093,6 +4127,7 @@ mod tests {
                     true,
                 )
                 .with_fulltext_options(FulltextOptions {
+                    positions: false,
                     enable: true,
                     analyzer: FulltextAnalyzer::English,
                     case_sensitive: false,
@@ -4111,6 +4146,7 @@ mod tests {
                     true,
                 )
                 .with_fulltext_options(FulltextOptions {
+                    positions: false,
                     enable: true,
                     analyzer: FulltextAnalyzer::English,
                     case_sensitive: false,

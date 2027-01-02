@@ -112,7 +112,7 @@ async fn submit_bound_edit(
 
 fn staging_expr(region: &MitoRegionRef) -> Option<String> {
     region
-        .manifest_ctx
+        .state_control()
         .staging_partition_info()
         .and_then(|info| info.partition_expr().map(ToOwned::to_owned))
 }

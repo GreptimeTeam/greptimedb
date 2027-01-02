@@ -43,7 +43,7 @@ use super::metadata::{self, PayloadReference, Trailer};
 use super::writer::ColumnarWriterOutput;
 use super::{Catalog, ColumnarSeriesFormat};
 use crate::access_layer::AccessLayer;
-use crate::cache::columnar::NarthexCache;
+use crate::cache::columnar::{NarthexCache, SliceKind};
 use crate::cache::{CacheManager, CacheStrategy};
 use crate::series_index::format::SeriesReadRequest;
 use crate::series_index::format::{FormatReader, FormatWriter, TableIdSelection};
@@ -3300,6 +3300,82 @@ async fn schema_evolution_rejects_non_nullable_and_renamed_tags() {
     );
 }
 
+/// A shared-cache-only series read takes its metadata and index slices from the
+/// cache, keeps no local file cache, and never asks for a data slice.
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn remote_only_series_read_uses_metadata_and_index_slices() {
+    use crate::cache::remote_cache::{CacheSlice, ObjectKind, RemoteReadContext};
+    use crate::cache::test_util::{InMemoryRemoteCache, test_narthex_object};
+
+    let store = store();
+    let meta = metadata();
+    let dir = region_dir();
+    let keys = [
+        new_sparse_primary_key(&["a", "west"], &meta, 1, 1),
+        new_sparse_primary_key(&["b", "east"], &meta, 2, 2),
+    ];
+    let handle = build(
+        &ColumnarSeriesFormat::default(),
+        &store,
+        &[batch(&keys, false, 0)],
+    )
+    .await;
+    let request = request(&[TSID_COLUMN, ROW_COUNT_COLUMN, "tag_0"]);
+    let expected = super::reader::ColumnarReader::open(store.clone(), handle.clone(), &dir)
+        .await
+        .unwrap()
+        .read(request.clone())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+
+    let remote = Arc::new(InMemoryRemoteCache::default());
+    for (path, size) in handle.meta_ref().narthex_objects(&dir).unwrap() {
+        let bytes = store.read(&path).await.unwrap().to_bytes();
+        let object = test_narthex_object(&path, size, ObjectKind::NarthexSeriesIndex);
+        remote.insert(&object, bytes);
+    }
+    let cache = NarthexCache::with_remote(
+        None,
+        Some(remote.clone()),
+        RemoteReadContext {
+            storage_name: None,
+            time_window_size: Some(60),
+            logical_region_id: Some(meta.region_id),
+        },
+    );
+
+    let (store, reads) = record_reads(store);
+    let reader = super::reader::ColumnarReader::open_cached(store, handle, &dir, cache)
+        .await
+        .unwrap();
+    let batches = reader
+        .read(request)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(batches, expected);
+    assert!(
+        reads.take().is_empty(),
+        "a full shared-cache hit must not read the object store"
+    );
+
+    let slices = remote
+        .reads()
+        .into_iter()
+        .flat_map(|read| read.slices)
+        .collect::<Vec<_>>();
+    assert!(slices.iter().any(|s| matches!(s, CacheSlice::Metadata(_))));
+    assert!(slices.iter().any(|s| matches!(s, CacheSlice::Index(_))));
+    assert!(
+        !slices.iter().any(|s| matches!(s, CacheSlice::Data(_))),
+        "a series part carries no data slices"
+    );
+}
+
 /// A merge can borrow the query's payload page, but its own sequential scan must
 /// leave a cold page cold. Replacing the input must also change the page identity.
 #[tokio::test]
@@ -3360,12 +3436,44 @@ async fn series_merge_reuses_only_query_warmed_payload_pages() {
 
         for warm in [false, false, true] {
             if warm {
-                reader
-                    .read(request(&["tag_0"]))
-                    .unwrap()
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap();
+                for cold in [true, false] {
+                    let metrics = crate::read::scan_util::PartitionMetrics::new(
+                        meta.region_id,
+                        0,
+                        "test",
+                        std::time::Instant::now(),
+                        true,
+                        &Default::default(),
+                    );
+                    let mut req = request(&["tag_0"]);
+                    req.metrics = Some(metrics.clone());
+                    reads.clear();
+                    let mut stream = reader.read(req).unwrap();
+                    assert!(stream.try_next().await.unwrap().is_some());
+                    // A partial consumer must publish completed fetches on drop.
+                    drop(stream);
+                    let report: serde_json::Value =
+                        serde_json::from_str(&format!("{metrics:?}")).unwrap();
+                    let io = &report["metrics"]["narthex_metrics"];
+                    let counts = &io["counts"];
+                    assert_eq!(
+                        cold,
+                        counts["series_payload_cache_misses"].is_number(),
+                        "{report}"
+                    );
+                    assert_eq!(
+                        !cold,
+                        counts["series_payload_cache_hits"].is_number(),
+                        "{report}"
+                    );
+                    assert_eq!(cold, io["bytes"]["series_store"].is_number(), "{report}");
+                    assert_eq!(
+                        cold,
+                        io["elapsed"]["series_store_fetch_elapsed"].is_string()
+                    );
+                    assert_eq!(cold, !reads.take().is_empty());
+                    assert!(io["bytes"]["samples_store"].is_null());
+                }
             }
             reads.clear();
             let merged = merge_input(&layer).await.unwrap();
@@ -3448,7 +3556,7 @@ async fn series_merge_batches_misses_across_file_cache_eviction(
             part_id: 0,
             samples_location: None,
         };
-        PartArea::new(reader, Some(cache), part, 0..size)
+        PartArea::new(reader, Some(cache), part, 0..size, SliceKind::Index)
     };
     let query = area(
         CacheStrategy::EnableAll(manager.clone())
@@ -3497,7 +3605,15 @@ async fn series_merge_batches_misses_across_file_cache_eviction(
         for start in [0, edge] {
             local_reads.clear();
             remote_reads.clear();
+            let mut merge = merge.clone();
+            let io = crate::read::scan_util::SourceIoRef::default();
+            merge.reader = merge.reader.with_io(Some(io.clone()));
             let (result, fetched) = merge.read_payload(start..size).await.unwrap();
+            let io = io.lock().unwrap();
+            assert_eq!(io.write_cache.bytes, if resident { fetched } else { 0 });
+            assert_eq!(io.store.bytes, if resident { 0 } else { fetched });
+            assert_eq!(io.page_hits > 0, !resident || start == 0);
+            assert_eq!(io.page_misses > 0, !resident || start == 0);
             assert!(
                 result.as_ref() == &bytes[start as usize..],
                 "wrong payload from {start} with resident={resident}"

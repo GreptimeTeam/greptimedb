@@ -193,7 +193,7 @@ mod tests {
 
     use common_meta::ddl::test_util::datanode_handler::RetryErrorDatanodeHandler;
     use common_meta::peer::Peer;
-    use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::rpc::router::{Region, RegionOwnership, RegionRoute};
     use common_meta::test_util::MockDatanodeManager;
     use store_api::storage::{RegionId, TableId};
 
@@ -246,14 +246,17 @@ mod tests {
     #[test]
     fn test_generate_region_routes() {
         let table_id = 1024;
-        let region_routes = test_region_routes(table_id);
+        let mut region_routes = test_region_routes(table_id);
+        region_routes[1].ownership = Some(RegionOwnership {
+            owner_term: 6,
+            leader_start_term: 5,
+        });
         let pending_deallocate_region_ids = HashSet::from([RegionId::new(table_id, 1)]);
         let new_region_routes = DeallocateRegion::generate_region_routes(
             &region_routes,
             &pending_deallocate_region_ids,
         );
-        assert_eq!(new_region_routes.len(), 1);
-        assert_eq!(new_region_routes[0].region.id, RegionId::new(table_id, 2));
+        assert_eq!(new_region_routes, region_routes[1..]);
     }
 
     #[tokio::test]

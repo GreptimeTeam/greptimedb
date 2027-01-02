@@ -52,6 +52,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::http::authorize::{first_non_empty, parse_db_selector, select_database};
 use crate::http::header::collect_plan_metrics;
+use crate::http::prometheus::request_native_promql;
 use crate::http::result::arrow_result::ArrowResponse;
 use crate::http::result::csv_result::CsvResponse;
 use crate::http::result::error_result::ErrorResponse;
@@ -88,6 +89,8 @@ pub struct SqlQuery {
     // For arrow output
     pub compression: Option<String>,
     pub snapshot_interval_ms: Option<u64>,
+    /// Selects native PromQL for TQL statements.
+    pub experimental_narthex: Option<bool>,
 }
 
 const DEFAULT_ANALYZE_SNAPSHOT_INTERVAL_MS: u64 = 5000;
@@ -169,6 +172,12 @@ pub async fn sql(
     let db = query_ctx.get_db_string();
 
     query_ctx.set_channel(Channel::HttpSql);
+    request_native_promql(
+        &mut query_ctx,
+        query_params
+            .experimental_narthex
+            .or(form_params.experimental_narthex),
+    );
     let query_ctx = Arc::new(query_ctx);
 
     let _timer = crate::metrics::METRIC_HTTP_SQL_ELAPSED
@@ -431,6 +440,12 @@ pub async fn sql_analyze_stream(
         }
     };
     query_ctx.set_channel(Channel::HttpSql);
+    request_native_promql(
+        &mut query_ctx,
+        query_params
+            .experimental_narthex
+            .or(form_params.experimental_narthex),
+    );
     query_ctx.enable_live_analyze_metrics();
     let query_ctx = Arc::new(query_ctx);
 
@@ -1204,11 +1219,13 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct TestSqlQueryHandler {
         outputs: Mutex<Vec<Result<Output>>>,
+        last_query_ctx: Mutex<Option<QueryContextRef>>,
     }
 
     #[async_trait]
     impl SqlQueryHandler for TestSqlQueryHandler {
-        async fn do_query(&self, _: &str, _: QueryContextRef) -> Vec<Result<Output>> {
+        async fn do_query(&self, _: &str, ctx: QueryContextRef) -> Vec<Result<Output>> {
+            *self.last_query_ctx.lock().unwrap() = Some(ctx);
             std::mem::take(&mut *self.outputs.lock().unwrap())
         }
 
@@ -1218,8 +1235,9 @@ pub(crate) mod tests {
                 .collect()
         }
 
-        async fn do_analyze_stream_query(&self, _: &str, _: QueryContextRef) -> Result<Output> {
-            unimplemented!()
+        async fn do_analyze_stream_query(&self, _: &str, ctx: QueryContextRef) -> Result<Output> {
+            *self.last_query_ctx.lock().unwrap() = Some(ctx);
+            Ok(number_output(true))
         }
 
         async fn do_exec_plan(
@@ -1249,6 +1267,76 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_sql_experimental_narthex_precedence() {
+        use axum::http::{Request, StatusCode as HttpStatusCode};
+        use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
+        use tower::ServiceExt;
+
+        let handler = Arc::new(TestSqlQueryHandler::default());
+        let app = crate::http::HttpServer::route_sql::<()>(
+            ApiState {
+                sql_handler: handler.clone(),
+            },
+            1024,
+        )
+        .layer(axum::middleware::from_fn(crate::http::hints::extract_hints))
+        .layer(Extension(QueryContext::with_db_name(None)));
+
+        for path in ["/sql", "/sql/analyze/stream"] {
+            for (url, form, hint, expected) in [
+                (
+                    "?experimental_narthex=true",
+                    "&experimental_narthex=false",
+                    "false",
+                    "true",
+                ),
+                (
+                    "?experimental_narthex=false",
+                    "&experimental_narthex=true",
+                    "true",
+                    "false",
+                ),
+                ("", "&experimental_narthex=true", "false", "true"),
+                ("", "", "true", "true"),
+            ] {
+                let request = Request::post(format!("{path}{url}"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header(
+                        "x-greptime-hints",
+                        format!("{NATIVE_PROMQL_EXTENSION_KEY}={hint}"),
+                    )
+                    .body(axum::body::Body::from(format!("sql=select+1{form}")))
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), HttpStatusCode::OK);
+                let ctx = handler.last_query_ctx.lock().unwrap().take().unwrap();
+                assert_eq!(
+                    ctx.extension(NATIVE_PROMQL_EXTENSION_KEY),
+                    Some(expected),
+                    "{path}{url} {form}"
+                );
+            }
+        }
+
+        for (param, expected) in [("", None), ("&experimental_narthex=true", Some("true"))] {
+            let request = Request::get(format!("/sql?sql=select+1{param}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), HttpStatusCode::OK);
+            let ctx = handler.last_query_ctx.lock().unwrap().take().unwrap();
+            assert_eq!(ctx.extension(NATIVE_PROMQL_EXTENSION_KEY), expected);
+        }
+
+        let request = Request::get("/sql?sql=select+1&experimental_narthex=invalid")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), HttpStatusCode::BAD_REQUEST);
+        assert!(handler.last_query_ctx.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn test_sql_endpoints_authorize_effective_database() {
         use axum::http::{Request, StatusCode as HttpStatusCode};
         use tower::ServiceExt;
@@ -1265,6 +1353,7 @@ pub(crate) mod tests {
             ] {
                 let handler = Arc::new(TestSqlQueryHandler {
                     outputs: Mutex::new(vec![Ok(Output::new_with_affected_rows(0))]),
+                    ..Default::default()
                 });
                 let app = axum::Router::new()
                     .route("/v1/sql", axum::routing::get(sql).post(sql))
@@ -1602,6 +1691,7 @@ pub(crate) mod tests {
             State(ApiState {
                 sql_handler: Arc::new(TestSqlQueryHandler {
                     outputs: Mutex::new(outputs),
+                    ..Default::default()
                 }),
             }),
             Query(SqlQuery {
@@ -1638,6 +1728,7 @@ pub(crate) mod tests {
                 State(ApiState {
                     sql_handler: Arc::new(TestSqlQueryHandler {
                         outputs: Mutex::new(vec![Err(error)]),
+                        ..Default::default()
                     }),
                 }),
                 Extension(QueryContext::with_db_name(None)),

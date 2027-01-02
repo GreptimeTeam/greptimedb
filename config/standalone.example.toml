@@ -444,7 +444,7 @@ create_topic_timeout = "30s"
 ## Warning: Kafka has a default limit of 1MB per message in a topic.
 ## Defaults to `8MB` when the provider is `experimental_object_store`.
 ## **It's only used when the provider is `kafka` or `experimental_object_store`**.
-max_batch_bytes = "1MB"
+#+ max_batch_bytes = "1MB"
 
 ## The consumer wait timeout.
 ## **It's only used when the provider is `kafka`**.
@@ -478,7 +478,7 @@ overwrite_entry_start_id = false
 
 ## How long after its first append a batch may seal in `durable` mode, ahead of `flush_interval`, defaults to `6250us`.
 ## It must be greater than 0 and at most `flush_interval`. At `flush_interval` no batch seals early, whatever `durable_batch_wait_adaptive` says.
-## A batch seals early only while fewer than four creates are in flight and fewer than four sealed batches are not indexed yet, and only if neither its size nor the timer seals it first. Sealing early can raise the throughput of writers that wait for each acknowledgement, and it can create more objects, so more object requests.
+## A batch seals early only while the creates in flight and the sealed batches not indexed yet are each fewer than `max_in_flight_creates`, and only if neither its size nor the timer seals it first. Sealing early can raise the throughput of writers that wait for each acknowledgement, and it can create more objects, so more object requests.
 ## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `durable`**.
 #+ durable_batch_wait = "6250us"
 
@@ -503,13 +503,18 @@ overwrite_entry_start_id = false
 ## **It's only used when the provider is `experimental_object_store`**.
 #+ compress_segments = true
 
+## The number of object creates that may be in flight at a time, from 2 to 64, defaults to `16`. The same limit applies to object deletes, and at most twice as many sealed batches wait to be indexed before new appends stall.
+## Lower it for an object store that throttles requests. In `durable` mode the pending appends are also limited to 128 MiB, so at most 16 full batches of 8 MiB upload at a time whatever this option says, and a larger value only helps with smaller objects. In `enqueued` mode `max_unpersisted_bytes` limits the batches that wait in the same way.
+## **It's only used when the provider is `experimental_object_store`**.
+#+ max_in_flight_creates = 16
+
 ## When an append to the object store WAL returns.
 ## - `durable`: an append returns after the object holding its entries is durable (the default).
 ## - `enqueued`: an append returns once its entries are admitted and their ids are assigned, and the object is created in the background. A crash loses the unpersisted backlog. `CREATE`, `ALTER` and `DROP` of a metric engine logical table wait until the metadata they write to the WAL is durable.
 ## **It's only used when the provider is `experimental_object_store`**.
 #+ ack_mode = "durable"
 
-## The size of the unpersisted backlog at which new appends stall until an upload completes, in `enqueued` mode.
+## The estimated size of the unpersisted backlog, before compression, at which new appends stall until an upload completes, in `enqueued` mode.
 ## Nothing is dropped and nothing is rejected; the threshold does not bound what a crash during an outage can lose.
 ## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `enqueued`**.
 #+ max_unpersisted_bytes = "64MB"

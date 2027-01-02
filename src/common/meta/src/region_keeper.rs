@@ -95,6 +95,23 @@ impl MemoryRegionKeeper {
         )
     }
 
+    /// Registers a batch in order. A conflict drops the guards already acquired
+    /// by this call and identifies the conflicting datanode and region.
+    pub fn register_regions(
+        &self,
+        regions: impl IntoIterator<Item = (RegionId, DatanodeId, RegionRole)>,
+    ) -> Result<Vec<OperatingRegionGuard>, (DatanodeId, RegionId)> {
+        let regions = regions.into_iter();
+        let mut guards = Vec::with_capacity(regions.size_hint().0);
+        for (region, peer, role) in regions {
+            guards.push(
+                self.register_with_role(peer, region, role)
+                    .ok_or((peer, region))?,
+            );
+        }
+        Ok(guards)
+    }
+
     /// Registers the target region of a region migration as a follower with a new random
     /// candidate lease id. Returns [OperatingRegionGuard] if Region(`region_id`) on
     /// Peer(`datanode_id`) does not exist.
@@ -194,6 +211,21 @@ mod tests {
     use store_api::storage::RegionId;
 
     use crate::region_keeper::{MemoryRegionKeeper, OperatingRegion, new_candidate_lease_id};
+
+    #[test]
+    fn test_batch_conflict_drops_only_new_guards() {
+        let keeper = MemoryRegionKeeper::new();
+        let id = RegionId::new(1, 1);
+        let _existing = keeper
+            .register_with_role(2, id, RegionRole::Leader)
+            .unwrap();
+        let conflict = keeper
+            .register_regions([(id, 1, RegionRole::Follower), (id, 2, RegionRole::Follower)])
+            .unwrap_err();
+        assert_eq!((2, id), conflict);
+        assert!(keeper.contains(2, id));
+        assert!(!keeper.contains(1, id));
+    }
 
     #[test]
     fn test_opening_region_keeper() {
