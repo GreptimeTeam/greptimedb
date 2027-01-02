@@ -40,6 +40,7 @@ use table::requests::{
 };
 use vrl::value::Value as VrlValue;
 
+use crate::http::HttpResponse;
 use crate::http::event::{
     LogIngesterQueryParams, LogState, PipelineIngestRequest,
     extract_pipeline_params_map_from_headers, ingest_logs_inner,
@@ -66,16 +67,29 @@ static ELASTICSEARCH_HEADERS: Lazy<HeaderMap> = Lazy::new(|| {
     ])
 });
 
-// The fake version of Elasticsearch and used for `_version` API.
+// The Elasticsearch version reported by the root (`GET /`) response.
 const ELASTICSEARCH_VERSION: &str = "8.16.0";
 
-// Return fake response for Elasticsearch ping request.
+/// Fake response for the Elasticsearch root (`GET /`) request, in the shape Elasticsearch
+/// 8.16 returns. The Java clients parse every field and fail on a missing one.
 #[axum_macros::debug_handler]
 pub async fn handle_get_version() -> impl IntoResponse {
     let body = serde_json::json!({
+        "name": "greptimedb",
+        "cluster_name": "greptimedb",
+        "cluster_uuid": "_na_",
         "version": {
-            "number": ELASTICSEARCH_VERSION
-        }
+            "number": ELASTICSEARCH_VERSION,
+            "build_flavor": "default",
+            "build_type": "tar",
+            "build_hash": "unknown",
+            "build_date": "2024-11-08T10:05:56.292914697Z",
+            "build_snapshot": false,
+            "lucene_version": "9.12.0",
+            "minimum_wire_compatibility_version": "7.17.0",
+            "minimum_index_compatibility_version": "7.0.0"
+        },
+        "tagline": "You Know, for Search"
     });
     (StatusCode::OK, elasticsearch_headers(), axum::Json(body))
 }
@@ -202,8 +216,13 @@ async fn do_handle_bulk_api(
     };
     let log_num = requests.len();
 
-    let pipeline_result = to_pipeline_version(pipeline_version)
-        .and_then(|version| PipelineDefinition::from_name(pipeline_name, version, None));
+    let ignore_errors = params
+        .ignore_errors
+        .unwrap_or(log_state.log_handler.pipeline_options().ignore_errors);
+    let custom_time_index = params.custom_time_index.map(|s| (s, ignore_errors));
+    let pipeline_result = to_pipeline_version(pipeline_version).and_then(|version| {
+        PipelineDefinition::from_name(pipeline_name, version, custom_time_index)
+    });
     let pipeline = match pipeline_result {
         Ok(pipeline) => pipeline,
         Err(e) => {
@@ -213,7 +232,7 @@ async fn do_handle_bulk_api(
     };
     let pipeline_params =
         GreptimePipelineParams::from_map(extract_pipeline_params_map_from_headers(&headers));
-    if let Err(e) = ingest_logs_inner(
+    match ingest_logs_inner(
         log_state.log_handler,
         pipeline,
         requests,
@@ -222,8 +241,15 @@ async fn do_handle_bulk_api(
     )
     .await
     {
-        error!(e; "Failed to ingest logs");
-        return bulk_error_response(start, &e);
+        Err(e) => {
+            error!(e; "Failed to ingest logs");
+            return bulk_error_response(start, &e);
+        }
+        // Insert failures come back as `Ok(HttpResponse::Error)`.
+        Ok(HttpResponse::Error(resp)) => {
+            return bulk_failure_response(start, resp.http_status(), resp.error());
+        }
+        Ok(_) => {}
     }
 
     // Record the number of documents ingested.
@@ -294,9 +320,16 @@ fn bulk_error_response(
     start: Instant,
     error: &impl ErrorExt,
 ) -> (StatusCode, HeaderMap, axum::Json<Value>) {
+    bulk_failure_response(start, error_to_http_status(error), &error.output_msg())
+}
+
+fn bulk_failure_response(
+    start: Instant,
+    http_status: StatusCode,
+    reason: &str,
+) -> (StatusCode, HeaderMap, axum::Json<Value>) {
     // Elasticsearch clients inspect `items[].create.status`, so report the
     // HTTP status rather than GreptimeDB's internal status code.
-    let http_status = error_to_http_status(error);
     (
         http_status,
         elasticsearch_headers(),
@@ -304,7 +337,7 @@ fn bulk_error_response(
             start.elapsed().as_millis() as i64,
             0,
             http_status.as_u16() as u32,
-            error.output_msg().as_str(),
+            reason,
         )),
     )
 }

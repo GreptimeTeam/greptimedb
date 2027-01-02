@@ -19,9 +19,8 @@ use store_api::logstore::LogStore;
 use store_api::region_request::{EnterStagingRequest, StagingPartitionDirective};
 use store_api::storage::RegionId;
 
-use crate::error::{RegionNotFoundSnafu, Result, StagingPartitionExprMismatchSnafu};
+use crate::error::{RegionNotFoundSnafu, StagingPartitionExprMismatchSnafu};
 use crate::flush::FlushReason;
-use crate::manifest::action::{RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange};
 use crate::region::{MitoRegionRef, RegionAction, StagingPartitionInfo, StagingReentry};
 use crate::request::{
     BackgroundNotify, DdlRequest, EnterStagingResult, OptionOutputTx, SenderDdlRequest,
@@ -44,7 +43,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         };
 
-        match region.reenter_staging(&partition_directive) {
+        match region.state_control().reenter_staging(&partition_directive) {
             StagingReentry::Refreshed => {
                 sender.send(Ok(0));
                 return;
@@ -68,9 +67,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Rows in the memtable need a flush first, which a region that awaits its Leader lease
         // cannot commit.
         if !region.version().memtables.is_empty()
-            && let Err(e) = region
-                .manifest_ctx
-                .ensure_leader_lease_or_downgrading(region_id)
+            && let Err(e) = region.state_control().ensure_leader_lease_or_downgrading()
         {
             sender.send(Err(e));
             return;
@@ -124,70 +121,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.handle_enter_staging(region, partition_directive, sender);
     }
 
-    async fn enter_staging(
-        region: &MitoRegionRef,
-        partition_directive: &StagingPartitionDirective,
-    ) -> Result<()> {
-        let now = Instant::now();
-        // First step: clear all staging manifest files.
-        {
-            let mut manager = region.manifest_ctx.manifest_manager.write().await;
-            // EnteringStaging fences new checkpoints. An older one that started publication
-            // must finish cleanup before remap can list and fetch its deltas.
-            manager.cancel_pending_checkpoint().await;
-            manager
-                .clear_staging_manifest_and_dir()
-                .await
-                .inspect_err(|e| {
-                    error!(
-                        e;
-                        "Failed to clear staging manifest files for region {}",
-                        region.region_id
-                    );
-                })?;
-
-            info!(
-                "Cleared all staging manifest files for region {}, elapsed: {:?}",
-                region.region_id,
-                now.elapsed(),
-            );
-        }
-
-        let partition_expr = match partition_directive {
-            StagingPartitionDirective::UpdatePartitionExpr(partition_expr) => {
-                partition_expr.clone()
-            }
-            StagingPartitionDirective::RejectAllWrites => {
-                info!(
-                    "Enter staging with reject all writes, region_id: {}",
-                    region.region_id
-                );
-                // Rejects all writes just a memory flag, no need to write new staging manifest.
-                return Ok(());
-            }
-        };
-
-        // Second step: write new staging manifest.
-        let change = RegionPartitionExprChange {
-            partition_expr: Some(partition_expr.clone()),
-        };
-        let action_list =
-            RegionMetaActionList::with_action(RegionMetaAction::PartitionExprChange(change));
-        region
-            .manifest_ctx
-            .update_manifest_for_enter_staging(action_list)
-            .await?;
-
-        Ok(())
-    }
-
     fn handle_enter_staging(
         &self,
         region: MitoRegionRef,
         partition_directive: StagingPartitionDirective,
         sender: OptionOutputTx,
     ) {
-        if let Err(e) = region.set_entering_staging() {
+        if let Err(e) = region.state_control().begin_staging_entry() {
             sender.send(Err(e));
             return;
         }
@@ -196,7 +136,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let request_sender = self.sender.clone();
         common_runtime::spawn_global(async move {
             let now = Instant::now();
-            let result = Self::enter_staging(&region, &partition_directive).await;
+            let result = region
+                .region_ctx
+                .manifest_writer()
+                .enter_staging(&partition_directive)
+                .await;
             match result {
                 Ok(_) => {
                     info!(
@@ -206,13 +150,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     );
                 }
                 Err(ref e) => {
-                    // Unset the staging manifest
-                    region
-                        .manifest_ctx
-                        .manifest_manager
-                        .write()
-                        .await
-                        .unset_staging_manifest();
                     error!(
                         "Failed to create staging manifest for region {}: {:?}, elapsed: {:?}",
                         region.region_id,
@@ -225,7 +162,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let notify = WorkerRequest::Background {
                 region_id: region.region_id,
                 notify: BackgroundNotify::EnterStaging(EnterStagingResult {
-                    origin: region.manifest_ctx.clone(),
+                    origin: region.region_ctx.clone(),
                     region_id: region.region_id,
                     sender,
                     result,
@@ -271,7 +208,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             Ok(()) => {
                 let directive = enter_staging_result.partition_directive;
                 region
-                    .finish_entering_staging(StagingPartitionInfo::from_partition_directive(
+                    .finish_staging_entry(StagingPartitionInfo::from_partition_directive(
                         directive.clone(),
                     ))
                     .inspect(|_| {
@@ -282,7 +219,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     })
             }
             Err(e) => {
-                region.cancel_entering_staging();
+                region.state_control().cancel_staging_entry();
                 Err(e)
             }
         };

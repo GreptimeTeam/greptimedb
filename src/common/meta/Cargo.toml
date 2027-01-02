@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-testing = []
+testing = ["table/testing"]
 pg_kvbackend = [
     "dep:tokio-postgres",
     "dep:deadpool-postgres",
@@ -87,7 +87,7 @@ sqlx = { workspace = true, features = [
 ], optional = true }
 store-api.workspace = true
 strum.workspace = true
-table = { workspace = true, features = ["testing"] }
+table.workspace = true
 tokio.workspace = true
 tokio-postgres = { workspace = true, optional = true }
 tokio-postgres-rustls = { version = "0.14", optional = true }
@@ -106,4 +106,5 @@ common-test-util.workspace = true
 common-wal = { workspace = true, features = ["testing"] }
 datatypes.workspace = true
 object-store = { workspace = true, features = ["testing"] }
+table = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }

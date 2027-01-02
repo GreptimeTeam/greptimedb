@@ -31,7 +31,7 @@ use crate::access_layer::{
 };
 use crate::cache::file_cache::{FileCache, FileCacheRef, FileType, IndexKey, IndexValue};
 use crate::cache::manifest_cache::ManifestCache;
-use crate::cache::preload::EditPreloadScheduler;
+use crate::cache::preload::{ByteBucket, EditPreloadScheduler, WarmupScheduler};
 use crate::error::{self, Result};
 use crate::metrics::UPLOAD_BYTES_TOTAL;
 use crate::region::opener::RegionLoadCacheTask;
@@ -74,7 +74,11 @@ pub struct WriteCache {
     manifest_cache: Option<ManifestCache>,
     /// Optional wrapper for remote stores used by uploads.
     upload_store_wrapper: Option<WriteCacheUploadStoreWrapperRef>,
-    /// Limits and schedules the preloads of files added by edits. `None` disables them.
+    /// Manual jobs share one ordering and capacity check at a time per node.
+    pub(crate) warmup_scheduler: WarmupScheduler,
+    /// Shared by manual warmup and edit preloads, even when edit workers are disabled.
+    pub(super) preload_bandwidth: Option<Arc<ByteBucket>>,
+    /// Schedules the preloads of files added by edits. `None` disables them.
     edit_preload: Option<EditPreloadScheduler>,
 }
 
@@ -86,9 +90,10 @@ impl WriteCache {
         self.edit_preload.as_ref()
     }
 
-    /// Stops the edit preload workers, drops queued preloads and waits for in-flight downloads
+    /// Stops the preload workers, drops queued preloads and waits for in-flight downloads
     /// to observe cancellation.
-    pub(crate) async fn stop_edit_preload(&self) {
+    pub(crate) async fn stop_preloads(&self) {
+        self.warmup_scheduler.stop_and_wait().await;
         if let Some(scheduler) = &self.edit_preload {
             scheduler.stop_and_wait().await;
         }
@@ -103,8 +108,12 @@ impl WriteCache {
         if let Some(scheduler) = self.edit_preload.take() {
             scheduler.stop();
         }
-        self.edit_preload =
-            EditPreloadScheduler::new(concurrency, max_bandwidth, self.file_cache.clone());
+        self.preload_bandwidth = ByteBucket::new(max_bandwidth).map(Arc::new);
+        self.edit_preload = EditPreloadScheduler::new(
+            concurrency,
+            self.preload_bandwidth.clone(),
+            self.file_cache.clone(),
+        );
         self
     }
 
@@ -139,6 +148,8 @@ impl WriteCache {
             task_sender,
             manifest_cache,
             upload_store_wrapper: None,
+            warmup_scheduler: WarmupScheduler::new(),
+            preload_bandwidth: None,
             edit_preload: None,
         })
     }
@@ -843,7 +854,7 @@ mod tests {
     use super::*;
     use crate::access_layer::{OperationType, WriteType};
     use crate::cache::file_cache::IndexValue;
-    use crate::cache::preload::EditPreloadPermit;
+    use crate::cache::preload::PreloadPermit;
     use crate::cache::test_util::{assert_parquet_metadata_equal, new_fs_store};
     use crate::cache::{CacheManager, CacheStrategy};
     use crate::error::InvalidBatchSnafu;
@@ -864,7 +875,7 @@ mod tests {
         remote_store: &ObjectStore,
         file_size: u64,
     ) -> Result<bool> {
-        let permit = EditPreloadPermit::unthrottled_for_test();
+        let permit = PreloadPermit::unthrottled_for_test();
         write_cache
             .file_cache()
             .download_preload(key, remote_path, remote_store, file_size, Some(&permit))

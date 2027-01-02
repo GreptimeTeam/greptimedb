@@ -61,6 +61,27 @@ pub enum SqlPlan {
     Statement(Statement, String),
 }
 
+const _: fn(&SqlPlan) = |plan| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    match plan {
+        SqlPlan::Shortcut(s) => assert_send_sync(s),
+        SqlPlan::Plan(logical_plan, stmt) => {
+            assert_send_sync(logical_plan);
+            assert_send_sync(stmt);
+        }
+        SqlPlan::Statement(stmt, raw) => {
+            assert_send_sync(stmt);
+            assert_send_sync(raw);
+        }
+    }
+};
+
+// SAFETY: Every field of every `SqlPlan` variant is verified `Send + Sync` above.
+// Explicit impls prevent rustc from repeatedly traversing `datafusion_expr::LogicalPlan`
+// and `sql::statements::statement::Statement` across generic protocol handlers.
+unsafe impl Send for SqlPlan {}
+unsafe impl Sync for SqlPlan {}
+
 /// Install the default crypto provider for rustls process-wide. see:
 ///
 ///  https://docs.rs/rustls/latest/rustls/crypto/struct.CryptoProvider.html#using-the-per-process-default-cryptoprovider

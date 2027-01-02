@@ -742,8 +742,10 @@ mod tests {
         let stack_trace = "java.lang.NullPointerException: boom\n\
                            \tat com.example.Foo.bar(Foo.java:42)\n\
                            \tat com.example.Main.main(Main.java:7)";
+        let events = split_raw_body(stack_trace, None);
+        assert_eq!(events, vec![stack_trace]);
         let ts = DateTime::from_timestamp(1447828325, 0).unwrap();
-        let VrlValue::Object(m) = raw_event_to_map(stack_trace, ts, &[]) else {
+        let VrlValue::Object(m) = raw_event_to_map(events[0], ts, &[]) else {
             panic!("expected object");
         };
         assert_eq!(

@@ -57,11 +57,11 @@ use crate::engine::region_hook::RegionHookRef;
 use crate::error;
 use crate::error::{
     ConvertColumnDataTypeSnafu, DataTypeMismatchSnafu, EmptyRegionDirSnafu, InvalidMetadataSnafu,
-    InvalidRegionOptionsSnafu, ObjectStoreNotFoundSnafu, RegionCorruptedSnafu, Result,
-    StaleLogEntrySnafu,
+    InvalidRegionOptionsSnafu, InvalidRequestSnafu, ObjectStoreNotFoundSnafu, RegionCorruptedSnafu,
+    Result, StaleLogEntrySnafu,
 };
 use crate::lease::NodeLease;
-use crate::manifest::action::{RegionManifest, cap_wal_release};
+use crate::manifest::action::RegionManifest;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::memtable::bulk::part::BulkPart;
 use crate::memtable::time_partition::TimePartitions;
@@ -70,11 +70,11 @@ use crate::metrics::{CACHE_FILL_DOWNLOADED_FILES, CACHE_FILL_PENDING_FILES};
 use crate::region::options::RegionOptions;
 use crate::region::version::{Version, VersionBuilder, VersionControl, VersionControlRef};
 use crate::region::{
-    LeaderState, ManifestContext, ManifestStats, MitoRegion, MitoRegionRef, RegionState,
-    RegionStats, StorageStatsSnapshot,
+    LeaderState, ManifestStats, MitoRegion, MitoRegionRef, RegionContext, RegionState, RegionStats,
+    StorageStatsSnapshot,
 };
 use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
-use crate::request::OptionOutputTx;
+use crate::request::{OptionOutputTx, check_sparse_key_column, check_sparse_rows};
 use crate::schedule::scheduler::SchedulerRef;
 use crate::sst::FormatType;
 use crate::sst::file::{FileFormat, FileHandle};
@@ -91,7 +91,7 @@ use crate::sst::parquet::reader::MetadataCacheMetrics;
 use crate::sst::version::SstStatistics;
 use crate::time_provider::TimeProviderRef;
 use crate::wal::entry_reader::WalEntryReader;
-use crate::wal::{EntryId, Wal};
+use crate::wal::{EntryId, Wal, WalRelease};
 
 const PARQUET_META_PRELOAD_CONCURRENCY: usize = 8;
 
@@ -165,6 +165,7 @@ pub(crate) struct RegionOpener {
     options: Option<RegionOptions>,
     cache_manager: Option<CacheManagerRef>,
     skip_wal_replay: bool,
+    create_only: bool,
     defer_cache_preload: bool,
     node_lease: Arc<NodeLease>,
     puffin_manager_factory: PuffinManagerFactory,
@@ -208,6 +209,7 @@ impl RegionOpener {
             options: None,
             cache_manager: None,
             skip_wal_replay: false,
+            create_only: false,
             defer_cache_preload: false,
             node_lease,
             puffin_manager_factory,
@@ -318,6 +320,12 @@ impl RegionOpener {
     /// Sets the cache manager for the region.
     pub(crate) fn cache(mut self, cache_manager: Option<CacheManagerRef>) -> Self {
         self.cache_manager = cache_manager;
+        self
+    }
+
+    /// Makes [Self::create_or_open] fail if the region exists.
+    pub(crate) fn create_only(mut self, create_only: bool) -> Self {
+        self.create_only = create_only;
         self
     }
 
@@ -475,7 +483,7 @@ impl RegionOpener {
             version_control,
             access_layer: access_layer.clone(),
             // Region is writable after it is created.
-            manifest_ctx: Arc::new(ManifestContext::new(
+            region_ctx: Arc::new(RegionContext::new(
                 manifest_manager,
                 RegionState::Leader(LeaderState::NORMAL),
                 self.hook.clone(),
@@ -568,6 +576,13 @@ impl RegionOpener {
         else {
             return Ok(None);
         };
+        ensure!(
+            !self.create_only,
+            InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: "Region already exists",
+            }
+        );
 
         // Backfill `partition_expr` if missing. Use the backfilled metadata in-memory during this open.
         let manifest = manifest_manager.manifest();
@@ -676,7 +691,7 @@ impl RegionOpener {
                 wal_entry_reader,
                 region_id,
                 replay_start,
-                cap_wal_release(&manifest.pending_tails, node_id, replay_start),
+                WalRelease::keeping_tails(&manifest.pending_tails, node_id, replay_start),
                 &version_control,
                 config.allow_stale_entries,
                 on_region_opened,
@@ -732,7 +747,7 @@ impl RegionOpener {
             version_control: version_control.clone(),
             access_layer: access_layer.clone(),
             // Region is always opened in read only mode.
-            manifest_ctx: Arc::new(ManifestContext::new(
+            region_ctx: Arc::new(RegionContext::new(
                 manifest_manager,
                 RegionState::Follower,
                 self.hook.clone(),
@@ -1014,20 +1029,20 @@ pub(crate) async fn check_wal_history<S: LogStore>(
 }
 
 /// Replays the mutations from WAL and inserts mutations to memtable of given region,
-/// then releases the WAL up to `release_entry_id`.
+/// then releases the WAL as `release` says.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn replay_memtable<F>(
     provider: &Provider,
     mut wal_entry_reader: Box<dyn WalEntryReader>,
     region_id: RegionId,
     flushed_entry_id: EntryId,
-    release_entry_id: EntryId,
+    release: WalRelease,
     version_control: &VersionControlRef,
     allow_stale_entries: bool,
     on_region_opened: F,
 ) -> Result<EntryId>
 where
-    F: FnOnce(RegionId, EntryId, &Provider) -> BoxFuture<Result<()>> + Send,
+    F: FnOnce(RegionId, WalRelease, &Provider) -> BoxFuture<Result<()>> + Send,
 {
     let now = Instant::now();
     let mut rows_replayed = 0;
@@ -1060,7 +1075,7 @@ where
 
     // TODO(weny): We need to update `flushed_entry_id` in the region manifest
     // to avoid reading potentially incomplete entries in the future.
-    (on_region_opened)(region_id, release_entry_id, provider).await?;
+    (on_region_opened)(region_id, release, provider).await?;
 
     let series_count = version_control.current().series_count();
     info!(
@@ -1096,16 +1111,28 @@ pub(crate) async fn replay_entry(
         WriteSource::WalReplay,
     );
     let region_metadata = region_write_ctx.version().metadata.clone();
+    // Writes check their sparse keys before the WAL append, so an entry written before that check
+    // existed may hold a malformed key. Such a write is not applied.
     for mut mutation in entry.mutations {
+        let mut sparse_keys = Ok(());
         if let Some(rows) = &mut mutation.rows {
             let encoding = infer_primary_key_encoding_from_hint(mutation.write_hint.as_ref());
             normalize_replayed_rows(region_id, &region_metadata, rows, encoding)?;
+            if encoding == PrimaryKeyEncoding::Sparse {
+                sparse_keys = check_sparse_rows(rows);
+            }
         }
-        rows_replayed += mutation
+        let num_rows = mutation
             .rows
             .as_ref()
             .map(|rows| rows.rows.len())
             .unwrap_or(0);
+        rows_replayed += num_rows;
+        if let Err(err) = sparse_keys {
+            log_rejected_replay(region_id, last_entry_id, &err);
+            region_write_ctx.skip_rejected(mutation.sequence, num_rows);
+            continue;
+        }
         region_write_ctx.push_mutation(
             mutation.op_type,
             mutation.rows,
@@ -1129,6 +1156,14 @@ pub(crate) async fn replay_entry(
         rows_replayed += part.num_rows();
         // During replay, we should adopt the sequence from WAL.
         let bulk_sequence_from_wal = part.sequence;
+        match check_sparse_key_column(part.batch.clone()) {
+            Ok(batch) => part.batch = batch,
+            Err(err) => {
+                log_rejected_replay(region_id, last_entry_id, &err);
+                region_write_ctx.skip_rejected(bulk_sequence_from_wal, part.num_rows());
+                continue;
+            }
+        }
         ensure!(
             region_write_ctx.push_bulk(
                 OptionOutputTx::none(),
@@ -1149,6 +1184,13 @@ pub(crate) async fn replay_entry(
     // parts) are installed, matching the write path ordering.
     region_write_ctx.write_memtables().await;
     Ok(rows_replayed)
+}
+
+fn log_rejected_replay(region_id: RegionId, entry_id: EntryId, err: &error::Error) {
+    error!(
+        err; "Skipped a replayed write that fails its checks, region: {}, entry id: {}",
+        region_id, entry_id
+    );
 }
 
 /// Gives each column of a replayed mutation that `KeyValues` decodes the protobuf type of the

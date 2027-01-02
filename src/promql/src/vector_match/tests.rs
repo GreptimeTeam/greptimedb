@@ -575,6 +575,31 @@ fn rejects_operands_on_other_grids_and_unpaired_or_fields() {
     ));
 }
 
+#[test]
+fn first_step_duplicate_skips_candidate_pairs() {
+    let schema = field_schema(1, &budget_grid(1));
+    let matching = budget_matching(BinaryOp::Div, MatchingLabels::On(vec![Arc::from("job")]));
+    let side = |prefix: &str| {
+        (0..64)
+            .map(|i| budget_operand(&schema, &format!("{prefix}{i}"), &[0]))
+            .collect::<Vec<_>>()
+    };
+    super::reset_visited_pairs();
+    let (result, _) = budgeted(
+        &matching,
+        &schema,
+        &side("l"),
+        &schema,
+        &side("r"),
+        usize::MAX,
+    );
+    assert_eq!(
+        violation_of(&result.unwrap_err()),
+        Violation::DuplicateOneSide
+    );
+    assert_eq!(super::visited_pairs(), 0);
+}
+
 /// Prometheus fails at the first failing step: a grouping violation at the first point wins
 /// over a duplicate on the one side at the second, whichever groups fail later.
 #[test]
@@ -1113,6 +1138,30 @@ fn a_failed_pair_leaves_its_sample_to_the_fill() {
         result[0].fields.as_slice()[0].sample(0),
         SampleRef::Float(value) if value == 12.0
     ));
+}
+
+/// A group that meets only a fill value has no one-side series to name it in the error.
+#[test]
+fn implicit_many_to_one_names_the_group_without_a_one_side_series() {
+    let schema = field_schema(1, &budget_grid(2));
+    let lhs = [
+        jobbed_operand(&schema, "a", "matched", &[0, 1]),
+        jobbed_operand(&schema, "a", "absent1", &[0, 1]),
+        jobbed_operand(&schema, "a", "absent2", &[0, 1]),
+        jobbed_operand(&schema, "b", "absent2", &[1]),
+    ];
+    let rhs = [jobbed_operand(&schema, "c", "matched", &[0, 1])];
+    let mut matching = budget_matching(BinaryOp::Add, MatchingLabels::On(vec![Arc::from("job")]));
+    matching.fill.rhs = Some(0.0);
+    let error = binary_vectors(&matching, &schema, &lhs, &schema, &rhs)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            r#"multiple matches for labels {job="absent2"} at 1 ms: many-to-one matching must be explicit"#
+        ),
+        "{error}"
+    );
 }
 
 /// A pair a fill value made is a pair the operation is run on, so an unsupported histogram pairing

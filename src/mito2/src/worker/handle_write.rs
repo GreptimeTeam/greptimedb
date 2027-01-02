@@ -55,13 +55,13 @@ const MAX_CONVERSIONS: usize = 4;
 /// Each request still checks the directive and partition version before enqueueing.
 fn new_region_write_ctx(region: MitoRegionRef, lease_now: Option<u64>) -> Result<RegionWriteCtx> {
     let region_id = region.region_id;
-    let leader_deadline = region.manifest_ctx.leader_deadline.get();
+    let leader_deadline = region.state_control().leader_deadline();
     ensure!(
         lease_now.is_none_or(|now| now < leader_deadline),
         RegionLeaseExpiredSnafu { region_id }
     );
     ensure!(
-        !region.reject_all_writes_in_staging(),
+        !region.state_control().should_reject_writes_in_staging(),
         RejectWriteInStagingSnafu { region_id }
     );
     let mut ctx = RegionWriteCtx::new(
@@ -381,9 +381,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
         WRITE_APPLY_BATCHES.observe(batches as f64);
-        // A memtable freeze may have happened while the appends were in flight.
-        for region_ctx in region_ctxs.values_mut() {
+        let engine_bytes = self.inflight_writes.engine_bytes.load(Ordering::Relaxed);
+        for (region_id, region_ctx) in &mut region_ctxs {
+            // A memtable freeze may have happened while the appends were in flight.
             region_ctx.refresh_version();
+            if let Some(region) = self.regions.get_region(*region_id) {
+                region_ctx.set_load(region.region_stats.inflight_write_bytes(), engine_bytes);
+            }
         }
 
         let (mut put_rows, mut delete_rows) = (0, 0);
@@ -652,7 +656,7 @@ impl<S> RegionWorkerLoop<S> {
             else {
                 continue;
             };
-            if region.reject_all_writes_in_staging() {
+            if region.state_control().should_reject_writes_in_staging() {
                 sender_req
                     .sender
                     .send(RejectWriteInStagingSnafu { region_id }.fail());
@@ -715,6 +719,14 @@ impl<S> RegionWorkerLoop<S> {
             {
                 sender_req.sender.send(Err(e));
 
+                continue;
+            }
+            // After the last fill, as the time index may come from its default value.
+            if let Err(e) = sender_req
+                .request
+                .check_time_index(&region_ctx.version().metadata)
+            {
+                sender_req.sender.send(Err(e));
                 continue;
             }
 
@@ -811,7 +823,7 @@ impl<S> RegionWorkerLoop<S> {
             let Some(region) = self.regions.get_region_or(region_id, &mut bulk_req.sender) else {
                 continue;
             };
-            if region.reject_all_writes_in_staging() {
+            if region.state_control().should_reject_writes_in_staging() {
                 bulk_req
                     .sender
                     .send(RejectWriteInStagingSnafu { region_id }.fail());
@@ -891,7 +903,7 @@ impl<S> RegionWorkerLoop<S> {
         for (region_id, region_ctx) in region_ctxs.iter_mut() {
             // A Leader grant may have extended the deadline while the write was in flight.
             let expired = region_ctx.lease.as_ref().is_some_and(|(region, deadline)| {
-                now >= *deadline && now >= region.manifest_ctx.leader_deadline.get()
+                now >= *deadline && now >= region.state_control().leader_deadline()
             });
             if !expired || region_ctx.is_failed() {
                 continue;

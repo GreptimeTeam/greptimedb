@@ -810,6 +810,12 @@ fn get_all_with_prefix(
 
 #[cfg(test)]
 impl MetadataRegion {
+    /// Returns whether the cache currently holds the contents of the given region.
+    pub(crate) async fn is_cached(&self, physical_region_id: RegionId) -> bool {
+        let metadata_region_id = utils::to_metadata_region_id(physical_region_id);
+        self.cache.get(&metadata_region_id).await.is_some()
+    }
+
     /// Retrieves the value associated with the given key in the specified region.
     /// Returns `Ok(None)` if the key is not found.
     pub async fn get(&self, region_id: RegionId, key: &str) -> Result<Option<String>> {

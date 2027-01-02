@@ -36,6 +36,7 @@ const QUERY_OPTIONS: &[(&str, &[&str])] = &[
     // TODO(narthex-merge): drop the public alias once the native route is GA.
     ("query.experimental_native_promql", &[]),
     ("query.experimental_slice_agg_cache", &[]),
+    ("query.experimental_enable_join_scan_bounds", &[]),
 ];
 
 /// DataFusion optimizer options accepted as query options. Each one is part of the public
@@ -69,13 +70,16 @@ pub fn reported_query_options() -> impl Iterator<Item = &'static str> {
 }
 
 /// Returns whether a query option is consumed solely on the Frontend and must be
-/// stripped from outgoing wire [`api::v1::QueryContext::extensions`] so mixed-version
-/// Datanodes never reject unknown Frontend-only options.
+/// stripped from outgoing wire [`api::v1::QueryContext::extensions`] and
+/// [`crate::context::QueryContext::remote_extensions`].
+///
+/// Rolling upgrades follow `metasrv -> datanode -> frontend`, so a Datanode is
+/// never older than the calling Frontend. These options are stripped because Flow
+/// metadata persists extensions, and an older version would reject an unknown
+/// option name after a downgrade.
 pub fn is_frontend_only_query_option(key: &str) -> bool {
-    matches!(
-        key.to_ascii_lowercase().as_str(),
-        "datafusion.explain.show_statistics"
-    )
+    key.eq_ignore_ascii_case("query.experimental_enable_join_scan_bounds")
+        || key.eq_ignore_ascii_case("datafusion.explain.show_statistics")
 }
 
 /// Maximum query parallelism accepted through public query-option inputs.
@@ -185,6 +189,14 @@ mod tests {
             parse_query_option(
                 "datafusion.optimizer.max_passes",
                 "7",
+                MAX_PUBLIC_PARALLELISM
+            )
+            .is_err()
+        );
+        assert!(
+            parse_query_option(
+                "datafusion.optimizer.join_reordering",
+                "false",
                 MAX_PUBLIC_PARALLELISM
             )
             .is_err()

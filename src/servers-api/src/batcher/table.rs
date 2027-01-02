@@ -31,7 +31,7 @@ use common_batcher::flush_policy::timing::TimingFlushPolicy;
 use common_batcher::request_limiter::RequestLimiter;
 use common_batcher::worker_registry::WorkerRegistry;
 use common_error::ext::BoxedError;
-use common_query::{Output, WriteCompletion, WriteProgress};
+use common_query::{Output, WriteProgress};
 use operator::batcher::{PendingRowsBatcher, PendingRowsPermit};
 use operator::error::{ExternalSnafu, Result, UnexpectedSnafu};
 use operator::insert::Inserter;
@@ -40,11 +40,13 @@ use snafu::ResultExt;
 use table::metadata::TableInfoRef;
 use tokio::sync::{Semaphore, broadcast, oneshot};
 
-use crate::batcher::pending_rows_batch_sync_enabled;
 use crate::batcher::table::flow_notifier::FlowNotifier;
 use crate::batcher::table::metrics::PENDING_WORKERS;
 use crate::batcher::table::pending_batch::PendingBatch;
-use crate::batcher::table::pending_worker::{PendingWorker, WorkerCommand, start_worker};
+use crate::batcher::table::pending_worker::{WorkerCommand, start_worker};
+use crate::batcher::{
+    build_submission_output, pending_rows_batch_sync_enabled, worker_idle_timeout,
+};
 use crate::request_memory_limiter::ServerMemoryLimiter;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -120,34 +122,35 @@ impl TablePendingRowsBatcher {
             memory_limiter,
             worker_channel_capacity,
             pending_rows_batch_sync: pending_rows_batch_sync_enabled(),
-            worker_idle_timeout: flush_interval.checked_mul(3).unwrap_or(flush_interval),
+            worker_idle_timeout: worker_idle_timeout(flush_interval),
             inserter,
             flow_notifier,
             shutdown,
         }))
     }
 
-    async fn worker(&self, key: &BatchKey) -> PendingWorker {
-        let (tx, receiver) = self
-            .workers
-            .get_or_create(key.clone(), self.worker_channel_capacity)
+    async fn send_to_worker(&self, key: &BatchKey, command: WorkerCommand) {
+        let mut started = false;
+        self.workers
+            .submit(key, self.worker_channel_capacity, command, |tx, rx| {
+                start_worker(
+                    key.clone(),
+                    tx,
+                    self.workers.clone(),
+                    rx,
+                    self.shutdown.clone(),
+                    self.flush_policy,
+                    self.flush_limiter.clone(),
+                    self.inserter.clone(),
+                    self.flow_notifier.clone(),
+                    self.worker_idle_timeout,
+                );
+                started = true;
+            })
             .await;
-        if let Some(rx) = receiver {
-            start_worker(
-                key.clone(),
-                tx.clone(),
-                self.workers.clone(),
-                rx,
-                self.shutdown.clone(),
-                self.flush_policy,
-                self.flush_limiter.clone(),
-                self.inserter.clone(),
-                self.flow_notifier.clone(),
-                self.worker_idle_timeout,
-            );
+        if started {
             PENDING_WORKERS.set(self.workers.len().await as i64);
         }
-        PendingWorker { tx }
     }
 }
 
@@ -213,44 +216,21 @@ impl PendingRowsBatcher for TablePendingRowsBatcher {
             response_tx,
             _permit: permit,
         };
-        let mut command = Some(WorkerCommand::Submit(pending));
-        for _ in 0..2 {
-            let worker = self.worker(&key).await;
-            let Some(pending) = command.take() else { break };
-            match worker.tx.send(pending).await {
-                Ok(()) => break,
-                Err(error) => {
-                    command = Some(error.0);
-                    if self.workers.remove_if_same(&key, &worker.tx).await {
-                        PENDING_WORKERS.set(self.workers.len().await as i64);
-                    }
-                }
-            }
-        }
-        if command.is_some() {
-            return UnexpectedSnafu {
-                violated: "batch worker channel closed".to_string(),
-            }
-            .fail();
-        }
+        self.send_to_worker(&key, WorkerCommand::Submit(pending))
+            .await;
         let completion = async move {
             response_rx.await.unwrap_or_else(|_| WriteProgress::failed(BoxedError::new(
                 UnexpectedSnafu { violated: "batch worker stopped before acknowledging its write; storage outcome unknown".to_string() }.build()
             )))
         };
-        let mut output = Output::new_with_affected_rows(total_rows);
-        if self.pending_rows_batch_sync && !confirmed {
-            completion.await.into_result().context(ExternalSnafu)?;
-        } else {
-            if let Some(progress) = progress {
-                progress.mark_accepted();
-            }
-            output
-                .meta
-                .write_completions
-                .push(WriteCompletion::with_progress(completion));
-        }
-        Ok(output)
+        build_submission_output(
+            total_rows,
+            completion,
+            progress,
+            self.pending_rows_batch_sync && !confirmed,
+        )
+        .await
+        .context(ExternalSnafu)
     }
 }
 
@@ -907,6 +887,15 @@ mod tests {
         }
 
         async fn with_capacity(max_rows: usize, max_flushes: usize, capacity: usize) -> Self {
+            Self::start(max_rows, max_flushes, capacity, Duration::from_secs(10800)).await
+        }
+
+        async fn start(
+            max_rows: usize,
+            max_flushes: usize,
+            capacity: usize,
+            idle_timeout: Duration,
+        ) -> Self {
             let backend = prepare_mocked_backend().await;
             let partitions = create_partition_rule_manager(backend.clone()).await;
             let (entered_tx, entered) = mpsc::unbounded_channel();
@@ -946,7 +935,7 @@ mod tests {
                 FlushLimiter::try_new(max_flushes).unwrap(),
                 inserter,
                 notifier,
-                Duration::from_secs(10800),
+                idle_timeout,
             );
             Self {
                 tx,
@@ -989,6 +978,20 @@ mod tests {
             changed_schema: bool,
             table_info: TableInfoRef,
         ) -> oneshot::Receiver<common_query::WriteProgress> {
+            let (command, response_rx) = self.command(count, changed_schema, table_info).await;
+            self.tx.send(command).await.unwrap();
+            response_rx
+        }
+
+        async fn command(
+            &self,
+            count: usize,
+            changed_schema: bool,
+            table_info: TableInfoRef,
+        ) -> (
+            WorkerCommand,
+            oneshot::Receiver<common_query::WriteProgress>,
+        ) {
             let mut input = rows(1);
             input.rows = vec![input.rows[0].clone(); count];
             let mut batch = rows_to_record_batch(&input, &self.table).unwrap();
@@ -1003,18 +1006,15 @@ mod tests {
             }
             let limiter = RequestLimiter::try_new(1).unwrap();
             let (response_tx, response_rx) = oneshot::channel();
-            self.tx
-                .send(WorkerCommand::Submit(PendingBatch {
-                    _completion: None,
-                    table_info,
-                    batch,
-                    ctx: QueryContext::arc(),
-                    response_tx,
-                    _permit: limiter.acquire().await.unwrap(),
-                }))
-                .await
-                .unwrap();
-            response_rx
+            let command = WorkerCommand::Submit(PendingBatch {
+                _completion: None,
+                table_info,
+                batch,
+                ctx: QueryContext::arc(),
+                response_tx,
+                _permit: limiter.acquire().await.unwrap(),
+            });
+            (command, response_rx)
         }
 
         async fn entered(&mut self) -> oneshot::Sender<()> {
@@ -1214,6 +1214,28 @@ mod tests {
                 .expect("queued submission was dropped on shutdown");
             assert_eq!(1, progress.into_result().unwrap());
         }
+        worker.stopped().await;
+    }
+
+    #[tokio::test]
+    async fn test_idle_worker_stays_open_while_a_send_is_reserved() {
+        let idle_timeout = Duration::from_secs(1);
+        let mut worker = WorkerTest::start(1, 1, 1, idle_timeout).await;
+        let reserved = worker.tx.reserve().await.unwrap();
+        tokio::time::sleep(idle_timeout + idle_timeout / 2).await;
+        assert!(
+            !worker.tx.is_closed(),
+            "worker retired while a send was reserved"
+        );
+        let (command, response) = worker.command(1, false, worker.table.clone()).await;
+        reserved.send(command);
+        worker.entered().await.send(()).unwrap();
+        timeout(WORKER_TIMEOUT, response)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_result()
+            .unwrap();
         worker.stopped().await;
     }
 

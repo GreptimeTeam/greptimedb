@@ -25,6 +25,7 @@ use crate::region::{LeaderState, RegionAction};
 use crate::request::{
     DdlRequest, DiscardUnflushedResult, OptionOutputTx, SenderDdlRequest, TruncateResult,
 };
+use crate::wal::WalRelease;
 use crate::worker::RegionWorkerLoop;
 
 impl<S: LogStore> RegionWorkerLoop<S> {
@@ -41,7 +42,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return;
             }
         };
-        // Truncating releases the WAL without keeping the pending tails.
+        // Truncating leaves the pending tails in the manifest, so their rows would come back.
         if let Err(e) = region.version().ensure_no_pending_tails() {
             sender.send(Err(e));
             return;
@@ -94,13 +95,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     && version_data.version.flushed_sequence == version_data.committed_sequence
                 {
                     self.update_topic_latest_entry_id(&region);
+                    let release = WalRelease::keeping_tails(
+                        &version_data.version.pending_tails,
+                        self.file_ref_manager.node_id(),
+                        version_data.version.flushed_entry_id,
+                    );
                     let result = self
                         .wal
-                        .obsolete(
-                            region_id,
-                            version_data.version.flushed_entry_id,
-                            &region.provider,
-                        )
+                        .obsolete(region_id, release, &region.provider)
                         .await
                         .map(|_| 0);
                     sender.send(result);
@@ -191,7 +193,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         };
 
         // We are already in the worker loop so we can set the state first.
-        region.finish_operation(LeaderState::TRUNCATING);
+        region
+            .state_control()
+            .finish_operation(LeaderState::TRUNCATING);
 
         match truncate_result.result {
             Ok(indexes) => {
@@ -226,9 +230,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         } = &truncate_result.kind
         {
             // Make all data obsolete.
+            let release = WalRelease::keeping_tails(
+                &region.version().pending_tails,
+                self.file_ref_manager.node_id(),
+                *truncated_entry_id,
+            );
             if let Err(e) = self
                 .wal
-                .obsolete(region_id, *truncated_entry_id, &region.provider)
+                .obsolete(region_id, release, &region.provider)
                 .await
             {
                 truncate_result.sender.send(Err(e));
@@ -252,7 +261,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         };
 
-        region.finish_operation(LeaderState::TRUNCATING);
+        region
+            .state_control()
+            .finish_operation(LeaderState::TRUNCATING);
 
         if let Err(e) = result.result {
             result.sender.send(Err(e));
@@ -281,9 +292,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.notify_group();
         self.handle_stalled_requests().await;
 
+        let release = WalRelease::keeping_tails(
+            &region.version().pending_tails,
+            self.file_ref_manager.node_id(),
+            result.discarded_entry_id,
+        );
         if let Err(e) = self
             .wal
-            .obsolete(region_id, result.discarded_entry_id, &region.provider)
+            .obsolete(region_id, release, &region.provider)
             .await
         {
             result.sender.send(Err(e));

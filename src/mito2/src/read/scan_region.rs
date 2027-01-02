@@ -46,7 +46,6 @@ use datafusion_expr::utils::expr_to_columns;
 use datatypes::arrow::array::{ArrayRef, BooleanArray, UInt64Array};
 use datatypes::arrow::datatypes::DataType as ArrowType;
 use datatypes::extension::json::is_json2_extension_type;
-use datatypes::prelude::ConcreteDataType;
 use datatypes::types::json_type::JsonNativeType;
 use datatypes::value::timestamp_to_scalar_value;
 use futures::{FutureExt, StreamExt};
@@ -88,7 +87,7 @@ use crate::read::flat_projection::FlatProjectionMapper;
 use crate::read::key_order::KeyOrderedRanges;
 use crate::read::range::{FileRangeBuilder, MemRangeBuilder, RangeMeta, RowGroupIndex};
 use crate::read::range_cache::{ScanRequestFingerprint, implied_time_range_from_exprs};
-use crate::read::read_columns::ReadColumns;
+use crate::read::read_columns::{JsonReadTarget, ReadColumns};
 use crate::read::scan_util::PartitionMetricsList;
 use crate::read::seq_scan::SeqScan;
 use crate::read::series_scan::SeriesScan;
@@ -107,7 +106,9 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
-use crate::sst::parquet::reader::{ReaderMetrics, TermFileMetrics};
+use crate::sst::parquet::reader::{
+    ReaderMetrics, TermFileMetrics, expr_has_timestamp_timezone_literal,
+};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
 const QUERY_IGNORE_FILE_NOT_FOUND_ENV: &str = "GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND";
@@ -441,15 +442,18 @@ impl ScanRegion {
     /// Returns a [Scanner] to scan the region.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     pub(crate) async fn scanner(self) -> Result<Scanner> {
-        if self.use_series_scan() {
-            self.series_scan().await.map(Scanner::Series)
-        } else if self.use_unordered_scan() {
-            // If table is append only and there is no series row selector, we use unordered scan in query.
-            // We still use seq scan in compaction.
-            self.unordered_scan().await.map(Scanner::Unordered)
-        } else {
-            self.seq_scan().await.map(Scanner::Seq)
-        }
+        let fut: futures::future::BoxFuture<'_, Result<Scanner>> = Box::pin(async move {
+            if self.use_series_scan() {
+                self.series_scan().await.map(Scanner::Series)
+            } else if self.use_unordered_scan() {
+                // If table is append only and there is no series row selector, we use unordered scan in query.
+                // We still use seq scan in compaction.
+                self.unordered_scan().await.map(Scanner::Unordered)
+            } else {
+                self.seq_scan().await.map(Scanner::Seq)
+            }
+        });
+        fut.await
     }
 
     /// Returns a [RegionScanner] to scan the region.
@@ -459,17 +463,20 @@ impl ScanRegion {
         fields(region_id = %self.region_id())
     )]
     pub(crate) async fn region_scanner(self) -> Result<RegionScannerRef> {
-        if self.use_series_scan() {
-            self.series_scan()
-                .await
-                .map(|scanner| Box::new(scanner) as _)
-        } else if self.use_unordered_scan() {
-            self.unordered_scan()
-                .await
-                .map(|scanner| Box::new(scanner) as _)
-        } else {
-            self.seq_scan().await.map(|scanner| Box::new(scanner) as _)
-        }
+        let fut: futures::future::BoxFuture<'_, Result<RegionScannerRef>> = Box::pin(async move {
+            if self.use_series_scan() {
+                self.series_scan()
+                    .await
+                    .map(|scanner| Box::new(scanner) as _)
+            } else if self.use_unordered_scan() {
+                self.unordered_scan()
+                    .await
+                    .map(|scanner| Box::new(scanner) as _)
+            } else {
+                self.seq_scan().await.map(|scanner| Box::new(scanner) as _)
+            }
+        });
+        fut.await
     }
 
     /// Scan sequentially.
@@ -1104,7 +1111,7 @@ impl ScanRegion {
             .iter()
             .any(is_json2_extension_type);
 
-        if !has_json2 && json_type_hint.is_empty() {
+        if !has_json2 && json_type_hint.is_empty() && self.request.json_key_projections.is_empty() {
             return Ok(ReadColumns::new(col_ids.iter().copied()));
         }
 
@@ -1115,9 +1122,10 @@ impl ScanRegion {
             };
             let col_name = &col.column_schema.name;
             let hint = json_type_hint.get(col_name);
+            let keys = self.request.json_key_projections.get(col_name);
             if !col.column_schema.data_type.is_json2() {
                 ensure!(
-                    hint.is_none(),
+                    hint.is_none() && keys.is_none(),
                     InvalidRequestSnafu {
                         region_id: metadata.region_id,
                         reason: format!(
@@ -1128,10 +1136,23 @@ impl ScanRegion {
                 );
                 continue;
             }
-            let target_type = hint.cloned().unwrap_or(JsonNativeType::Variant);
+            let target_type = if let Some(projection) = keys {
+                ensure!(
+                    hint.is_none(),
+                    InvalidRequestSnafu {
+                        region_id: metadata.region_id,
+                        reason: format!(
+                            "conflicting JSON key and value projections for {col_name}"
+                        ),
+                    }
+                );
+                JsonReadTarget::ObjectKeys(projection.clone())
+            } else {
+                JsonReadTarget::Value(hint.cloned().unwrap_or(JsonNativeType::Variant))
+            };
             json_target_types.insert(col_id, target_type);
         }
-        Ok(ReadColumns::new(col_ids.iter().copied()).with_json_target_types(json_target_types))
+        Ok(ReadColumns::new(col_ids.iter().copied()).with_json_targets(json_target_types))
     }
 
     fn region_id(&self) -> RegionId {
@@ -1736,7 +1757,7 @@ impl ScanInputBuilder {
         let input = &self.input;
         let eligible = !input.compaction
             && !input.files.is_empty()
-            && matches!(input.cache_strategy, CacheStrategy::EnableAll(_));
+            && input.cache_strategy.has_range_result_cache();
 
         let metadata = input.region_metadata();
         let tag_names: HashSet<&str> = metadata
@@ -1790,30 +1811,27 @@ impl ScanInputBuilder {
             {
                 time_only_exprs.push(expr);
             } else if eligible {
-                filters.push(expr.to_string());
+                filters.push(expr);
             }
         }
 
         let implied_time_range =
             implied_time_range_from_exprs(&time_index_name, ts_col_unit, &time_only_exprs);
 
-        // We only cache requests that have tag filters to avoid caching all series.
-        let fingerprint = if eligible && has_tag_filter {
-            let mut time_filters: Vec<String> =
-                time_only_exprs.iter().map(|e| e.to_string()).collect();
-
-            // Ensure the filters are sorted for consistent fingerprinting.
-            filters.sort_unstable();
-            time_filters.sort_unstable();
+        // Require a tag filter to avoid caching all series. DataFusion compares
+        // timestamps without their timezone, even inside a timezone-sensitive cast.
+        let cacheable =
+            eligible && has_tag_filter && !exprs.iter().any(expr_has_timestamp_timezone_literal);
+        let fingerprint = if cacheable {
             let read_columns = input.read_cols.clone();
             let fingerprint = crate::read::range_cache::ScanRequestFingerprintBuilder {
                 read_column_types: read_columns
                     .column_ids_iter()
                     .map(|id| {
                         read_columns
-                            .json_target_type(id)
-                            .cloned()
-                            .map(ConcreteDataType::json2)
+                            .json_target_types()
+                            .get(&id)
+                            .map(JsonReadTarget::output_type)
                             .or_else(|| {
                                 metadata
                                     .column_by_id(id)
@@ -1822,8 +1840,8 @@ impl ScanInputBuilder {
                     })
                     .collect(),
                 read_columns,
-                filters,
-                time_filters,
+                filters: filters.into_iter().cloned().collect(),
+                time_filters: time_only_exprs.into_iter().cloned().collect(),
                 series_row_selector: input.series_row_selector,
                 append_mode: input.append_mode,
                 filter_deleted: input.filter_deleted,
@@ -2719,6 +2737,9 @@ fn pre_filter_mode(append_mode: bool, merge_mode: MergeMode) -> PreFilterMode {
 /// A foreign file without that barrier is retained as a failed-closed error so
 /// it cannot be mistaken for a local sequence domain. This check is performed
 /// even when another exact-range capability condition would return `None`.
+///
+/// A file taken over from a split source counts as local: see
+/// `FileMeta.inherits_source_sequence`.
 pub(crate) fn exact_sequence_range(
     request: &ScanRequest,
     version: &crate::region::version::Version,
@@ -2762,10 +2783,9 @@ pub(crate) fn exact_sequence_range(
             continue;
         }
 
-        if let Some(min) = min
-            && check_capability
-        {
-            if meta.region_id != version.metadata.region_id && meta.sequence.is_none() {
+        if check_capability {
+            let local_sequence = meta.uses_local_sequence(version.metadata.region_id);
+            if !local_sequence && meta.sequence.is_none() {
                 return RegionSequenceDomainBrokenSnafu {
                     region_id: version.metadata.region_id,
                     file_region_id: meta.region_id,
@@ -2773,10 +2793,7 @@ pub(crate) fn exact_sequence_range(
                 }
                 .fail();
             }
-            if meta.region_id == version.metadata.region_id
-                && !file.is_effective_target_sequence_trusted(version.metadata.region_id)
-                && meta.sequence.is_none_or(|barrier| barrier.get() > min)
-            {
+            if local_sequence && !meta.preserve_row_sequence {
                 // Match the capability helper's short-circuit behavior: once
                 // an unadmitted local file is found, later files cannot change
                 // the result or expose a foreign-domain error.
@@ -2945,7 +2962,8 @@ impl StreamContext {
                 file.region_id().as_u64(),
                 meta.index_version,
                 meta.sequence.map_or(0, |s| s.get()),
-                meta.preserve_row_sequence,
+                u8::from(meta.preserve_row_sequence)
+                    | (u8::from(meta.inherits_source_sequence) << 1),
             );
             for i in overlapping(file.time_range()) {
                 if !reads_memtable[i] {
@@ -2982,14 +3000,12 @@ impl StreamContext {
                 files.sort_unstable();
                 let mut bytes = Vec::with_capacity(header.len() + files.len() * 41);
                 bytes.extend_from_slice(&header);
-                for (file_id, source_region, index_version, sequence, preserve_row_sequence) in
-                    files
-                {
+                for (file_id, source_region, index_version, sequence, sequence_flags) in files {
                     bytes.extend_from_slice(file_id.as_bytes());
                     bytes.extend_from_slice(&source_region.to_le_bytes());
                     bytes.extend_from_slice(&index_version.to_le_bytes());
                     bytes.extend_from_slice(&sequence.to_le_bytes());
-                    bytes.push(preserve_row_sequence as u8);
+                    bytes.push(sequence_flags);
                 }
                 TimeRangeRows::Fingerprint(TimeRangeFingerprint::new(bytes))
             })
@@ -3151,7 +3167,13 @@ impl StreamContext {
                 let mut named_targets = BTreeMap::new();
                 for (&id, target) in targets.iter() {
                     let column = metadata.column_by_id(id).ok_or(fmt::Error)?;
-                    named_targets.insert(&column.column_schema.name, explain_json_type(target));
+                    let description = match target {
+                        JsonReadTarget::Value(ty) => explain_json_type(ty),
+                        JsonReadTarget::ObjectKeys(projection) => {
+                            json!({"object_keys": projection.path, "strings": projection.strings})
+                        }
+                    };
+                    named_targets.insert(&column.column_schema.name, description);
                 }
                 write!(
                     f,
@@ -3545,7 +3567,9 @@ mod tests {
     use datatypes::value::Value;
     use partition::expr::col as partition_col;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
-    use store_api::storage::{RegionId, TimeSeriesDistribution, TimeSeriesRowSelector};
+    use store_api::storage::{
+        JsonKeyProjection, RegionId, TimeSeriesDistribution, TimeSeriesRowSelector,
+    };
 
     use super::*;
     use crate::cache::CacheManager;
@@ -3995,11 +4019,8 @@ mod tests {
                     .column_by_id(3)
                     .map(|col| col.column_schema.data_type.clone()),
             ],
-            filters: vec![
-                col("k0").eq(lit("foo")).to_string(),
-                col("v0").gt(lit(1)).to_string(),
-            ],
-            time_filters: vec![col("ts").gt_eq(ts_lit(1000)).to_string()],
+            filters: vec![col("k0").eq(lit("foo")), col("v0").gt(lit(1))],
+            time_filters: vec![col("ts").gt_eq(ts_lit(1000))],
             series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
             append_mode: false,
             filter_deleted: false,
@@ -4023,7 +4044,7 @@ mod tests {
         let input = new_scan_input(
             metadata,
             vec![
-                date_trunc.gt_eq(ts_lit(1000)),
+                date_trunc.clone().gt_eq(ts_lit(1000)),
                 col("ts").gt_eq(ts_lit(2000)),
                 col("k0").eq(lit("foo")),
             ],
@@ -4037,11 +4058,10 @@ mod tests {
         assert!(
             fingerprint
                 .filters()
-                .iter()
-                .any(|filter| filter.contains("date_trunc"))
+                .contains(&date_trunc.gt_eq(ts_lit(1000)))
         );
         assert_eq!(
-            vec![col("ts").gt_eq(ts_lit(2000)).to_string()],
+            vec![col("ts").gt_eq(ts_lit(2000))],
             fingerprint.time_filters().to_vec()
         );
     }
@@ -4071,6 +4091,19 @@ mod tests {
         .with_predicate(PredicateGroup::new(metadata.as_ref(), &filters).unwrap())
         .build();
         assert!(disabled.scan_fingerprint().is_none());
+
+        // Other caches can still be enabled when the range cache has zero capacity.
+        let no_range_cache = new_scan_input(
+            metadata.clone(),
+            vec![col("k0").eq(lit("foo")), col("ts").gt_eq(ts_lit(1000))],
+        )
+        .await
+        .with_cache(CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder().range_result_cache_size(0).build(),
+        )))
+        .build();
+        assert!(no_range_cache.scan_fingerprint().is_none());
+        assert!(no_range_cache.implied_time_range().is_some());
 
         let bulk_once = new_scan_input(metadata.clone(), filters.clone())
             .await
@@ -4121,7 +4154,7 @@ mod tests {
                     .column_by_id(3)
                     .map(|col| col.column_schema.data_type.clone()),
             ],
-            filters: vec![col("k0").eq(lit("foo")).to_string()],
+            filters: vec![col("k0").eq(lit("foo"))],
             time_filters: vec![],
             series_row_selector: None,
             append_mode: false,
@@ -4172,8 +4205,8 @@ mod tests {
 
         let make_input = |target_type| async {
             let env = SchedulerEnv::new().await;
-            let read_cols = ReadColumns::new([0, 1, 2])
-                .with_json_target_types(BTreeMap::from([(2, target_type)]));
+            let read_cols =
+                ReadColumns::new([0, 1, 2]).with_json_targets(BTreeMap::from([(2, target_type)]));
             let mapper =
                 FlatProjectionMapper::new_with_read_columns(&metadata, vec![0, 1, 2], read_cols)
                     .unwrap();
@@ -4197,8 +4230,8 @@ mod tests {
         let int_target = JsonNativeType::i64();
         let string_target =
             JsonNativeType::Object([("collection".into(), JsonNativeType::String)].into());
-        let int_input = make_input(int_target.clone()).await;
-        let string_input = make_input(string_target).await;
+        let int_input = make_input(JsonReadTarget::Value(int_target.clone())).await;
+        let string_input = make_input(JsonReadTarget::Value(string_target)).await;
         let int_fingerprint = int_input
             .scan_fingerprint()
             .ok_or("expected integer scan fingerprint")?;
@@ -4206,6 +4239,39 @@ mod tests {
             .scan_fingerprint()
             .ok_or("expected string scan fingerprint")?;
         assert_ne!(string_fingerprint, int_fingerprint);
+        let keys = make_input(JsonReadTarget::ObjectKeys(Default::default())).await;
+        let joint = make_input(JsonReadTarget::ObjectKeys(JsonKeyProjection {
+            strings: ["collection".into()].into(),
+            ..Default::default()
+        }))
+        .await;
+        let nested = make_input(JsonReadTarget::ObjectKeys(JsonKeyProjection {
+            path: vec!["a".into(), "b".into()],
+            ..Default::default()
+        }))
+        .await;
+        let dotted = make_input(JsonReadTarget::ObjectKeys(JsonKeyProjection {
+            path: vec!["a.b".into()],
+            ..Default::default()
+        }))
+        .await;
+        let full = make_input(JsonReadTarget::Value(JsonNativeType::Variant)).await;
+        let keys = keys.scan_fingerprint().ok_or("expected keys fingerprint")?;
+        let joint = joint
+            .scan_fingerprint()
+            .ok_or("expected joint fingerprint")?;
+        let full = full.scan_fingerprint().ok_or("expected full fingerprint")?;
+        let nested = nested
+            .scan_fingerprint()
+            .ok_or("expected nested fingerprint")?;
+        let dotted = dotted
+            .scan_fingerprint()
+            .ok_or("expected dotted fingerprint")?;
+        assert_ne!(nested, dotted);
+        assert_ne!(keys, nested);
+        assert_ne!(keys, joint);
+        assert_ne!(keys, full);
+        assert_ne!(joint, full);
         assert_eq!(
             Some(&Some(ConcreteDataType::json2(int_target))),
             int_fingerprint.read_column_types().get(2)
@@ -4839,14 +4905,19 @@ mod tests {
         let target_region_id = metadata.region_id;
 
         // Files at or below the cursor are excluded. Among the remaining files,
-        // marked locals are exact-capable while unmarked locals deny exactness.
-        for (sequence, marked, expected_files, expected_range) in [
+        // marked locals are exact-capable while unmarked locals deny exactness. A file taken over
+        // from a split source is treated like a local one.
+        let cases = [
             (NonZeroU64::new(5), false, false, true),
             (NonZeroU64::new(5), true, false, true),
             (NonZeroU64::new(100), false, true, false),
             (None, false, true, false),
             (None, true, true, true),
-        ] {
+        ];
+        let owners = [(target_region_id, false), (RegionId::new(1, 2), true)];
+        for ((sequence, marked, expected_files, expected_range), (owner, inherited)) in
+            itertools::iproduct!(cases, owners)
+        {
             let version = crate::region::version::VersionBuilder::new(
                 metadata.clone(),
                 mutable.new_with_part_duration(None, None),
@@ -4858,9 +4929,10 @@ mod tests {
             .add_files(
                 new_noop_file_purger(),
                 [FileMeta {
-                    region_id: target_region_id,
+                    region_id: owner,
                     sequence,
                     preserve_row_sequence: marked,
+                    inherits_source_sequence: inherited,
                     ..Default::default()
                 }]
                 .into_iter(),

@@ -132,7 +132,7 @@ pub enum Error {
         source: BoxedError,
     },
 
-    #[snafu(display("Write rejected: {error}"))]
+    #[snafu(display("Write rejected"))]
     WriteRejected {
         #[snafu(source)]
         error: meter_core::collect::WriteRejected,
@@ -1119,7 +1119,9 @@ impl ErrorExt for Error {
             | Error::TableReadOnly { .. }
             | Error::TableDdlReserved { .. } => StatusCode::Unsupported,
             Error::TableMetadataManager { source, .. } => source.status_code(),
-            Error::ParseSql { source, .. } => source.status_code(),
+            Error::ParseSql { source, .. } | Error::MissingInsertBody { source, .. } => {
+                source.status_code()
+            }
             Error::InvalidateTableCache { source, .. } => source.status_code(),
             Error::ParseFileFormat { source, .. } | Error::InferSchema { source, .. } => {
                 source.status_code()
@@ -1137,9 +1139,13 @@ impl ErrorExt for Error {
                 source.status_code()
             }
             Error::MissingTimeIndexColumn { source, .. } => source.status_code(),
-            Error::BuildDfLogicalPlan { .. }
-            | Error::BuildTableMeta { .. }
-            | Error::MissingInsertBody { .. } => StatusCode::Internal,
+            Error::BuildDfLogicalPlan { error, .. } => {
+                common_query::error::datafusion_status_code::<Self>(
+                    error,
+                    Some(StatusCode::Internal),
+                )
+            }
+            Error::BuildTableMeta { .. } => StatusCode::Internal,
             Error::ExecuteAdminFunction { error, .. } => admin_external_error(error)
                 .map(ErrorExt::status_code)
                 .unwrap_or(StatusCode::Unexpected),
@@ -1237,6 +1243,9 @@ impl ErrorExt for Error {
 
     fn retry_hint(&self) -> RetryHint {
         match self {
+            Self::BuildDfLogicalPlan { error, .. } => {
+                common_query::error::datafusion_retry_hint::<Self>(error)
+            }
             Error::ReadObject { error, .. } => retry_hint_from_opendal_error(error),
             Error::ReadParquetMetadata { .. }
             | Error::TableUnavailable { .. }
@@ -1287,7 +1296,9 @@ impl ErrorExt for Error {
             Error::ExecuteAdminFunction { error, .. } => admin_external_error(error)
                 .map(ErrorExt::retry_hint)
                 .unwrap_or(RetryHint::NonRetryable),
-            Error::ParseSql { source, .. } => source.retry_hint(),
+            Error::ParseSql { source, .. } | Error::MissingInsertBody { source, .. } => {
+                source.retry_hint()
+            }
             Error::Catalog { source, .. } => source.retry_hint(),
             Error::SubstraitCodec { source, .. } => source.retry_hint(),
             Error::External { source, .. } => source.retry_hint(),
@@ -1319,6 +1330,38 @@ define_into_tonic_status!(Error);
 #[cfg(test)]
 mod tests {
     use crate::error::*;
+
+    #[test]
+    fn insert_values_preserves_sql_error() {
+        use snafu::IntoError;
+
+        let source = sql::error::ParseSqlValueSnafu {
+            msg: "invalid expression",
+        }
+        .build();
+        let err = MissingInsertBodySnafu.into_error(source);
+        assert_eq!(err.status_code(), StatusCode::InvalidSyntax);
+    }
+
+    #[test]
+    fn logical_plan_preserves_datafusion_status() {
+        use snafu::IntoError;
+
+        for (source, code) in [
+            (
+                DataFusionError::Plan("invalid plan".into()),
+                StatusCode::PlanQuery,
+            ),
+            (
+                DataFusionError::Internal("private details".into()),
+                StatusCode::Internal,
+            ),
+        ] {
+            let error = BuildDfLogicalPlanSnafu.into_error(source);
+            assert_eq!(error.status_code(), code);
+            assert!(!error.output_msg().contains("private details"));
+        }
+    }
 
     #[test]
     fn admin_function_preserves_external_error_metadata() {

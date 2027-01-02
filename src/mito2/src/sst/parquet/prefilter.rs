@@ -58,6 +58,7 @@ use crate::sst::parquet::file_range::PreFilterMode;
 use crate::sst::parquet::flat_format::FlatReadFormat;
 use crate::sst::parquet::format::{FIXED_POS_COLUMN_NUM, PrimaryKeyArray, StatValues};
 use crate::sst::parquet::json_leaf::{JsonFilterBinding, JsonLeafBindings};
+use crate::sst::parquet::push_decoder::FirstFetch;
 use crate::sst::parquet::reader::{
     DynamicFilterSnapshot, MaybeFilter, PhysicalFilterContext, RowGroupBuildContext,
     RowGroupReaderBuilder, SimpleFilterContext, expr_has_timestamp_timezone_literal,
@@ -1271,7 +1272,10 @@ async fn build_prefilter_masks(
             build_ctx.row_selection.clone(),
             projection,
             build_ctx.fetch_metrics,
-            build_ctx.prefetched.clone(),
+            match &build_ctx.prefetched {
+                Some(FirstFetch::Ahead(read)) => Some(FirstFetch::Ahead(read.clone())),
+                _ => None,
+            },
         )
         .await?;
 

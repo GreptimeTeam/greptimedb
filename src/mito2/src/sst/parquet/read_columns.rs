@@ -250,10 +250,7 @@ pub(crate) fn build_projection_plan(
 ///
 /// Returns `None` unless exactly one leaf has that path and no ancestor is repeated, so
 /// the leaf's encoded rows are row-group rows. The caller proves the Arrow leaf type.
-pub(crate) fn find_json_leaf_index(schema: &SchemaDescriptor, path: &[String]) -> Option<usize> {
-    if path.len() < 2 {
-        return None;
-    }
+pub(crate) fn find_leaf_index(schema: &SchemaDescriptor, path: &[String]) -> Option<usize> {
     let mut leaves = schema
         .columns()
         .iter()
@@ -349,12 +346,12 @@ fn select_json2_leaves(
     col: &ParquetReadColumn,
     selected: &mut HashSet<usize>,
 ) {
-    let prefix_matched = select_prefix_leaves(schema, leaf_range, col, selected);
+    let prefix_matched = select_prefix_leaves(schema, leaf_range.clone(), col, selected);
     let mut needs_remainder = false;
     for (matched, path) in prefix_matched.iter().zip(&col.nested_paths) {
         if *matched {
             needs_remainder |= path_points_to_struct(schema, col.root_index, path);
-        } else if let Some(idx) = find_nearest_variant_parent(schema, col.root_index, path) {
+        } else if let Some(idx) = find_nearest_variant_parent(schema, leaf_range.clone(), path) {
             selected.insert(idx);
         } else {
             needs_remainder = true;
@@ -432,31 +429,35 @@ fn find_remainder_leaves(parquet_schema_desc: &SchemaDescriptor, root_idx: usize
         .collect::<Vec<_>>()
 }
 
+/// Finds the longest strict Variant prefix in one pass over this JSON2 root.
 fn find_nearest_variant_parent(
-    parquet_schema_desc: &SchemaDescriptor,
-    root_idx: usize,
+    schema: &SchemaDescriptor,
+    leaf_range: Range<usize>,
     nested_path: &[String],
 ) -> Option<usize> {
-    // TODO(fys): Build a variant path index if fallback lookup becomes hot.
-    if nested_path.len() <= 1 {
+    // The root is always a struct, so a top-level key has no Variant parent.
+    if nested_path.len() <= 2 {
         return None;
     }
 
-    // JSON2 root columns are always structured fields. Fallback only applies to
-    // variant leaves below the root.
-    for parent_len in (2..nested_path.len()).rev() {
-        let parent_path = &nested_path[..parent_len];
-        for (leaf_idx, leaf_col) in parquet_schema_desc.columns().iter().enumerate() {
-            if parquet_schema_desc.get_column_root_idx(leaf_idx) != root_idx {
-                continue;
+    let mut nearest = None;
+    let mut nearest_len = 1;
+    for idx in leaf_range {
+        let leaf = &schema.columns()[idx];
+        let path = leaf.path().parts();
+        if path.len() > nearest_len
+            && path.len() < nested_path.len()
+            && nested_path.starts_with(path)
+            && is_variant_leaf(leaf)
+        {
+            if path.len() + 1 == nested_path.len() {
+                return Some(idx);
             }
-            if leaf_col.path().parts() == parent_path && is_variant_leaf(leaf_col) {
-                return Some(leaf_idx);
-            }
+            nearest = Some(idx);
+            nearest_len = path.len();
         }
     }
-
-    None
+    nearest
 }
 
 fn is_variant_leaf(leaf_col: &ColumnDescriptor) -> bool {
@@ -490,6 +491,7 @@ mod tests {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::basic::{LogicalType, Repetition, VariantType};
     use parquet::errors::ParquetError;
+    use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::Type;
     use serde_json::json;
 
@@ -692,6 +694,44 @@ mod tests {
     }
 
     #[test]
+    fn test_nearest_variant_parent() -> Result<(), ParquetError> {
+        // Duplicate field names allow multiple ancestors to match the same path.
+        let schema = SchemaDescriptor::new(Arc::new(parse_message_type(
+            "message schema {
+                optional group j {
+                    optional group a { optional binary b; }
+                }
+                optional group j {
+                    optional binary a;
+                    optional group a {
+                        optional binary b;
+                        optional binary b;
+                        optional binary c (UTF8);
+                    }
+                }
+            }",
+        )?));
+
+        let lookup = |key: &str| {
+            let path = ["j", "a", key, "x", "y"].map(String::from);
+            let projection = ParquetReadColumns::from_deduped(vec![
+                ParquetReadColumn::new(1).with_nested_paths(vec![path.into()]),
+            ]);
+            build_projection_plan(
+                &projection,
+                &schema,
+                &[None, Some(NestedSelectionPolicy::Json2)],
+            )
+            .mask
+        };
+        // Stay within the second root and take the first leaf at the deepest match.
+        assert_eq!(lookup("b"), ProjectionMask::leaves(&schema, [2]));
+        // A UTF8 leaf cannot serve as a Variant parent.
+        assert_eq!(lookup("c"), ProjectionMask::leaves(&schema, [1]));
+        Ok(())
+    }
+
+    #[test]
     fn test_json2_variant_parent_round_trip() -> Result<(), Box<dyn Error + Send + Sync>> {
         // Match the runtime's 8 MiB stack for the recursive Arrow and Parquet calls
         // at the JSON2 depth limit in debug builds.
@@ -829,9 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn test_find_json_leaf_index_rejects_duplicate_and_repeated_paths() {
-        use parquet::schema::parser::parse_message_type;
-
+    fn test_find_leaf_index_rejects_duplicate_and_repeated_paths() {
         let schema = SchemaDescriptor::new(Arc::new(
             parse_message_type(
                 r#"
@@ -845,27 +883,30 @@ mod tests {
                       required int64 v;
                     }
                   }
+                  optional binary host (UTF8);
                 }
                 "#,
             )
             .unwrap(),
         ));
 
+        assert_eq!(Some(5), find_leaf_index(&schema, &["host".into()]));
+        assert_eq!(None, find_leaf_index(&schema, &[]));
         assert_eq!(
             None,
-            find_json_leaf_index(&schema, &["j".to_string(), "a".to_string()])
+            find_leaf_index(&schema, &["j".to_string(), "a".to_string()])
         );
         assert_eq!(
             Some(2),
-            find_json_leaf_index(&schema, &["j".to_string(), "k".to_string()])
+            find_leaf_index(&schema, &["j".to_string(), "k".to_string()])
         );
         assert_eq!(
             None,
-            find_json_leaf_index(&schema, &["j".to_string(), "r".to_string()])
+            find_leaf_index(&schema, &["j".to_string(), "r".to_string()])
         );
         assert_eq!(
             None,
-            find_json_leaf_index(
+            find_leaf_index(
                 &schema,
                 &["j".to_string(), "l".to_string(), "v".to_string()]
             )

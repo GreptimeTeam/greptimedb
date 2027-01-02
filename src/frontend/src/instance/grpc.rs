@@ -750,8 +750,9 @@ fn map_flight_stream_error(e: tonic::Status) -> crate::error::Error {
     // clients also get `OutOfRange` when a response is too large. Memory limiter errors are
     // `ResourceExhausted` too, but carry our error code header.
     let oversized = match e.code() {
-        tonic::Code::OutOfRange => true,
-        tonic::Code::ResourceExhausted => !e.metadata().contains_key(GREPTIME_DB_HEADER_ERROR_CODE),
+        tonic::Code::OutOfRange | tonic::Code::ResourceExhausted => {
+            !e.metadata().contains_key(GREPTIME_DB_HEADER_ERROR_CODE)
+        }
         _ => false,
     };
     if oversized {
@@ -760,7 +761,7 @@ fn map_flight_stream_error(e: tonic::Status) -> crate::error::Error {
         }
         .build();
     }
-    ExternalSnafu.into_error(BoxedError::new(client::error::Error::from(e)))
+    ExternalSnafu.into_error(BoxedError::new(client::Error::from(e)))
 }
 
 #[cfg(test)]

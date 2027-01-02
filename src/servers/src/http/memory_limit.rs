@@ -575,9 +575,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_honest_content_length_is_not_double_charged() {
-        // With a quota large enough for the whole body, an accurate
-        // Content-Length must admit the request without extra charges.
-        let limiter = ServerMemoryLimiter::new(8 * 1024, OnExhaustedPolicy::Fail);
+        // The quota covers the body exactly once, so charging the streamed
+        // bytes on top of the upfront reservation would be rejected.
+        let limiter = ServerMemoryLimiter::new(4096, OnExhaustedPolicy::Fail);
         let app = counted_body_app(limiter.clone());
 
         let req = Request::builder()
@@ -790,14 +790,15 @@ mod tests {
     async fn test_plain_requests_are_not_charged_by_the_decoded_layer() {
         // Without the ContentEncoded marker the decoded layer must be a
         // no-op: plain bodies are accounted by the global wire accounting.
-        let limiter = ServerMemoryLimiter::new(16 * 1024, OnExhaustedPolicy::Fail);
+        // The quota is smaller than the body, so any charge here is rejected.
+        let limiter = ServerMemoryLimiter::new(1024, OnExhaustedPolicy::Fail);
         let app = decompressing_app(limiter.clone());
 
         // Plain body, no marker: passes through.
         let req = Request::builder()
             .uri("/echo")
             .method("POST")
-            .body(Body::from(vec![b'x'; 1024]))
+            .body(Body::from(vec![b'x'; 2048]))
             .unwrap();
         let res = app.clone().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
@@ -808,7 +809,7 @@ mod tests {
             .uri("/echo")
             .method("POST")
             .header("content-encoding", "zstd")
-            .body(zstd_body(&vec![b'x'; 1024]))
+            .body(zstd_body(&vec![b'x'; 2048]))
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);

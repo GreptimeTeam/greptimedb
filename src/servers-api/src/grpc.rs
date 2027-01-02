@@ -25,6 +25,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use common_base::readable_size::ReadableSize;
+use common_error::ext::RetryHint;
+use common_error::status_code::{StatusCode, with_error_metadata};
 use common_grpc::channel_manager::{
     DEFAULT_MAX_GRPC_RECV_MESSAGE_SIZE, DEFAULT_MAX_GRPC_SEND_MESSAGE_SIZE,
 };
@@ -221,6 +223,14 @@ impl Default for GrpcServerConfig {
             max_connection_age: None,
         }
     }
+}
+
+fn unsupported(message: &'static str) -> Status {
+    with_error_metadata(
+        Status::unimplemented(message),
+        StatusCode::Unsupported,
+        RetryHint::NonRetryable,
+    )
 }
 
 #[cfg(test)]

@@ -28,11 +28,11 @@ use store_api::storage::RegionId;
 use crate::config::{IndexBuildMode, MitoConfig};
 use crate::error::{FlushRegionSnafu, RegionBusySnafu, RegionNotFoundSnafu, Result};
 use crate::flush::{FlushReason, MemtableSstWriter, RegionFlushTask};
-use crate::manifest::action::cap_wal_release;
 use crate::region::version::VersionRef;
 use crate::region::{Admission, MitoRegion, MitoRegionRef, RegionAction};
 use crate::request::{BuildIndexRequest, FlushFailed, FlushFinished, OnFailure, OptionOutputTx};
 use crate::sst::index::IndexBuildType;
+use crate::wal::WalRelease;
 use crate::worker::RegionWorkerLoop;
 
 #[derive(Debug, Default)]
@@ -260,7 +260,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
             // A region that awaits its Leader lease cannot commit a flush yet, so it rejects the
             // writes it would stall, from its write buffer on: only the lease would release them.
-            if region.manifest_ctx.awaits_leader_lease() {
+            if region.state_control().awaits_leader_lease() {
                 if status.should_stall || status.should_reject {
                     pressure.rejected_region_ids.insert(region_id);
                 }
@@ -307,7 +307,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             senders: Vec::new(),
             request_sender: self.sender.clone(),
             listener: self.listener.clone(),
-            manifest_ctx: region.manifest_ctx.clone(),
+            region_ctx: region.region_ctx.clone(),
             sst_writer: MemtableSstWriter::new_flush(
                 region,
                 reason,
@@ -418,7 +418,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         // A staging region must keep its WAL until staging ends, and a region that awaits its
         // Leader lease cannot commit a flush before it is downgraded, so they flush nothing.
-        if region.is_staging() || region.manifest_ctx.refuses_commits_awaiting_leader_lease() {
+        if region.is_staging() || region.state_control().is_commit_blocked_by_lease_wait() {
             sender.send(match request.reason {
                 // These only ask to advance the flushed position, which can wait.
                 Some(RegionFlushReason::RegionMigration | RegionFlushReason::RemoteWalPrune) => {
@@ -572,18 +572,19 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.update_topic_latest_entry_id(&region);
 
         // Delete wal.
-        let obsolete_entry_id = cap_wal_release(
+        let release = WalRelease::keeping_tails(
             &region.version().pending_tails,
             self.file_ref_manager.node_id(),
             request.flushed_entry_id,
         );
         info!(
             "Region {} flush finished, tries to bump wal to {}",
-            region_id, obsolete_entry_id
+            region_id,
+            release.upto()
         );
         if let Err(e) = self
             .wal
-            .obsolete(region_id, obsolete_entry_id, &region.provider)
+            .obsolete(region_id, release, &region.provider)
             .await
         {
             let err = Arc::new(e);
@@ -593,7 +594,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             self.handle_flush_failed(
                 region_id,
                 FlushFailed {
-                    origin: region.manifest_ctx.clone(),
+                    origin: region.region_ctx.clone(),
                     err,
                     senders: Vec::new(),
                 },

@@ -61,7 +61,8 @@ use store_api::region_request::{
 };
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use store_api::storage::{
-    FileId, RegionId, ScanReadPolicy, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
+    FileId, JsonKeyProjection, RegionId, ScanReadPolicy, ScanRequest, TimeSeriesDistribution,
+    TimeSeriesRowSelector,
 };
 use table::table::scan::RegionScanExec;
 
@@ -1940,6 +1941,104 @@ async fn test_json2_mixed_subject_compaction_preserves_values() -> WhateverResul
 }
 
 #[tokio::test]
+async fn test_json_key_projection_memtable_and_sst() -> WhateverResult<()> {
+    let mut request = CreateRequestBuilder::new()
+        .field_datatype(ConcreteDataType::json2(JsonNativeType::object()))
+        .insert_option("append_mode", "true")
+        .insert_option("memtable.type", "bulk")
+        .build();
+    let settings = JsonSettings::try_new(vec![], Some(1))?;
+    request.column_metadatas[1]
+        .column_schema
+        .with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            settings,
+        ))));
+    let schema = test_util::rows_schema(&request);
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1031, 0);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await?;
+
+    let docs = [
+        json!({"agent.id": "A", "keys": "user", "paths": {"a": {"x":1, "y":null}}, "paths.a":{"literal":1}, "z": null}),
+        json!({"agent.id": "B", "nested": {"b": true}}),
+    ];
+    for (i, doc) in docs.iter().enumerate() {
+        if i == 1 {
+            test_util::flush_region(&engine, region_id, None).await;
+        }
+        test_util::put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: vec![row(vec![
+                    ValueData::StringValue("tag".to_string()),
+                    ValueData::JsonValue(encode_json_value(JsonValue::from(doc.clone()))),
+                    ValueData::TimestampMillisecondValue(i as i64),
+                ])],
+            },
+        )
+        .await;
+        for (path, names) in [
+            (vec![], Some(vec!["agent.id", "keys"])),
+            (vec![], None),
+            (vec![], Some(vec![])),
+            (vec!["paths", "a"], Some(vec!["agent.id"])),
+            (vec!["paths.a"], Some(vec!["agent.id"])),
+            (vec!["nested"], Some(vec!["agent.id"])),
+            (vec![], Some(vec!["agent.id"])),
+        ] {
+            let mut scan = ScanRequest {
+                projection: Some(vec![1]),
+                ..Default::default()
+            };
+            if let Some(names) = &names {
+                scan.json_key_projections.insert(
+                    "field_0".into(),
+                    JsonKeyProjection {
+                        path: path.iter().map(|s| s.to_string()).collect(),
+                        strings: names.iter().map(|s| s.to_string()).collect(),
+                    },
+                );
+            }
+            let scanner = engine.scanner(region_id, scan).await?;
+            let batches = RecordBatches::try_collect(scanner.scan().await?).await?;
+            let mut actual = Vec::new();
+            for batch in batches.iter() {
+                let array = batch.column(0);
+                for j in 0..batch.num_rows() {
+                    actual.push(JsonArray::from(array).try_get_value(j)?);
+                }
+            }
+            let expected = docs[..=i]
+                .iter()
+                .map(|doc| {
+                    let Some(names) = &names else {
+                        return doc.clone();
+                    };
+                    let selected = path.iter().fold(doc, |v, &segment| &v[segment]);
+                    let mut result =
+                        json!({"keys": selected.as_object().map(|obj| obj.keys().collect::<Vec<_>>())});
+                    for &name in names {
+                        result["paths"][name] = doc[name].clone();
+                    }
+                    result
+                })
+                .collect::<Vec<_>>();
+            // Append scans can return the memtable and SST in either order.
+            assert_eq!(actual.len(), expected.len());
+            for value in expected {
+                assert!(actual.contains(&value), "missing {value} in {actual:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_flush_aligns_different_json2_layouts() -> WhateverResult<()> {
     let mut request = CreateRequestBuilder::new()
         .field_datatype(ConcreteDataType::json2(JsonNativeType::Object(
@@ -3233,6 +3332,67 @@ async fn test_series_scan_flat_small_permits() {
             "mismatch with num_partitions={num_partitions}"
         );
     }
+}
+
+#[rstest::rstest]
+#[case(true)]
+#[case(false)]
+#[tokio::test]
+async fn test_range_cache_bypasses_zoned_timestamp_literals(#[case] utc_first: bool) {
+    use datafusion_expr::Expr;
+    use datafusion_expr::expr::Cast;
+
+    let mut env = TestEnv::new().await;
+    let mut config = MitoConfig {
+        range_result_cache_size: ReadableSize::mb(64),
+        prefilter_result_cache_size: ReadableSize(0),
+        ..Default::default()
+    };
+    config.index.result_cache_size = ReadableSize(0);
+    let engine = env.create_engine(config).await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new()
+        .field_datatype(ConcreteDataType::date_datatype())
+        .build();
+    let rows = Rows {
+        schema: test_util::rows_schema(&create),
+        rows: vec![row(vec![
+            ValueData::StringValue("a".to_string()),
+            ValueData::DateValue(-1),
+            ValueData::TimestampMillisecondValue(0),
+        ])],
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    test_util::put_rows(&engine, region_id, rows).await;
+    test_util::flush_region(&engine, region_id, None).await;
+
+    // Epoch zero is 1969-12-31 in Los Angeles but 1970-01-01 in UTC.
+    // DataFusion considers the two timestamp literals equal.
+    for utc in [utc_first, !utc_first] {
+        let zone = if utc { "UTC" } else { "America/Los_Angeles" };
+        let timestamp = lit(ScalarValue::TimestampSecond(Some(0), Some(zone.into())));
+        let lower = Expr::Cast(Cast::new(Box::new(timestamp), DataType::Date32));
+        let request = ScanRequest {
+            filters: vec![
+                col("tag_0").eq(lit("a")),
+                col("field_0").between(lower, lit(ScalarValue::Date32(Some(0)))),
+            ],
+            ..Default::default()
+        };
+        let batches =
+            RecordBatches::try_collect(engine.scan_to_stream(region_id, request).await.unwrap())
+                .await
+                .unwrap();
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            usize::from(!utc),
+            "{zone}"
+        );
+    }
+    engine.stop().await.unwrap();
 }
 
 /// Regression test: `ts = a OR ts = b` extracts to a `TimestampRange` that
@@ -4919,7 +5079,7 @@ async fn test_compaction_output_non_preserve_not_laundered_from_legacy_input(
     } else {
         7
     };
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(Some(7), manifest.committed_sequence);
     assert_eq!(
         if flush_after_edit { 10 } else { 6 },

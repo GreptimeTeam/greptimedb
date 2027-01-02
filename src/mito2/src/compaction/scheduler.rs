@@ -54,7 +54,7 @@ use crate::error::{
     CompactionCancelledSnafu, Error, ManualCompactionAlreadyRunningSnafu, RegionClosedSnafu,
     RegionDroppedSnafu, RegionTruncatedSnafu, Result, UnsupportedOperationSnafu,
 };
-use crate::region::ManifestContextRef;
+use crate::region::RegionContextRef;
 use crate::region::version::VersionControlRef;
 #[cfg(test)]
 use crate::request::{DdlRequest, SenderDdlRequest};
@@ -293,13 +293,13 @@ impl CompactionScheduler {
     /// The owning region worker must call this method serially. Automatic
     /// triggers have no waiter and may be ignored while a DDL fence is active.
     /// The region identity comes from `version_control`; `access_layer` and
-    /// `manifest_ctx` must belong to the same region.
+    /// `region_ctx` must belong to the same region.
     pub(crate) fn schedule_automatic_compaction(
         &mut self,
         compact_options: compact_request::Options,
         version_control: &VersionControlRef,
         access_layer: &AccessLayerRef,
-        manifest_ctx: &ManifestContextRef,
+        region_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
     ) -> Result<bool> {
         self.schedule_compaction(
@@ -308,7 +308,7 @@ impl CompactionScheduler {
             version_control,
             access_layer,
             OptionOutputTx::none(),
-            manifest_ctx,
+            region_ctx,
             schema_metadata_manager,
             self.engine_config.max_background_compactions,
             None,
@@ -330,7 +330,7 @@ impl CompactionScheduler {
     /// The owning region worker must call this method serially. The supplied
     /// waiter is completed exactly once by cycle completion, replacement,
     /// cancellation, failure, or region teardown. The region identity comes
-    /// from `version_control`; `access_layer` and `manifest_ctx` must belong to
+    /// from `version_control`; `access_layer` and `region_ctx` must belong to
     /// the same region.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn schedule_manual_compaction(
@@ -339,7 +339,7 @@ impl CompactionScheduler {
         version_control: &VersionControlRef,
         access_layer: &AccessLayerRef,
         waiter: OptionOutputTx,
-        manifest_ctx: &ManifestContextRef,
+        region_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
         max_parallelism: usize,
         time_range: Option<TimestampRange>,
@@ -350,7 +350,7 @@ impl CompactionScheduler {
             version_control,
             access_layer,
             waiter,
-            manifest_ctx,
+            region_ctx,
             schema_metadata_manager,
             max_parallelism,
             time_range,
@@ -374,10 +374,10 @@ impl CompactionScheduler {
     pub(crate) async fn handle_compaction_pick_finished(
         &mut self,
         finished: CompactionPickFinished,
-        manifest_ctx: &ManifestContextRef,
+        region_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
     ) -> CompactionTransition {
-        self.handle_compaction_pick_finished_inner(finished, manifest_ctx, schema_metadata_manager)
+        self.handle_compaction_pick_finished_inner(finished, region_ctx, schema_metadata_manager)
             .await
     }
 
@@ -422,7 +422,7 @@ impl CompactionScheduler {
         &mut self,
         region_id: RegionId,
         execution: &CompactionExecution,
-        manifest_ctx: &ManifestContextRef,
+        region_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
         made_progress: bool,
     ) -> CompactionTransition {
@@ -431,7 +431,7 @@ impl CompactionScheduler {
         }
         self.on_compaction_finished(
             region_id,
-            manifest_ctx,
+            region_ctx,
             schema_metadata_manager,
             made_progress,
         )
@@ -570,7 +570,7 @@ impl CompactionScheduler {
         version_control: &VersionControlRef,
         access_layer: &AccessLayerRef,
         waiter: OptionOutputTx,
-        manifest_ctx: &ManifestContextRef,
+        region_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
         max_parallelism: usize,
         time_range: Option<TimestampRange>,
@@ -604,7 +604,7 @@ impl CompactionScheduler {
             waiter.send(CompactionCancelledSnafu.fail());
             return Ok(false);
         }
-        let current_state = manifest_ctx.current_state();
+        let current_state = region_ctx.state();
         if current_state.is_staging_or_ending() {
             info!(
                 "Skipping compaction for region {} in staging mode, options: {:?}",
@@ -613,7 +613,7 @@ impl CompactionScheduler {
             waiter.send(Ok(0));
             return Ok(false);
         }
-        if manifest_ctx.awaits_leader_lease() {
+        if region_ctx.awaits_leader_lease() {
             info!(
                 "Skipping compaction for region {} that awaits its Leader lease, options: {:?}",
                 region_id, compact_options
@@ -634,7 +634,7 @@ impl CompactionScheduler {
             match trigger {
                 CompactionTrigger::Automatic => {
                     status.mark_automatic_trigger();
-                    self.schedule_l0_refill(region_id, manifest_ctx, schema_metadata_manager);
+                    self.schedule_l0_refill(region_id, region_ctx, schema_metadata_manager);
                 }
                 CompactionTrigger::Manual if status.is_manual_compaction() => {
                     waiter.send(ManualCompactionAlreadyRunningSnafu { region_id }.fail());
@@ -669,7 +669,7 @@ impl CompactionScheduler {
             self.request_sender.clone(),
             self.engine_config.clone(),
             self.cache_manager.clone(),
-            manifest_ctx,
+            region_ctx,
             self.listener.clone(),
             schema_metadata_manager,
             max_parallelism,
@@ -687,7 +687,7 @@ impl CompactionScheduler {
     fn handle_pending_compaction_request(
         &mut self,
         region_id: RegionId,
-        manifest_ctx: &ManifestContextRef,
+        region_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
     ) -> bool {
         let Some(status) = self.region_status.get_mut(&region_id) else {
@@ -699,7 +699,7 @@ impl CompactionScheduler {
         let Some(pending_request) = std::mem::take(&mut status.pending_request) else {
             return false;
         };
-        let awaits_leader_lease = manifest_ctx.awaits_leader_lease();
+        let awaits_leader_lease = region_ctx.awaits_leader_lease();
         if awaits_leader_lease {
             info!(
                 "Region {region_id} awaits its Leader lease, answering its queued compaction without compacting"
@@ -723,7 +723,7 @@ impl CompactionScheduler {
             self.request_sender.clone(),
             self.engine_config.clone(),
             self.cache_manager.clone(),
-            manifest_ctx,
+            region_ctx,
             self.listener.clone(),
             schema_metadata_manager,
             max_parallelism,
@@ -754,7 +754,7 @@ impl CompactionScheduler {
     async fn on_compaction_finished(
         &mut self,
         region_id: RegionId,
-        manifest_ctx: &ManifestContextRef,
+        region_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
         made_progress: bool,
     ) -> CompactionTransition {
@@ -764,7 +764,7 @@ impl CompactionScheduler {
 
         if self.handle_pending_compaction_request(
             region_id,
-            manifest_ctx,
+            region_ctx,
             schema_metadata_manager.clone(),
         ) {
             return CompactionTransition::NoAction;
@@ -782,7 +782,7 @@ impl CompactionScheduler {
         // here; the next flush trigger resumes.
         let should_continue = status.active.reset_automatic_followup() || made_progress;
         if should_continue
-            && self.schedule_automatic_followup(region_id, manifest_ctx, schema_metadata_manager)
+            && self.schedule_automatic_followup(region_id, region_ctx, schema_metadata_manager)
         {
             return CompactionTransition::AutomaticFollowupScheduled;
         }
@@ -795,7 +795,7 @@ impl CompactionScheduler {
     fn schedule_automatic_followup(
         &mut self,
         region_id: RegionId,
-        manifest_ctx: &ManifestContextRef,
+        region_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
     ) -> bool {
         if self.disable_compaction {
@@ -804,7 +804,7 @@ impl CompactionScheduler {
         let Some(status) = self.region_status.get_mut(&region_id) else {
             return false;
         };
-        let awaits_leader_lease = manifest_ctx.awaits_leader_lease();
+        let awaits_leader_lease = region_ctx.awaits_leader_lease();
         if awaits_leader_lease {
             info!("Region {region_id} awaits its Leader lease, starting no follow-up compaction");
         }
@@ -816,7 +816,7 @@ impl CompactionScheduler {
             self.request_sender.clone(),
             self.engine_config.clone(),
             self.cache_manager.clone(),
-            manifest_ctx,
+            region_ctx,
             self.listener.clone(),
             schema_metadata_manager,
             self.engine_config.max_background_compactions,
@@ -903,7 +903,7 @@ impl CompactionScheduler {
     fn finish_cancelled_compaction(
         &mut self,
         region_id: RegionId,
-        manifest: &ManifestContextRef,
+        manifest: &RegionContextRef,
         schemas: SchemaMetadataManagerRef,
     ) -> CompactionTransition {
         if let Some(status) = self.region_status.get_mut(&region_id)

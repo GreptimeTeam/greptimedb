@@ -44,9 +44,25 @@ pub trait TableMutationHandler: Send + Sync {
     /// Delete rows from the table.
     async fn delete(&self, request: DeleteRequest, ctx: QueryContextRef) -> Result<AffectedRows>;
 
+    /// Queues local file preloads for the table leaders.
+    async fn warmup_table(
+        &self,
+        table_name: TableName,
+        range: Option<common_time::range::TimestampRange>,
+        ctx: QueryContextRef,
+    ) -> Result<AffectedRows>;
+
     /// Trigger a flush task for table.
     async fn flush(&self, request: FlushTableRequest, ctx: QueryContextRef)
     -> Result<AffectedRows>;
+
+    /// Invalidates the selected caches on one datanode or all datanodes.
+    async fn clear_cache(
+        &self,
+        node_id: Option<u64>,
+        target: store_api::cache_inspect::CacheTarget,
+        ctx: QueryContextRef,
+    ) -> Result<AffectedRows>;
 
     /// Trigger a compaction task for table.
     async fn compact(

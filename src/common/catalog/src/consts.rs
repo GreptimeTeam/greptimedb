@@ -31,6 +31,9 @@ pub const MIN_USER_FLOW_ID: u32 = 1024;
 /// Reserves [0,MIN_USER_TABLE_ID) for internal usage.
 /// User defined table id starts from this value.
 pub const MIN_USER_TABLE_ID: u32 = 1024;
+/// The maximum table id that can be allocated to a user table.
+/// The table id sequence stops before `MAX_USER_TABLE_ID + 1`.
+pub const MAX_USER_TABLE_ID: u32 = u32::MAX;
 /// the max system table id
 pub const MAX_SYS_TABLE_ID: u32 = MIN_USER_TABLE_ID - 1;
 /// system_catalog table id
@@ -138,6 +141,11 @@ pub const INFORMATION_SCHEMA_COMPACTION_TASKS_TABLE_ID: u32 = 50;
 /// Id for information_schema.compaction_progress.
 pub const INFORMATION_SCHEMA_COMPACTION_PROGRESS_TABLE_ID: u32 = 51;
 
+/// Local cache budgets and occupancy.
+pub const INFORMATION_SCHEMA_NODE_CACHES_TABLE_ID: u32 = 52;
+/// Local residency of visible SSTs.
+pub const INFORMATION_SCHEMA_SSTS_CACHE_TABLE_ID: u32 = 53;
+
 // ----- End of information_schema tables -----
 
 // Computed system tables under `greptime_private` (same virtual-table id space
@@ -233,6 +241,9 @@ pub const SPAN_KIND_SERVER: &str = "SPAN_KIND_SERVER";
 pub const SPAN_STATUS_ERROR: &str = "STATUS_CODE_ERROR";
 pub const TRACE_TABLE_NAME: &str = "opentelemetry_traces";
 pub const TRACE_TABLE_NAME_SESSION_KEY: &str = "trace_table_name";
+pub const TABLE_DATA_MODEL: &str = "table_data_model";
+/// Retained table metadata; OTLP metrics always use Prometheus-compatible conversion.
+pub const OTLP_METRIC_COMPAT_KEY: &str = "otlp_metric_compat";
 pub const METRICS_EXEMPLAR_TABLE_SUFFIX: &str = "_metrics_exemplar";
 pub const METRICS_NATIVE_HISTOGRAM_TABLE_SUFFIX: &str = "_metrics_native_histogram";
 

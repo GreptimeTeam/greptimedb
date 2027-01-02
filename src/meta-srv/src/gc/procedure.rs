@@ -454,8 +454,9 @@ impl BatchGcProcedure {
 
         let repart_mgr = self.table_metadata_manager.table_repart_manager();
 
-        // Regions whose extension sidecar cleanup failed and need retry. Keep
-        // their tombstone so the next GC cycle can replay the cleanup.
+        // Regions that need a retry in the next GC cycle (for example a failed
+        // extension sidecar cleanup, or dropped-region objects deferred by their
+        // age check). Keep their tombstone so the next cycle can finish them.
         let need_retry: HashSet<RegionId> = self
             .data
             .gc_report
@@ -514,8 +515,8 @@ impl BatchGcProcedure {
                     set.extend(dst_regions.iter().copied());
                     new_value.src_to_dst.insert(src_region, set);
                 } else if has_tmp_ref || need_retry.contains(&src_region) {
-                    // Keep the tombstone: tmp refs or pending extension cleanup
-                    // still need a future GC pass.
+                    // Keep the tombstone: tmp refs or a pending GC retry still
+                    // need a future GC pass.
                     new_value.src_to_dst.insert(src_region, BTreeSet::new());
                 } else {
                     new_value.src_to_dst.remove(&src_region);
@@ -548,8 +549,9 @@ impl BatchGcProcedure {
 
         // A table whose route cannot be read fails the whole batch: an incomplete route
         // set must not be turned into a successful acquisition, because GC of dropped source
-        // regions deletes unreferenced files without any age threshold and therefore relies on
-        // a complete cross-region reference list.
+        // regions reclaims unreferenced objects as unknown files once they pass the
+        // unknown-file lingering threshold and therefore relies on a complete cross-region
+        // reference list.
         let table_routes = self.load_physical_table_routes(&table_ids).await?;
 
         let mut related_regions: HashMap<RegionId, HashSet<RegionId>> = HashMap::new();
@@ -1240,6 +1242,53 @@ mod tests {
         let report = procedure.data.gc_report.unwrap();
         assert_eq!(report.deleted_files[&region_id], Vec::<FileId>::new());
         assert!(!report.processed_regions.contains(&region_id));
+        assert!(report.need_retry_regions.contains(&region_id));
+    }
+
+    #[tokio::test]
+    async fn test_update_repartition_keeps_tombstone_and_reports_deleted_files_on_retry() {
+        let region_id = RegionId::new(1024, 1);
+        let dst_region = RegionId::new(1024, 2);
+        let file_id = FileId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let kv_backend: KvBackendRef = Arc::new(MemoryKvBackend::new());
+        let table_metadata_manager = TableMetadataManager::new(kv_backend.clone());
+        let repart_mgr = table_metadata_manager.table_repart_manager();
+        let mut initial = TableRepartValue::new();
+        initial.update_mappings(region_id, &[dst_region]);
+        let current = repart_mgr
+            .get_with_raw_bytes(region_id.table_id())
+            .await
+            .unwrap();
+        repart_mgr
+            .upsert_value(region_id.table_id(), current, &initial)
+            .await
+            .unwrap();
+
+        let mut procedure = batch_gc_procedure_with_kv(kv_backend.clone(), vec![region_id]);
+        procedure.data.gc_report = Some(GcReport {
+            deleted_files: HashMap::from([(region_id, vec![file_id])]),
+            need_retry_regions: HashSet::from([region_id]),
+            ..Default::default()
+        });
+        let ctx = ProcedureContext {
+            procedure_id: common_procedure::ProcedureId::random(),
+            provider: Arc::new(MockContextProvider::default()),
+            event_context: None,
+        };
+
+        procedure.cleanup_region_repartition(&ctx).await.unwrap();
+
+        let repart_after = repart_mgr.get(region_id.table_id()).await.unwrap().unwrap();
+        assert_eq!(
+            repart_after.src_to_dst.get(&region_id),
+            Some(&BTreeSet::new()),
+            "a retrying dropped region must keep its tombstone"
+        );
+        let status = procedure.done_with_gc_report().unwrap();
+        let report = status
+            .downcast_output_ref::<GcReport>()
+            .expect("done status must carry the GC report");
+        assert_eq!(report.deleted_files[&region_id], vec![file_id]);
         assert!(report.need_retry_regions.contains(&region_id));
     }
 

@@ -34,6 +34,7 @@ use crate::error::{OpenDalSnafu, Result};
 use crate::region::{MitoRegionRef, RegionAction, RegionMapRef};
 use crate::request::OptionOutputTx;
 use crate::sst::index::intermediate::IntermediateManager;
+use crate::wal::WalRelease;
 use crate::worker::{DROPPING_MARKER_FILE, RegionWorkerLoop};
 
 const GC_TASK_INTERVAL_SEC: u64 = 5 * 60; // 5 minutes
@@ -70,7 +71,7 @@ where
 
         info!("Try to drop region: {}, worker: {}", region_id, self.id);
 
-        let dropping = region.begin_drop()?;
+        let dropping = region.state_control().begin_drop()?;
         // Writes dropping marker
         // We rarely drop a region so we still operate in the worker loop.
         let region_dir = region.access_layer.build_region_dir(region_id);
@@ -89,7 +90,7 @@ where
                 // Returns to the state the drop started from, so a retry can drop it again and a
                 // failed drop inside a staging session keeps the session. The marker file may
                 // have been written.
-                region.finish_operation(dropping);
+                region.state_control().finish_operation(dropping);
             })?;
 
         region.stop().await;
@@ -124,7 +125,7 @@ where
             .wal
             .obsolete(
                 region_id,
-                region.version_control.current().last_entry_id,
+                WalRelease::discarding_tails(region.version_control.current().last_entry_id),
                 &region.provider,
             )
             .await
@@ -151,7 +152,7 @@ where
         // prepare a payload for the background GC task to fire the terminal
         // `on_region_files_removed`. When no hook is registered this allocates
         // nothing — no metadata snapshot is taken and no payload is built.
-        let hook_payload = match region.manifest_ctx.hook() {
+        let hook_payload = match region.region_ctx.hook() {
             Some(hook) => {
                 let region_metadata = region.metadata();
                 hook.on_region_dropped(region_id, &region_metadata).await;

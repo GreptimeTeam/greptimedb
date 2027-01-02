@@ -672,7 +672,7 @@ async fn assert_compacted_state(
     source_files: &[FileMeta],
 ) {
     let region = engine.get_region(region_id).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(manifest.files.len(), 1);
     for source in source_files {
         assert!(!manifest.files.contains_key(&source.file_id));
@@ -964,7 +964,7 @@ async fn test_index_build_uses_physical_file_region_and_logical_manifest_region(
         engine
             .get_region(target_region_id)
             .unwrap()
-            .manifest_ctx
+            .region_ctx
             .manifest()
             .await
             .files
@@ -1392,7 +1392,7 @@ async fn test_consecutive_schema_changes_publish_latest_index_generation() {
         version.metadata
     );
     assert_eq!(
-        region.manifest_ctx.manifest().await.metadata.schema_version,
+        region.region_ctx.manifest().await.metadata.schema_version,
         version.metadata.schema_version
     );
     let scanner = engine
@@ -3858,7 +3858,7 @@ async fn install_series_partition(
         partition_expr: Some(rule.as_json_str().unwrap()),
     });
     region
-        .manifest_ctx
+        .region_ctx
         .update_committed(
             LeaderState::NORMAL,
             RegionMetaActionList::with_action(change),
@@ -3867,7 +3867,7 @@ async fn install_series_partition(
         .unwrap();
     region
         .version_control
-        .alter_metadata(region.manifest_ctx.manifest().await.metadata.clone());
+        .alter_metadata(region.region_ctx.manifest().await.metadata.clone());
 }
 
 #[tokio::test]
@@ -4970,8 +4970,8 @@ async fn test_worker_serves_regions_while_downgrade_waits_for_checkpoint() {
 
     let region = engine.get_region(region_id).unwrap();
     let wait_started = region
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .read()
         .await
         .checkpointer()
@@ -5350,14 +5350,14 @@ async fn test_index_publication_during_region_change(#[case] alters: usize) {
         gate.wait_entered(1).await;
         let region = engine.get_region(id).unwrap();
         let source = *region
-            .manifest_ctx
+            .region_ctx
             .manifest()
             .await
             .files
             .keys()
             .next()
             .unwrap();
-        let manager = &region.manifest_ctx.manifest_manager;
+        let manager = region.region_ctx.manifest_lock_for_test();
         let start_publication = || async {
             let guard = manager.read().await;
             gate.release(1);
@@ -5395,7 +5395,7 @@ async fn test_index_publication_during_region_change(#[case] alters: usize) {
             result.unwrap();
         }
         gate.wait_finished(1).await;
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         let indexed = manifest.files[&source]
             .available_indexes
             .contains(&IndexType::InvertedIndex);

@@ -14,7 +14,7 @@
 
 pub mod v3;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -31,6 +31,7 @@ use common_query::{Output, OutputData};
 use common_recordbatch::util;
 use common_telemetry::{debug, error, tracing, warn};
 use headers::UserAgent;
+use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value as JsonValue;
 use servers_api::error::{
@@ -58,7 +59,7 @@ pub use servers_api::http::jaeger::{
 };
 
 const REF_TYPE_CHILD_OF: &str = "CHILD_OF";
-const SPAN_KIND_TIME_FMTS: [&str; 2] = ["%Y-%m-%d %H:%M:%S%.6f%z", "%Y-%m-%d %H:%M:%S%.9f%z"];
+const SPAN_EVENT_TIME_FMT: &str = "%Y-%m-%d %H:%M:%S%.f%z";
 
 const TRACE_NOT_FOUND_ERROR_CODE: i32 = 404;
 const TRACE_NOT_FOUND_ERROR_MSG: &str = "trace not found";
@@ -325,22 +326,13 @@ impl TryFrom<JaegerQueryParams> for QueryTraceParams {
         }
 
         if let Some(tags) = query_params.tags {
-            // Serialize the tags to a JSON map.
-            let mut tags_map: HashMap<String, JsonValue> =
+            let tags_map: HashMap<String, JsonValue> =
                 serde_json::from_str(&tags).map_err(|e| {
                     InvalidJaegerQuerySnafu {
                         reason: format!("parse tags '{}' failed: {}", tags, e),
                     }
                     .build()
                 })?;
-            for v in tags_map.values_mut() {
-                if let Some(number) = convert_string_to_number(v) {
-                    *v = number;
-                }
-                if let Some(boolean) = convert_string_to_boolean(v) {
-                    *v = boolean;
-                }
-            }
             internal_query_params.tags = Some(tags_map);
         }
 
@@ -730,8 +722,7 @@ fn traces_from_records(records: HttpRecordsOutput) -> Result<Vec<Trace>> {
     // maintain the mapping: trace_id -> (process_id -> service_name).
     let mut trace_id_to_processes: HashMap<String, HashMap<String, String>> = HashMap::new();
     // maintain the mapping: trace_id -> spans.
-    // use BTreeMap to retain order
-    let mut trace_id_to_spans: BTreeMap<String, Vec<Span>> = BTreeMap::new();
+    let mut trace_id_to_spans: IndexMap<String, Vec<Span>> = IndexMap::new();
     // maintain the mapping: (trace_id, service.name) -> resource.attributes.
     let mut service_to_resource_attributes: HashMap<(String, String), Vec<KeyValue>> =
         HashMap::new();
@@ -833,12 +824,11 @@ fn traces_from_records(records: HttpRecordsOutput) -> Result<Vec<Trace>> {
 
                                 let Some(t) =
                                     obj.get("time").and_then(|t| t.as_str()).and_then(|s| {
-                                        SPAN_KIND_TIME_FMTS
-                                            .iter()
-                                            .find_map(|fmt| {
-                                                chrono::DateTime::parse_from_str(s, fmt).ok()
+                                        chrono::DateTime::parse_from_str(s, SPAN_EVENT_TIME_FMT)
+                                            .ok()
+                                            .and_then(|dt| {
+                                                u64::try_from(dt.timestamp_micros()).ok()
                                             })
-                                            .map(|dt| dt.timestamp_micros() as u64)
                                     })
                                 else {
                                     continue;
@@ -1164,34 +1154,6 @@ fn normalize_status_code(status_code: &str) -> String {
         // It's unlikely to happen
         status_code.to_string()
     }
-}
-
-fn convert_string_to_number(input: &serde_json::Value) -> Option<serde_json::Value> {
-    if let Some(data) = input.as_str() {
-        if let Ok(number) = data.parse::<i64>() {
-            return Some(serde_json::Value::Number(serde_json::Number::from(number)));
-        }
-        if let Ok(number) = data.parse::<f64>()
-            && let Some(number) = serde_json::Number::from_f64(number)
-        {
-            return Some(serde_json::Value::Number(number));
-        }
-    }
-
-    None
-}
-
-fn convert_string_to_boolean(input: &serde_json::Value) -> Option<serde_json::Value> {
-    if let Some(data) = input.as_str() {
-        if data == "true" {
-            return Some(serde_json::Value::Bool(true));
-        }
-        if data == "false" {
-            return Some(serde_json::Value::Bool(false));
-        }
-    }
-
-    None
 }
 
 #[cfg(test)]
@@ -1624,6 +1586,64 @@ mod tests {
     }
 
     #[test]
+    fn test_span_event_timestamp_precision() {
+        let events = [
+            "2025-01-10 02:29:02+0000",
+            "2025-01-10 02:29:02.123+0000",
+            "2025-01-10 02:29:02.123456+0000",
+            "2025-01-10 02:29:02.123456789+0000",
+            "1969-12-31 23:59:59+0000",
+        ]
+        .map(|time| json!({"name": "event", "time": time}));
+        let records = HttpRecordsOutput {
+            schema: OutputSchema {
+                column_schemas: vec![ColumnSchema {
+                    name: SPAN_EVENTS_COLUMN.to_string(),
+                    data_type: "Json".to_string(),
+                }],
+            },
+            rows: vec![vec![json!(events)]],
+            total_rows: 1,
+            metrics: HashMap::new(),
+        };
+        let traces = traces_from_records(records).unwrap();
+        let logs = &traces[0].spans[0].logs;
+        assert_eq!(
+            logs.iter().map(|log| log.timestamp).collect::<Vec<_>>(),
+            [
+                1_736_476_142_000_000,
+                1_736_476_142_123_000,
+                1_736_476_142_123_456,
+                1_736_476_142_123_456
+            ]
+        );
+    }
+
+    #[test]
+    fn test_traces_preserve_first_seen_order() {
+        let records = HttpRecordsOutput {
+            schema: OutputSchema {
+                column_schemas: vec![ColumnSchema {
+                    name: TRACE_ID_COLUMN.to_string(),
+                    data_type: "String".to_string(),
+                }],
+            },
+            rows: vec![
+                vec![json!("ffff")],
+                vec![json!("0001")],
+                vec![json!("ffff")],
+            ],
+            total_rows: 3,
+            metrics: HashMap::new(),
+        };
+        let traces = traces_from_records(records).unwrap();
+        assert_eq!(traces.len(), 2);
+        assert_eq!(traces[0].trace_id, "ffff");
+        assert_eq!(traces[0].spans.len(), 2);
+        assert_eq!(traces[1].trace_id, "0001");
+    }
+
+    #[test]
     fn test_each_trace_gets_its_own_process_tags() {
         let column = |name: &str| ColumnSchema {
             name: name.to_string(),
@@ -1698,9 +1718,9 @@ mod tests {
                     max_duration: Some(100000000),
                     limit: Some(10),
                     tags: Some(HashMap::from([
-                        ("http.status_code".to_string(), JsonValue::Number(Number::from(200))),
-                        ("latency".to_string(), JsonValue::Number(Number::from_f64(11.234).unwrap())),
-                        ("error".to_string(), JsonValue::Bool(false)),
+                        ("http.status_code".to_string(), json!("200")),
+                        ("latency".to_string(), json!("11.234")),
+                        ("error".to_string(), json!("false")),
                         ("http.method".to_string(), JsonValue::String("GET".to_string())),
                         ("http.path".to_string(), JsonValue::String("/api/v1/users".to_string())),
                     ])),
@@ -1784,44 +1804,6 @@ mod tests {
 
         for (input, expected) in tests {
             let result = normalize_span_kind(&input);
-            assert_eq!(result, expected);
-        }
-    }
-
-    #[test]
-    fn test_convert_string_to_number() {
-        let tests = vec![
-            (
-                JsonValue::String("123".to_string()),
-                Some(JsonValue::Number(Number::from(123))),
-            ),
-            (
-                JsonValue::String("123.456".to_string()),
-                Some(JsonValue::Number(Number::from_f64(123.456).unwrap())),
-            ),
-        ];
-
-        for (input, expected) in tests {
-            let result = convert_string_to_number(&input);
-            assert_eq!(result, expected);
-        }
-    }
-
-    #[test]
-    fn test_convert_string_to_boolean() {
-        let tests = vec![
-            (
-                JsonValue::String("true".to_string()),
-                Some(JsonValue::Bool(true)),
-            ),
-            (
-                JsonValue::String("false".to_string()),
-                Some(JsonValue::Bool(false)),
-            ),
-        ];
-
-        for (input, expected) in tests {
-            let result = convert_string_to_boolean(&input);
             assert_eq!(result, expected);
         }
     }

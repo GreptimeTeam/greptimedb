@@ -441,7 +441,7 @@ fn interleave_bytes<const SHIFT: u32, const MASK: u64>(left: u64, right: u64) ->
 }
 
 /// Rows of one independently decodable run of a decimal block.
-const DECIMAL_RUN: usize = 256;
+pub(crate) const DECIMAL_RUN: usize = 256;
 /// First value, smallest delta and bit width.
 const DECIMAL_RUN_HEADER: usize = 17;
 /// A block with a constant delta: the exponent and one header.
@@ -660,12 +660,13 @@ fn append_decimals(
     Ok(())
 }
 
-/// Decodes a contiguous range of a decimal block, reading only the runs it touches.
+/// Decodes a contiguous range of a decimal block, reading only the runs it touches, and
+/// returns the number of rows whose values were reconstructed.
 pub(crate) fn decode_decimal_float(
     bytes: &[u8],
     rows: usize,
     selected: Range<usize>,
-) -> Result<Vec<f64>> {
+) -> Result<(Vec<f64>, usize)> {
     require(
         (1..=MAX_ROWS).contains(&rows),
         "invalid decimal samples float count",
@@ -686,14 +687,16 @@ pub(crate) fn decode_decimal_float(
             "invalid linear samples float",
         )?;
         cursor.end()?;
+        let decoded_rows = selected.len();
         values.extend(selected.map(|row| (first + step * row as i64) as f64 / scale));
-        return Ok(values);
+        return Ok((values, decoded_rows));
     }
     let shift = decimal_shift(&mut cursor)?;
     let mut headers = Cursor::new(cursor.take(rows.div_ceil(DECIMAL_RUN) * DECIMAL_RUN_HEADER)?);
     // Zero bytes behind the longest run keep the eight-byte reads of its last deltas in bounds.
     let mut packed = [0u8; DECIMAL_RUN * MAX_DELTA_BITS / 8 + 8];
     let mut run = [0i64; DECIMAL_RUN];
+    let mut decoded_rows = 0usize;
     for start in (0..rows).step_by(DECIMAL_RUN) {
         let end = rows.min(start + DECIMAL_RUN);
         let (mut value, min, bits) = decimal_header(&mut headers)?;
@@ -709,6 +712,7 @@ pub(crate) fn decode_decimal_float(
             value = value.wrapping_add(delta << shift);
             *slot = value;
         }
+        decoded_rows += end - start;
         append_decimals(
             &run[..end - start],
             selected.start.max(start) - start..selected.end.min(end) - start,
@@ -717,7 +721,7 @@ pub(crate) fn decode_decimal_float(
         )?;
     }
     cursor.end()?;
-    Ok(values)
+    Ok((values, decoded_rows))
 }
 
 /// Decodes a contiguous range of a block of decimal delta planes.

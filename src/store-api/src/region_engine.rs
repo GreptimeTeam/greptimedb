@@ -951,6 +951,21 @@ pub enum ScanSplit {
     TermRows(TermRowsSplit),
 }
 
+/// Partial row counts keyed by string value. A missing key represents the SQL null group.
+pub type DictionaryCounts = Vec<(Option<String>, i64)>;
+
+/// Each item covers a disjoint set of source rows. The final aggregate adds the counts.
+pub enum DictionaryCountBatch {
+    /// Unmodified projected rows when a storage unit cannot be counted directly.
+    Rows(common_recordbatch::DfRecordBatch),
+    /// Local dictionary positions have already been resolved to strings.
+    Counts(DictionaryCounts),
+}
+
+/// Output of a scan counting a single string path.
+pub type DictionaryCountStream =
+    futures::stream::BoxStream<'static, Result<DictionaryCountBatch, BoxedError>>;
+
 /// A scanner that provides a way to scan the region concurrently.
 ///
 /// The scanner splits the region into partitions so that each partition can be scanned concurrently.
@@ -1002,6 +1017,18 @@ pub trait RegionScanner: Debug + DisplayAs + Send + Sync {
         metrics_set: &ExecutionPlanMetricsSet,
         partition: usize,
     ) -> Result<SendableRecordBatchStream, BoxedError>;
+
+    /// Optionally count a projected string leaf by value, including the null group.
+    /// The path starts with the root column. Declining must not consume the scan.
+    fn scan_dictionary_counts(
+        &self,
+        _path: Arc<[String]>,
+        _explain_verbose: bool,
+        _metrics: &ExecutionPlanMetricsSet,
+        _partition: usize,
+    ) -> Option<DictionaryCountStream> {
+        None
+    }
 
     /// Checks whether this scanner can provide a raw-series scan for the given labels.
     ///
@@ -1919,9 +1946,8 @@ pub struct RemapManifestsResponse {
     /// central region's staging blob storage, and should be passed to
     /// [`ApplyStagingManifestRequest`](RegionRequest::ApplyStagingManifest) to finalize the repartition.
     ///
-    /// With a split phase, each path is relative to the staging blob storage of its new region. Do
-    /// not import these manifests with `ApplyStagingManifestRequest`: it would end the staging of
-    /// the new region and drop the committed sequence.
+    /// With a split phase, each path is relative to the staging blob storage of its new region, which
+    /// has to be the target of a private split to import it.
     pub manifest_paths: HashMap<RegionId, String>,
 }
 

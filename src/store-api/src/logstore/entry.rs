@@ -22,7 +22,7 @@ use crate::storage::RegionId;
 /// Different log store implementations may interpret the id to different meanings.
 pub type Id = u64;
 
-/// The [Entry::Naive] is used in RaftEngineLogStore and KafkaLogStore.
+/// The [Entry::Naive] is used in RaftEngineLogStore, KafkaLogStore and ObjectStoreLogStore.
 ///
 /// The [Entry::MultiplePart] contains multiple parts of data that split from a large entry, is used in KafkaLogStore,
 #[derive(Debug, Clone, PartialEq, Eq)]

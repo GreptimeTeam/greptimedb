@@ -15,10 +15,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Once;
 use std::{env, fs, io};
-
-use cargo_manifest::Manifest;
-use git2::{ErrorCode, Repository, RepositoryOpenFlags, StatusOptions};
 
 const SHADOW_FILE_NAME: &str = "shadow.rs";
 
@@ -57,14 +55,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let product_name = load_product_name();
     println!("cargo:rustc-env=GREPTIME_PRODUCT_NAME={product_name}");
 
-    let repository = open_repository(&workspace_root);
+    let has_git_repo = workspace_root.join(".git").exists();
 
-    if refresh {
-        emit_workspace_watch_list(&workspace_root, repository.as_ref())?;
-        emit_git_watch_list(repository.as_ref());
+    if refresh && has_git_repo {
+        emit_workspace_watch_list(&workspace_root);
+        emit_git_watch_list(&workspace_root);
     }
 
-    let version_state = VersionState::collect(repository.as_ref());
+    let version_state = VersionState::collect(&workspace_root, has_git_repo);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let shadow_file = out_dir.join(SHADOW_FILE_NAME);
@@ -84,66 +82,508 @@ struct VersionState {
 }
 
 impl VersionState {
-    fn collect(repository: Option<&Repository>) -> Self {
+    fn collect(workspace_root: &Path, has_git_repo: bool) -> Self {
         Self {
-            branch: git_branch(repository),
-            commit_hash: git_commit_hash(repository),
-            short_commit: git_short_commit(repository),
-            git_clean: git_clean(repository),
+            branch: if has_git_repo {
+                git_branch(workspace_root)
+            } else {
+                String::new()
+            },
+            commit_hash: if has_git_repo {
+                git_commit_hash(workspace_root)
+            } else {
+                String::new()
+            },
+            short_commit: if has_git_repo {
+                git_short_commit(workspace_root)
+            } else {
+                String::new()
+            },
+            git_clean: has_git_repo && git_clean(workspace_root),
             rust_version: rustc_version(),
             build_target: env::var("TARGET").unwrap_or_default(),
         }
     }
 }
 
-fn load_product_version(workspace_root: &Path) -> String {
-    let manifest =
-        Manifest::from_path(workspace_root.join("Cargo.toml")).expect("Failed to parse Cargo.toml");
+const PRODUCT_VERSION_PATH: [&str; 4] = ["workspace", "metadata", "greptime", "product_version"];
 
-    manifest
-        .workspace
-        .as_ref()
-        .and_then(|w| {
-            w.metadata.as_ref().and_then(|m| {
-                m.get("greptime")
-                    .and_then(|g| g.get("product_version").and_then(|v| v.as_str()))
-            })
-        })
-        .map(str::to_string)
-        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap())
+#[derive(Debug, PartialEq, Eq)]
+struct ProductVersionLookup {
+    version: Option<String>,
+    saw_greptime_metadata: bool,
+}
+
+/// Reads `[workspace.metadata.greptime] product_version = "..."` from the root `Cargo.toml`
+/// without pulling TOML parser crates into build-dependencies.
+fn load_product_version(workspace_root: &Path) -> String {
+    let manifest_path = workspace_root.join("Cargo.toml");
+    let content = fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|err| panic!("Failed to read {}: {err}", manifest_path.display()));
+
+    let lookup = parse_product_version(&content);
+    if let Some(version) = lookup.version {
+        return version;
+    }
+    if lookup.saw_greptime_metadata {
+        cargo_warning(format!(
+            "{} defines workspace.metadata.greptime but no valid string product_version was parsed; falling back to CARGO_PKG_VERSION.",
+            manifest_path.display()
+        ));
+    }
+    env::var("CARGO_PKG_VERSION").unwrap()
+}
+
+fn parse_product_version(content: &str) -> ProductVersionLookup {
+    let mut scanner = TomlScanner::new(content);
+    let mut current_table: Vec<String> = Vec::new();
+    let mut result = ProductVersionLookup {
+        version: None,
+        saw_greptime_metadata: false,
+    };
+
+    while !scanner.is_eof() {
+        scanner.skip_ws_and_comments();
+        if scanner.is_eof() {
+            break;
+        }
+        let start_pos = scanner.pos;
+        if scanner.peek() == Some(b'[') {
+            if let Some(table) = scanner.parse_table_header() {
+                if table.len() == 3 && is_path_prefix(&table) {
+                    result.saw_greptime_metadata = true;
+                }
+                current_table = table;
+            } else {
+                scanner.skip_to_eol();
+            }
+            continue;
+        }
+
+        if let Some(key) = scanner.parse_dotted_key() {
+            scanner.skip_inline_ws();
+            if scanner.consume_byte(b'=') {
+                scanner.skip_inline_ws();
+                let mut full_path = current_table.clone();
+                full_path.extend(key);
+                scanner.visit_value(&full_path, &mut result);
+                continue;
+            }
+        }
+        if scanner.pos == start_pos {
+            scanner.skip_to_eol();
+        }
+    }
+
+    result
+}
+
+fn is_path_prefix(path: &[String]) -> bool {
+    path.len() <= PRODUCT_VERSION_PATH.len()
+        && path
+            .iter()
+            .zip(PRODUCT_VERSION_PATH)
+            .all(|(segment, expected)| segment == expected)
+}
+
+struct TomlScanner<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> TomlScanner<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.src.len()
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.pos).copied()
+    }
+
+    fn starts_with(&self, prefix: &str) -> bool {
+        self.rest().starts_with(prefix)
+    }
+
+    fn consume_byte(&mut self, expected: u8) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_inline_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_to_eol(&mut self) {
+        while let Some(b) = self.peek() {
+            self.pos += 1;
+            if b == b'\n' {
+                break;
+            }
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                self.pos += 1;
+            }
+            if self.peek() == Some(b'#') {
+                self.skip_to_eol();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_table_header(&mut self) -> Option<Vec<String>> {
+        let is_array = self.starts_with("[[");
+        self.pos += if is_array { 2 } else { 1 };
+        self.skip_inline_ws();
+        let path = self.parse_dotted_key()?;
+        self.skip_inline_ws();
+        if is_array {
+            if !self.starts_with("]]") {
+                return None;
+            }
+            self.pos += 2;
+        } else if !self.consume_byte(b']') {
+            return None;
+        }
+        Some(path)
+    }
+
+    fn parse_dotted_key(&mut self) -> Option<Vec<String>> {
+        let mut segments = vec![self.parse_key_segment()?];
+        loop {
+            self.skip_inline_ws();
+            if !self.consume_byte(b'.') {
+                break;
+            }
+            self.skip_inline_ws();
+            segments.push(self.parse_key_segment()?);
+        }
+        Some(segments)
+    }
+
+    fn parse_key_segment(&mut self) -> Option<String> {
+        match self.peek()? {
+            b'"' => self.parse_basic_string(),
+            b'\'' => self.parse_literal_string(),
+            _ => {
+                let start = self.pos;
+                while let Some(b) = self.peek() {
+                    if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                (self.pos > start).then(|| self.src[start..self.pos].to_string())
+            }
+        }
+    }
+
+    fn visit_value(&mut self, full_path: &[String], result: &mut ProductVersionLookup) {
+        if full_path.len() >= 3 && is_path_prefix(&full_path[..3]) {
+            result.saw_greptime_metadata = true;
+        }
+        if full_path == PRODUCT_VERSION_PATH {
+            if let Some(value) = self.parse_string() {
+                result.version = Some(value);
+            } else {
+                self.skip_value();
+            }
+            return;
+        }
+        if full_path.len() < PRODUCT_VERSION_PATH.len()
+            && is_path_prefix(full_path)
+            && self.peek() == Some(b'{')
+        {
+            self.parse_inline_table(full_path, result);
+            return;
+        }
+        self.skip_value();
+    }
+
+    fn parse_inline_table(&mut self, prefix: &[String], result: &mut ProductVersionLookup) {
+        if !self.consume_byte(b'{') {
+            return;
+        }
+        loop {
+            self.skip_inline_ws();
+            if self.is_eof() || self.consume_byte(b'}') {
+                break;
+            }
+            let start_pos = self.pos;
+            if let Some(key) = self.parse_dotted_key() {
+                self.skip_inline_ws();
+                if self.consume_byte(b'=') {
+                    self.skip_inline_ws();
+                    let mut full_path = prefix.to_vec();
+                    full_path.extend(key);
+                    self.visit_value(&full_path, result);
+                }
+            }
+            self.skip_inline_ws();
+            if self.consume_byte(b',') {
+                continue;
+            }
+            if self.consume_byte(b'}') || self.pos == start_pos {
+                break;
+            }
+        }
+    }
+
+    fn skip_value(&mut self) {
+        match self.peek() {
+            Some(b'"' | b'\'') => {
+                let _ = self.parse_string();
+            }
+            Some(b'[') => self.skip_array(),
+            Some(b'{') => self.skip_inline_table(),
+            _ => {
+                while let Some(b) = self.peek() {
+                    if matches!(b, b'\n' | b'\r' | b'#' | b',' | b']' | b'}') {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
+    fn skip_array(&mut self) {
+        self.pos += 1;
+        loop {
+            self.skip_ws_and_comments();
+            if self.is_eof() || self.consume_byte(b']') {
+                break;
+            }
+            let start_pos = self.pos;
+            self.skip_value();
+            self.skip_ws_and_comments();
+            let _ = self.consume_byte(b',');
+            if self.pos == start_pos {
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn skip_inline_table(&mut self) {
+        self.pos += 1;
+        loop {
+            self.skip_inline_ws();
+            if self.is_eof() || self.consume_byte(b'}') {
+                break;
+            }
+            let start_pos = self.pos;
+            if self.parse_dotted_key().is_some() {
+                self.skip_inline_ws();
+                if self.consume_byte(b'=') {
+                    self.skip_inline_ws();
+                    self.skip_value();
+                }
+            }
+            self.skip_inline_ws();
+            if self.consume_byte(b',') {
+                continue;
+            }
+            if self.consume_byte(b'}') || self.pos == start_pos {
+                break;
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.starts_with("\"\"\"") {
+            self.parse_multiline_basic_string()
+        } else if self.starts_with("'''") {
+            self.parse_multiline_literal_string()
+        } else if self.peek() == Some(b'"') {
+            self.parse_basic_string()
+        } else if self.peek() == Some(b'\'') {
+            self.parse_literal_string()
+        } else {
+            None
+        }
+    }
+
+    fn parse_basic_string(&mut self) -> Option<String> {
+        if !self.consume_byte(b'"') {
+            return None;
+        }
+        let mut out = String::new();
+        while let Some(ch) = self.next_char() {
+            match ch {
+                '"' => return Some(out),
+                '\\' => out.push(self.parse_escape()?),
+                '\n' | '\r' => return None,
+                other => out.push(other),
+            }
+        }
+        None
+    }
+
+    fn parse_literal_string(&mut self) -> Option<String> {
+        if !self.consume_byte(b'\'') {
+            return None;
+        }
+        let start = self.pos;
+        while let Some(ch) = self.next_char() {
+            match ch {
+                '\'' => return Some(self.src[start..self.pos - 1].to_string()),
+                '\n' | '\r' => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn parse_multiline_basic_string(&mut self) -> Option<String> {
+        if !self.starts_with("\"\"\"") {
+            return None;
+        }
+        self.pos += 3;
+        self.trim_leading_newline();
+        let mut out = String::new();
+        while !self.is_eof() {
+            if self.starts_with("\"\"\"") {
+                self.pos += 3;
+                // TOML allows one or two extra quotes immediately before closing delimiter.
+                while self.consume_byte(b'"') {
+                    out.push('"');
+                }
+                return Some(out);
+            }
+            match self.next_char()? {
+                '\\' => {
+                    if self.skip_line_ending_backslash() {
+                        continue;
+                    }
+                    out.push(self.parse_escape()?);
+                }
+                other => out.push(other),
+            }
+        }
+        None
+    }
+
+    fn parse_multiline_literal_string(&mut self) -> Option<String> {
+        if !self.starts_with("'''") {
+            return None;
+        }
+        self.pos += 3;
+        self.trim_leading_newline();
+        let start = self.pos;
+        while !self.is_eof() {
+            if self.starts_with("'''") {
+                let end = self.pos;
+                self.pos += 3;
+                let mut out = self.src[start..end].to_string();
+                while self.consume_byte(b'\'') {
+                    out.push('\'');
+                }
+                return Some(out);
+            }
+            self.next_char()?;
+        }
+        None
+    }
+
+    fn trim_leading_newline(&mut self) {
+        if self.starts_with("\r\n") {
+            self.pos += 2;
+        } else {
+            let _ = self.consume_byte(b'\n');
+        }
+    }
+
+    fn skip_line_ending_backslash(&mut self) -> bool {
+        let saved = self.pos;
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+        if matches!(self.peek(), Some(b'\r' | b'\n')) {
+            while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                self.pos += 1;
+            }
+            true
+        } else {
+            self.pos = saved;
+            false
+        }
+    }
+
+    fn parse_escape(&mut self) -> Option<char> {
+        match self.next_char()? {
+            'b' => Some('\u{0008}'),
+            't' => Some('\t'),
+            'n' => Some('\n'),
+            'f' => Some('\u{000C}'),
+            'r' => Some('\r'),
+            '"' => Some('"'),
+            '\\' => Some('\\'),
+            'u' => self.parse_unicode_escape(4),
+            'U' => self.parse_unicode_escape(8),
+            _ => None,
+        }
+    }
+
+    fn parse_unicode_escape(&mut self, digits: usize) -> Option<char> {
+        let hex = self.rest().get(..digits)?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        self.pos += digits;
+        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.rest().chars().next()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
 }
 
 fn load_product_name() -> String {
     env::var("GREPTIME_PRODUCT_NAME").unwrap_or_else(|_| "GreptimeDB".to_string())
 }
 
-fn emit_workspace_watch_list(
-    workspace_root: &Path,
-    repository: Option<&Repository>,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn emit_workspace_watch_list(workspace_root: &Path) {
     let mut watch_roots = BTreeSet::new();
 
-    if let Some(paths) = git_tracked_files(workspace_root, repository) {
+    if let Some(paths) = git_tracked_files(workspace_root) {
         watch_roots.extend(tracked_watch_roots(workspace_root, &paths));
     }
 
-    if let Some(paths) = git_status_paths(workspace_root, repository) {
+    if let Some(paths) = git_status_paths(workspace_root) {
         watch_roots.extend(tracked_watch_roots(workspace_root, &paths));
     }
 
     for path in watch_roots {
         println!("cargo:rerun-if-changed={}", path.display());
     }
-
-    Ok(())
 }
 
-fn tracked_watch_roots(workspace_root: &Path, tracked_files: &[PathBuf]) -> BTreeSet<PathBuf> {
-    tracked_files
+fn tracked_watch_roots(workspace_root: &Path, relative_paths: &[String]) -> BTreeSet<PathBuf> {
+    relative_paths
         .iter()
-        .filter_map(|path| path.strip_prefix(workspace_root).ok())
         .filter_map(|relative| {
-            relative
+            Path::new(relative)
                 .components()
                 .next()
                 .map(|first| workspace_root.join(first))
@@ -151,77 +591,61 @@ fn tracked_watch_roots(workspace_root: &Path, tracked_files: &[PathBuf]) -> BTre
         .collect()
 }
 
-fn git_tracked_files(
-    workspace_root: &Path,
-    repository: Option<&Repository>,
-) -> Option<Vec<PathBuf>> {
-    let repository = repository?;
-    let index = match repository.index() {
-        Ok(index) => index,
-        Err(err) => {
-            cargo_warning(format!(
-                "Failed to read git index for build watch list: {err}. Git-derived build info may become stale."
-            ));
-            return None;
-        }
-    };
-
+fn git_tracked_files(workspace_root: &Path) -> Option<Vec<String>> {
+    let bytes = git_stdout_bytes(workspace_root, &["ls-files", "-z"])?;
     Some(
-        index
-            .iter()
-            .filter_map(|entry| {
-                std::str::from_utf8(entry.path.as_ref())
-                    .ok()
-                    .map(|path| workspace_root.join(path))
-            })
+        bytes
+            .split(|&b| b == 0)
+            .filter(|entry| !entry.is_empty())
+            .filter_map(|entry| std::str::from_utf8(entry).ok().map(str::to_string))
             .collect(),
     )
 }
 
-fn git_status_paths(
-    workspace_root: &Path,
-    repository: Option<&Repository>,
-) -> Option<Vec<PathBuf>> {
-    let repository = repository?;
-    let mut options = status_options();
-
-    match repository.statuses(Some(&mut options)) {
-        Ok(statuses) => Some(
-            statuses
-                .iter()
-                .filter_map(|entry| entry.path().map(|path| workspace_root.join(path)))
-                .collect(),
-        ),
-        Err(err) => {
-            cargo_warning(format!(
-                "Failed to read git status for build watch list: {err}. Git-derived build info may become stale."
-            ));
-            None
+fn git_status_paths(workspace_root: &Path) -> Option<Vec<String>> {
+    let bytes = git_stdout_bytes(
+        workspace_root,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )?;
+    let mut paths = Vec::new();
+    let mut iter = bytes.split(|&b| b == 0);
+    while let Some(entry) = iter.next() {
+        if entry.len() <= 3 {
+            continue;
+        }
+        let status = &entry[..2];
+        if let Ok(path) = std::str::from_utf8(&entry[3..]) {
+            paths.push(path.to_string());
+        }
+        // Renames/copies emit an extra NUL-terminated original path entry.
+        if (status[0] == b'R' || status[0] == b'C' || status[1] == b'R' || status[1] == b'C')
+            && let Some(orig) = iter.next()
+            && let Ok(path) = std::str::from_utf8(orig)
+        {
+            paths.push(path.to_string());
         }
     }
+    Some(paths)
 }
 
-fn emit_git_watch_list(repository: Option<&Repository>) {
-    let Some(repository) = repository else {
+fn emit_git_watch_list(workspace_root: &Path) {
+    let Some(git_dir) = git_resolve_path(workspace_root, &["rev-parse", "--git-dir"]) else {
         return;
     };
-    let git_dir = repository.path();
+    let common_dir = git_resolve_path(workspace_root, &["rev-parse", "--git-common-dir"])
+        .unwrap_or_else(|| git_dir.clone());
 
     for path in [git_dir.join("HEAD"), git_dir.join("index")] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
 
     // Linked worktrees share branch references and packed refs.
-    let common_dir = repository.commondir();
     let packed_refs = common_dir.join("packed-refs");
     if packed_refs.exists() {
         println!("cargo:rerun-if-changed={}", packed_refs.display());
     }
 
-    if let Some(head_ref) = repository
-        .head()
-        .ok()
-        .and_then(|head| head.name().map(str::to_string))
+    if let Some(head_ref) = git_stdout(workspace_root, &["symbolic-ref", "--quiet", "HEAD"])
         .filter(|head_ref| head_ref.starts_with("refs/heads/"))
     {
         let path = common_dir.join(head_ref);
@@ -231,6 +655,16 @@ fn emit_git_watch_list(repository: Option<&Repository>) {
         } else if let Some(parent) = path.ancestors().find(|dir| dir.is_dir()) {
             println!("cargo:rerun-if-changed={}", parent.display());
         }
+    }
+}
+
+fn git_resolve_path(workspace_root: &Path, args: &[&str]) -> Option<PathBuf> {
+    let raw = git_stdout(workspace_root, args)?;
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        Some(workspace_root.join(path))
     }
 }
 
@@ -260,63 +694,86 @@ fn write_if_changed(path: &Path, content: String) -> io::Result<()> {
     fs::write(path, content)
 }
 
-fn open_repository(workspace_root: &Path) -> Option<Repository> {
-    match Repository::open_ext(
+fn git_branch(workspace_root: &Path) -> String {
+    git_stdout(
         workspace_root,
-        RepositoryOpenFlags::NO_SEARCH,
-        std::iter::empty::<&Path>(),
-    ) {
-        Ok(repository) => Some(repository),
-        Err(err) if err.code() == ErrorCode::NotFound => None,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+    )
+    .unwrap_or_default()
+}
+
+fn git_commit_hash(workspace_root: &Path) -> String {
+    git_stdout(workspace_root, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default()
+}
+
+fn git_short_commit(workspace_root: &Path) -> String {
+    git_stdout(
+        workspace_root,
+        &["rev-parse", "--short", "--verify", "HEAD"],
+    )
+    .unwrap_or_default()
+}
+
+fn git_clean(workspace_root: &Path) -> bool {
+    git_stdout_bytes(
+        workspace_root,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    )
+    .map(|output| output.is_empty())
+    .unwrap_or(false)
+}
+
+fn git_stdout(workspace_root: &Path, args: &[&str]) -> Option<String> {
+    let bytes = git_stdout_bytes(workspace_root, args)?;
+    String::from_utf8(bytes)
+        .ok()
+        .map(|stdout| stdout.trim().to_string())
+}
+
+static MISSING_GIT_WARNING: Once = Once::new();
+
+fn git_stdout_bytes(workspace_root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    match Command::new("git")
+        .arg("-C")
+        .arg(workspace_root)
+        .args(args)
+        .output()
+    {
+        Ok(output) if output.status.success() => Some(output.stdout),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let message = stderr
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            if !message.is_empty() {
+                cargo_warning(format!(
+                    "git {args:?} failed at {} ({}): {message}. Git-derived build info may be unavailable.",
+                    workspace_root.display(),
+                    output.status
+                ));
+            }
+            None
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            MISSING_GIT_WARNING.call_once(|| {
+                cargo_warning(format!(
+                    "git binary not found in PATH while {} contains .git. Git-derived build info will be unavailable.",
+                    workspace_root.display()
+                ));
+            });
+            None
+        }
         Err(err) => {
             cargo_warning(format!(
-                "Failed to open git repository at {}: {err}. Git-derived build info may be unavailable.",
+                "Failed to run git {args:?} at {}: {err}. Git-derived build info may be unavailable.",
                 workspace_root.display()
             ));
             None
         }
     }
-}
-
-fn git_branch(repository: Option<&Repository>) -> String {
-    repository
-        .and_then(|repo| repo.head().ok())
-        .filter(|head| head.is_branch())
-        .and_then(|head| head.shorthand().map(str::to_string))
-        .unwrap_or_default()
-}
-
-fn git_commit_hash(repository: Option<&Repository>) -> String {
-    repository
-        .and_then(|repo| head_target(Some(repo)))
-        .map(|oid| oid.to_string())
-        .unwrap_or_default()
-}
-
-fn git_short_commit(repository: Option<&Repository>) -> String {
-    repository
-        .and_then(|repo| {
-            let object = repo.find_object(head_target(Some(repo))?, None).ok()?;
-            object.short_id().ok()?.as_str().map(str::to_string)
-        })
-        .unwrap_or_default()
-}
-
-fn git_clean(repository: Option<&Repository>) -> bool {
-    let Some(repository) = repository else {
-        return false;
-    };
-
-    let mut options = status_options();
-
-    repository
-        .statuses(Some(&mut options))
-        .map(|statuses| statuses.is_empty())
-        .unwrap_or(false)
-}
-
-fn head_target(repository: Option<&Repository>) -> Option<git2::Oid> {
-    repository?.head().ok()?.target()
 }
 
 fn rustc_version() -> String {
@@ -331,15 +788,130 @@ fn rustc_version() -> String {
         .unwrap_or_default()
 }
 
-fn status_options() -> StatusOptions {
-    let mut options = StatusOptions::new();
-    options
-        .include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .renames_head_to_index(true);
-    options
-}
-
 fn cargo_warning(message: impl AsRef<str>) {
     println!("cargo:warning={}", message.as_ref());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_standard_table_and_literal_string() {
+        let toml = r#"
+[workspace]
+members = ["src/a"]
+
+[workspace.metadata.greptime]
+product_version = '1.2.3-ent' # trailing comment
+"#;
+        assert_eq!(
+            parse_product_version(toml),
+            ProductVersionLookup {
+                version: Some("1.2.3-ent".to_string()),
+                saw_greptime_metadata: true,
+            }
+        );
+    }
+
+    #[test]
+    fn test_dotted_keys_and_inline_tables() {
+        let dotted = r#"
+[workspace.metadata]
+greptime.product_version = "2.0.0"
+"#;
+        assert_eq!(
+            parse_product_version(dotted).version.as_deref(),
+            Some("2.0.0")
+        );
+
+        let inline = r#"
+[workspace.metadata]
+greptime = { other = [1, 2], product_version = "2.1.0" }
+"#;
+        assert_eq!(
+            parse_product_version(inline).version.as_deref(),
+            Some("2.1.0")
+        );
+
+        let nested_inline = r#"
+[workspace]
+metadata = { greptime = { product_version = "2.2.0" } }
+"#;
+        assert_eq!(
+            parse_product_version(nested_inline).version.as_deref(),
+            Some("2.2.0")
+        );
+
+        let top_level = r#"
+workspace.metadata.greptime.product_version = "2.3.0"
+"#;
+        assert_eq!(
+            parse_product_version(top_level).version.as_deref(),
+            Some("2.3.0")
+        );
+    }
+
+    #[test]
+    fn test_escaped_and_multiline_strings() {
+        let escaped = r#"
+[workspace.metadata.greptime]
+product_version = "1.0.0-\"beta\"\\1\u002B"
+"#;
+        assert_eq!(
+            parse_product_version(escaped).version.as_deref(),
+            Some("1.0.0-\"beta\"\\1+")
+        );
+
+        let ml_basic = r#"
+[workspace.metadata.greptime]
+product_version = """
+1.0.0-\
+rc1"""
+"#;
+        assert_eq!(
+            parse_product_version(ml_basic).version.as_deref(),
+            Some("1.0.0-rc1")
+        );
+
+        let ml_literal = r#"
+[workspace.metadata.greptime]
+product_version = '''
+1.0.0-lit'''
+"#;
+        assert_eq!(
+            parse_product_version(ml_literal).version.as_deref(),
+            Some("1.0.0-lit")
+        );
+    }
+
+    #[test]
+    fn test_ignores_fake_headers_in_strings_and_warns_on_missing_version() {
+        let fake_header = r#"
+[package]
+description = """
+[workspace.metadata.greptime]
+product_version = "9.9.9"
+"""
+"#;
+        assert_eq!(
+            parse_product_version(fake_header),
+            ProductVersionLookup {
+                version: None,
+                saw_greptime_metadata: false,
+            }
+        );
+
+        let malformed = r#"
+[workspace.metadata.greptime]
+product_version = 123
+"#;
+        assert_eq!(
+            parse_product_version(malformed),
+            ProductVersionLookup {
+                version: None,
+                saw_greptime_metadata: true,
+            }
+        );
+    }
 }

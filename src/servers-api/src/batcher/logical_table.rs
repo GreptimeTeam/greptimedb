@@ -39,7 +39,7 @@ use common_batcher::worker_registry::WorkerRegistry;
 use common_error::ext::BoxedError;
 use common_meta::cache::TableFlownodeSetCacheRef;
 use common_meta::node_manager::NodeManagerRef;
-use common_query::{Output, WriteCompletion, WriteProgress};
+use common_query::{Output, WriteProgress};
 use common_time::TimeToLive;
 use common_time::timestamp::TimeUnit;
 use meter_core::data::MeterRecord;
@@ -52,15 +52,13 @@ use session::context::QueryContextRef;
 use snafu::ResultExt;
 use store_api::mito_engine_options::TTL_KEY;
 use table::table_name::TableName;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, oneshot};
 
 use crate::batcher::flow_notifier::{FlowNotifier, start_flow_notification_worker};
 pub use crate::batcher::logical_table::batch::flush_batch_physical;
 pub use crate::batcher::logical_table::batch_convert::{RecordBatchWithTsIdx, TableBatch};
 use crate::batcher::logical_table::ddl::LogicalTableDdlHandler;
-use crate::batcher::logical_table::pending_worker::{
-    PendingWorker, WorkerCommand, remove_worker_if_same_channel, start_worker,
-};
+use crate::batcher::logical_table::pending_worker::{WorkerCommand, start_worker};
 pub use crate::batcher::logical_table::region_write::{
     PhysicalFlushCatalogProvider, PhysicalFlushPartitionProvider, PhysicalFlushWriteDispatcher,
     PhysicalTableMetadata,
@@ -68,15 +66,15 @@ pub use crate::batcher::logical_table::region_write::{
 pub use crate::batcher::logical_table::tables::{
     PendingRowsSchemaAlterer, PendingRowsSchemaAltererRef,
 };
-use crate::batcher::pending_rows_batch_sync_enabled;
+use crate::batcher::{
+    build_submission_output, pending_rows_batch_sync_enabled, worker_idle_timeout,
+};
 use crate::error;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::http::prom_store::physical_table_name;
 use crate::metrics::{
     FLOW_NOTIFICATION_DROPPED, PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED, PENDING_WORKERS,
 };
-
-const WORKER_IDLE_TIMEOUT_MULTIPLIER: u32 = 3;
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub(crate) struct BatchKey {
@@ -362,43 +360,20 @@ impl LogicalTablePendingRowsBatcher {
         let progress = ctx.write_progress().cloned();
 
         let batch_key = batch_key_from_ctx(&ctx);
-        let mut cmd = Some(WorkerCommand::Submit {
+        let command = WorkerCommand::Submit {
             _completion: progress.as_ref().map(|progress| progress.start()),
             table_batches,
             total_rows,
             ctx,
             response_tx,
             _permit: permit,
-        });
+        };
 
         {
             let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
                 .with_label_values(&["submit_send_to_worker"])
                 .start_timer();
-
-            for _ in 0..2 {
-                let worker = self.get_or_spawn_worker(batch_key.clone()).await;
-                let Some(worker_cmd) = cmd.take() else {
-                    break;
-                };
-
-                match worker.tx.send(worker_cmd).await {
-                    Ok(()) => break,
-                    Err(err) => {
-                        cmd = Some(err.0);
-                        remove_worker_if_same_channel(
-                            self.workers.as_ref(),
-                            &batch_key,
-                            &worker.tx,
-                        )
-                        .await;
-                    }
-                }
-            }
-
-            if cmd.is_some() {
-                return Err(Error::BatcherChannelClosed);
-            }
+            self.send_to_worker(&batch_key, command).await;
         }
 
         let completion = async move {
@@ -409,67 +384,42 @@ impl LogicalTablePendingRowsBatcher {
                 WriteProgress::failed(BoxedError::new(error::BatcherChannelClosedSnafu.build()))
             })
         };
-        let mut output = Output::new_with_affected_rows(total_rows);
-        if self.pending_rows_batch_sync && !confirmed {
-            completion
-                .await
-                .into_result()
-                .context(error::ExecuteGrpcQuerySnafu)?;
-        } else {
-            if let Some(progress) = progress {
-                progress.mark_accepted();
-            }
-            output
-                .meta
-                .write_completions
-                .push(WriteCompletion::with_progress(completion));
-        }
+        let output = build_submission_output(
+            total_rows,
+            completion,
+            progress,
+            self.pending_rows_batch_sync && !confirmed,
+        )
+        .await
+        .context(error::ExecuteGrpcQuerySnafu)?;
         Ok((output, prepared))
     }
-}
 
-impl LogicalTablePendingRowsBatcher {
-    async fn get_or_spawn_worker(&self, key: BatchKey) -> PendingWorker {
-        let (tx, receiver) = self
-            .workers
-            .get_or_create(key.clone(), self.worker_channel_capacity)
+    async fn send_to_worker(&self, key: &BatchKey, command: WorkerCommand) {
+        let mut started = false;
+        self.workers
+            .submit(key, self.worker_channel_capacity, command, |tx, rx| {
+                start_worker(
+                    key.clone(),
+                    tx,
+                    self.workers.clone(),
+                    rx,
+                    self.shutdown.clone(),
+                    self.partition_manager.clone(),
+                    self.write_dispatcher.clone(),
+                    self.catalog_manager.clone(),
+                    self.flow_notification_tx.clone(),
+                    worker_idle_timeout(self.flush_interval),
+                    self.flush_policy,
+                    self.flush_limiter.clone(),
+                );
+                started = true;
+            })
             .await;
-        if let Some(rx) = receiver {
-            self.spawn_worker(key, tx.clone(), rx);
+        if started {
             PENDING_WORKERS.set(self.workers.len().await as i64);
         }
-        PendingWorker { tx }
     }
-}
-
-impl LogicalTablePendingRowsBatcher {
-    fn spawn_worker(
-        &self,
-        key: BatchKey,
-        tx: mpsc::Sender<WorkerCommand>,
-        rx: mpsc::Receiver<WorkerCommand>,
-    ) {
-        start_worker(
-            key,
-            tx,
-            self.workers.clone(),
-            rx,
-            self.shutdown.clone(),
-            self.partition_manager.clone(),
-            self.write_dispatcher.clone(),
-            self.catalog_manager.clone(),
-            self.flow_notification_tx.clone(),
-            worker_idle_timeout(self.flush_interval),
-            self.flush_policy,
-            self.flush_limiter.clone(),
-        );
-    }
-}
-
-fn worker_idle_timeout(flush_interval: Duration) -> Duration {
-    flush_interval
-        .checked_mul(WORKER_IDLE_TIMEOUT_MULTIPLIER)
-        .unwrap_or(flush_interval)
 }
 
 impl Drop for LogicalTablePendingRowsBatcher {
@@ -497,8 +447,11 @@ mod tests {
     use common_query::prelude::greptime_timestamp;
     use session::context::QueryContext;
 
+    use crate::batcher::flow_notifier::FlowNotifier;
     use crate::batcher::logical_table::batch_convert::{RecordBatchWithTsIdx, TableBatch};
-    use crate::batcher::logical_table::flow_notifier::extract_timestamps;
+    use crate::batcher::logical_table::flow_notifier::{
+        enqueue_flow_notifications, extract_timestamps,
+    };
     use crate::batcher::logical_table::pending_worker::WorkerCommand;
     use crate::batcher::logical_table::test_util::{mock_tag_batch, submission_batcher};
     use crate::error;
@@ -619,6 +572,29 @@ mod tests {
     }
 
     #[test]
+    fn test_full_queue_does_not_count_null_timestamps_as_drops() {
+        let dropped = prometheus::IntCounterVec::new(
+            prometheus::Opts::new("test_drops", "Dropped notifications"),
+            &["reason"],
+        )
+        .unwrap();
+        let (tx, rx) = FlowNotifier::try_new(1, dropped.clone()).unwrap();
+        let batch = mock_timestamp_batch(vec![Some(42)]);
+        let table = |batch| TableBatch {
+            table_name: "cpu".to_string(),
+            table_id: 42,
+            batches: vec![batch],
+            row_count: 1,
+        };
+        let accepted = table(batch.clone());
+        let rejected = table(batch);
+        let batch = mock_timestamp_batch(vec![None]);
+        enqueue_flow_notifications(vec![accepted, table(batch), rejected], &tx);
+        assert_eq!(rx.len(), 1);
+        assert_eq!(dropped.with_label_values(&["full"]).get(), 1);
+    }
+
+    #[test]
     fn test_extract_timestamps_omits_nulls_and_retains_order() {
         let table_batch = TableBatch {
             table_name: "cpu".to_string(),
@@ -631,6 +607,22 @@ mod tests {
         };
 
         assert_eq!(vec![1000, 3000, 5000], extract_timestamps(&table_batch));
+
+        let single = TableBatch {
+            batches: vec![mock_timestamp_batch(vec![
+                Some(1),
+                None,
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7),
+                Some(8),
+            ])],
+            row_count: 8,
+            ..table_batch
+        };
+        assert_eq!(extract_timestamps(&single), [1, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]

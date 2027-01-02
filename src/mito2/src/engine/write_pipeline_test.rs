@@ -68,6 +68,7 @@ use crate::region_write_ctx::test_hooks::{
     WriteBarrier, arm_bulk_install_barrier, arm_conversion_barrier,
 };
 use crate::request::{BackgroundNotify, WorkerRequest, WriteRequest};
+use crate::test_util::memtable_util::{EmptyMemtable, SingleMemtableBuilder};
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_delete_rows_for_key, build_rows, build_rows_for_key,
     flush_region, put_rows, reopen_region, rows_schema,
@@ -1186,6 +1187,51 @@ async fn test_completed_writes_share_a_memtable_write() {
     assert_eq!(6, count_rows(&engine, region_id).await);
 }
 
+/// In a round, the region with most of the load keeps several parts to convert in parallel, and the
+/// one with little load merges its writes.
+#[tokio::test]
+async fn test_small_writes_share_parts_by_load() {
+    let mut env = TestEnv::with_prefix("pipeline-load").await;
+    let config = MitoConfig {
+        num_workers: 1,
+        ..Default::default()
+    };
+    let log_store = Arc::new(MockLogStore::default());
+    let engine = env.create_engine_with_log_store(config, log_store).await;
+    let (busy, light) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    let mut memtables = Vec::new();
+    let mut schema = Vec::new();
+    for region_id in [busy, light] {
+        (_, schema) = create_region(&engine, region_id).await;
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let memtable = Arc::new(EmptyMemtable::new(0).fail_first_bulk_write());
+        region.version_control.alter_schema_and_format(
+            version.metadata.clone(),
+            version.options.clone(),
+            Arc::new(SingleMemtableBuilder(memtable.clone())),
+        );
+        memtables.push(memtable);
+    }
+
+    let put = |num_rows| put_request(rows_of(&schema, build_rows(0, num_rows)), false);
+    let requests = (0..8).map(|_| put(50)).collect();
+    let (mut writes, start) = queue_round(&engine, busy, requests).await;
+    let region = engine.get_region(light).unwrap();
+    for _ in 0..8 {
+        writes.push(send_to_worker(&engine, &region, put(1)).await);
+    }
+    start.send(()).unwrap();
+    for write in writes {
+        // The memtables refuse their first part.
+        let _ = tokio::time::timeout(WAIT, write).await.unwrap().unwrap();
+    }
+    let num_parts = memtables
+        .iter()
+        .map(|memtable| memtable.bulk_writes().len());
+    assert_eq!(vec![4, 1], num_parts.collect::<Vec<_>>());
+}
+
 /// Writes whose appends have completed are applied up to the first incomplete one. A failed
 /// append fails only the writes submitted with it, and a WAL entry that can't be built only those
 /// of its region. The region's last entry id never goes back.
@@ -1846,7 +1892,7 @@ async fn test_periodic_check_while_a_write_is_in_flight() {
     // The next check runs with an append held and a region that is still a leader while it is
     // being fenced, and the worker goes on submitting.
     time_provider.set_elapsed(0);
-    fenced.manifest_ctx.set_reload_pending();
+    fenced.state_control().set_reload_pending_for_test();
     log_store.hold_creates();
     let (paused, resume) = test_hooks::pause_after_round(&region);
     let held = put_range(&engine, region_id, &schema, 3, 4);
@@ -2184,7 +2230,7 @@ async fn test_staging_ends_with_write_in_flight() {
     let region = engine.get_region(region_id).unwrap();
     let before = region.metadata();
     enter_staging(&engine, region_id).await;
-    let staging = region.manifest_ctx.staging_partition_info().unwrap();
+    let staging = region.state_control().staging_partition_info().unwrap();
     let partition_expr = staging.partition_expr().unwrap().to_string();
     let file = first_file(&region).await;
     submit_staging_edit(&engine, region_id, file, partition_expr)
@@ -2192,7 +2238,7 @@ async fn test_staging_ends_with_write_in_flight() {
         .unwrap();
 
     // The end of staging waits for the manifest lock until the write is in flight.
-    let manifest = &region.manifest_ctx.manifest_manager;
+    let manifest = region.region_ctx.manifest_lock_for_test();
     let locked = manifest.read().await;
     let role_engine = engine.clone();
     let role = SettableRegionRoleState::Leader;
@@ -2273,8 +2319,8 @@ async fn test_deferred_lease_work_waits_for_inflight_write() {
     // The end of the wait and a write arrive in one batch.
     assert!(
         region
-            .manifest_ctx
-            .record_leader_lease(Instant::now())
+            .state_control()
+            .end_leader_lease_wait_for_test()
             .is_some()
     );
     let notify = WorkerRequest::Background {
