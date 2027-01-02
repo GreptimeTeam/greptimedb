@@ -64,7 +64,7 @@ use store_api::storage::{
     SequenceRange, TimeSeriesDistribution, TimeSeriesRowSelector,
 };
 use table::predicate::{
-    Predicate, build_time_range_predicate, extract_time_range_without_bucketing,
+    Predicate, build_time_range_predicate, column_reads, extract_time_range_without_bucketing,
 };
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -627,8 +627,8 @@ impl ScanRegion {
         // Other scanners can still use a full count when every source is
         // covered.
         let series_scan = self.use_series_scan();
-        let allow_partial =
-            (!self.use_unordered_scan() || self.may_split_term_count()) && !series_scan;
+        let unordered_scan = self.use_unordered_scan();
+        let allow_partial = (!unordered_scan || self.may_split_term_count()) && !series_scan;
         let time_range = self.build_time_range_predicate();
         #[cfg(feature = "enterprise")]
         let (extension_ranges, replace_memtables) = if !self.request.skip_sst_files
@@ -974,7 +974,7 @@ impl ScanRegion {
         // Apply hints only after planning has decided whether to split the scan.
         if !series_scan {
             for (name, ty) in &self.request.physical_type_hints {
-                input.try_apply_physical_type(name, ty);
+                input.try_apply_physical_type(name, ty, unordered_scan);
             }
         }
         Ok(input)
@@ -1560,7 +1560,9 @@ pub(crate) struct ScanInputBuilder {
 }
 
 impl ScanInput {
-    fn try_apply_physical_type(&mut self, root: &str, ty: &ArrowType) {
+    /// `unordered_scan` tells whether memtable and SST batches reach the
+    /// projection separately; a merge needs one layout from every source.
+    fn try_apply_physical_type(&mut self, root: &str, ty: &ArrowType, unordered_scan: bool) {
         #[cfg(feature = "enterprise")]
         if !self.extension_ranges().is_empty() {
             return;
@@ -1568,9 +1570,20 @@ impl ScanInput {
         if !self.explain_flat_format
             || self.compaction
             || self.files.is_empty()
-            || !self.memtables.is_empty()
+            || (!unordered_scan && !self.memtables.is_empty())
             || self.split.is_some()
-            || self.predicate.predicate_without_region().is_some()
+        {
+            return;
+        }
+        // Filters read the dictionary only through literal comparisons, which
+        // Arrow evaluates on dictionary values.
+        if let Some(predicate) = self.predicate.predicate_without_region()
+            && predicate.exprs().iter().any(|expr| {
+                column_reads(expr)
+                    .others
+                    .iter()
+                    .any(|column| column.name == root)
+            })
         {
             return;
         }

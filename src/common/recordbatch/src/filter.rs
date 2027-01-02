@@ -202,6 +202,19 @@ impl SimpleFilterEvaluator {
         matches!(self.predicate, SimplePredicate::OrEqChain { .. })
     }
 
+    /// Returns the literal of a bare `=` comparison as a one-row array.
+    pub fn eq_literal(&self) -> Option<ArrayRef> {
+        match &self.predicate {
+            SimplePredicate::Comparison {
+                literal,
+                op: Operator::Eq,
+                regex: None,
+                ..
+            } => Some(literal.clone().into_inner()),
+            _ => None,
+        }
+    }
+
     /// Returns the literal of a bare comparison, without discarding compound conditions.
     pub fn literal_value(&self) -> Option<Value> {
         let SimplePredicate::Comparison { literal, .. } = &self.predicate else {

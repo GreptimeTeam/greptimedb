@@ -377,6 +377,13 @@ impl FlatProjectionMapper {
                 array = arrow_select::dictionary::garbage_collect_any_dictionary(dictionary)
                     .context(ArrowComputeSnafu)?;
             }
+            // Memtables keep plain strings for a field that SSTs read as a dictionary.
+            if matches!(field.data_type(), ArrowDataType::Dictionary(_, _))
+                && !matches!(array.data_type(), ArrowDataType::Dictionary(_, _))
+            {
+                array = datatypes::arrow::compute::cast(&array, field.data_type())
+                    .context(ArrowComputeSnafu)?;
+            }
             // Cast dictionary values to the target type.
             if let ArrowDataType::Dictionary(_key_type, value_type) = array.data_type()
                 && !matches!(field.data_type(), ArrowDataType::Dictionary(_, _))

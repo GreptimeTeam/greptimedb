@@ -100,7 +100,7 @@ use crate::sst::parquet::json_leaf::{
 };
 use crate::sst::parquet::metadata::{FooterReads, MetadataLoader};
 use crate::sst::parquet::prefilter::{
-    PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter,
+    PrefilterContext, PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter,
     has_cached_prefilter_result, identity_row_selection, prefilter_read_projection,
 };
 #[cfg(feature = "enterprise")]
@@ -948,6 +948,7 @@ impl ParquetReaderBuilder {
             parquet_meta,
             parquet_metadata_size,
             arrow_metadata,
+            sst_metadata: region_meta.clone(),
             output_schema,
             json2_rewrite_targets,
             object_store: self.object_store.clone(),
@@ -1772,6 +1773,31 @@ impl ParquetReaderBuilder {
     }
 }
 
+/// Whether values of `data_type` that compare equal are identical, so a value
+/// an `=` filter selected is the filter literal itself. Floats fail this
+/// (`-0.0 = 0.0`), so do decimals and other types with several encodings.
+fn equality_is_identity(data_type: &ArrowDataType) -> bool {
+    match data_type {
+        ArrowDataType::Dictionary(_, value) => equality_is_identity(value),
+        data_type => {
+            data_type.is_integer()
+                || matches!(
+                    data_type,
+                    ArrowDataType::Utf8
+                        | ArrowDataType::LargeUtf8
+                        | ArrowDataType::Utf8View
+                        | ArrowDataType::Binary
+                        | ArrowDataType::LargeBinary
+                        | ArrowDataType::BinaryView
+                        | ArrowDataType::Boolean
+                        | ArrowDataType::Timestamp(_, _)
+                        | ArrowDataType::Date32
+                        | ArrowDataType::Date64
+                )
+        }
+    }
+}
+
 /// Keeps `reservation` until `stream` is dropped.
 fn hold(
     stream: ProjectedRecordBatchStream,
@@ -2135,6 +2161,8 @@ pub(crate) struct RowGroupReaderBuilder {
     parquet_metadata_size: usize,
     /// Arrow reader metadata for building async stream.
     arrow_metadata: ArrowReaderMetadata,
+    /// Region metadata the SST was written with.
+    sst_metadata: RegionMetadataRef,
     /// Projected output schema aligned with `projection.projected_root_presence`.
     output_schema: SchemaRef,
     /// JSON2 columns that must be semantically rewritten into the projected target layout.
@@ -2305,10 +2333,10 @@ impl RowGroupReaderBuilder {
     /// flow through [`SimpleFilterEvaluator`] are enforced precisely in this pass. See
     /// [`build_reader_filter_plan`] for the bucketing rules and disabled mode.
     ///
-    /// When the prefilter result selects no rows, the second read still issues but
-    /// parquet-rs short-circuits before any column-chunk IO: the row-group state machine
-    /// jumps to `Finished` once it sees `num_rows_selected() == 0`, so no fast path is
-    /// added here.
+    /// When `=` filters of the pass pin every projected column, the second read is
+    /// replaced by the filter literals. Otherwise it issues even for an empty
+    /// selection: parquet-rs finishes the row group before any column-chunk IO once
+    /// it sees `num_rows_selected() == 0`.
     pub(crate) async fn build(
         &self,
         mut build_ctx: RowGroupBuildContext<'_>,
@@ -2347,6 +2375,11 @@ impl RowGroupReaderBuilder {
             data.prefilter_filtered_rows += prefilter_result.filtered_rows;
         }
 
+        if let Some(stream) =
+            self.pinned_column_stream(&prefilter_ctx, &prefilter_result.refined_selection)?
+        {
+            return Ok(hold(stream, selectors));
+        }
         let refined_selection = Some(prefilter_result.refined_selection);
 
         let stream = self
@@ -2360,6 +2393,73 @@ impl RowGroupReaderBuilder {
             )
             .await?;
         Ok(hold(self.make_projected_stream(stream)?, selectors))
+    }
+
+    /// Returns the batches of the selected rows without reading them when an
+    /// `=` filter of the prefilter pass pins every projected column, so each
+    /// selected row holds the filter literals.
+    fn pinned_column_stream(
+        &self,
+        prefilter_ctx: &PrefilterContext,
+        selection: &RowSelection,
+    ) -> Result<Option<ProjectedRecordBatchStream>> {
+        if self.has_nested_projection || !self.json2_rewrite_targets.is_empty() {
+            return Ok(None);
+        }
+        let file_schema = self.arrow_metadata.schema();
+        // Roots map to leaves one to one only without nested columns.
+        if self
+            .parquet_meta
+            .file_metadata()
+            .schema_descr()
+            .num_columns()
+            != file_schema.fields().len()
+        {
+            return Ok(None);
+        }
+        let mut fields = Vec::new();
+        let mut literals = Vec::new();
+        for (index, field) in file_schema.fields().iter().enumerate() {
+            if !self.projection.mask.leaf_included(index) {
+                continue;
+            }
+            // The filter names the column by the current schema; the slot holds
+            // the SST column of that name. Both must be the same column.
+            let literal = self
+                .sst_metadata
+                .column_by_name(field.name())
+                .and_then(|column| prefilter_ctx.eq_literal(field.name(), column.column_id))
+                .filter(|_| equality_is_identity(field.data_type()));
+            let Some(literal) = literal else {
+                return Ok(None);
+            };
+            let Ok(literal) = cast(&literal, field.data_type()) else {
+                return Ok(None);
+            };
+            fields.push(field.clone());
+            literals.push(literal);
+        }
+        if fields.is_empty() {
+            return Ok(None);
+        }
+        let rows = selection.row_count();
+        if rows == 0 {
+            return Ok(Some(futures::stream::empty().boxed()));
+        }
+        // One batch of the literals, reused for every chunk and sliced for the last.
+        let batch_rows = rows.min(self.batch_size.max(1));
+        let indices = datatypes::arrow::array::UInt32Array::from(vec![0; batch_rows]);
+        let columns = literals
+            .iter()
+            .map(|literal| datatypes::arrow::compute::take(literal, &indices, None))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context(ComputeArrowSnafu)?;
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns)
+            .context(ComputeArrowSnafu)?;
+        let chunks = (0..rows)
+            .step_by(batch_rows)
+            .map(move |start| Ok(batch.slice(0, batch_rows.min(rows - start))));
+        Ok(Some(futures::stream::iter(chunks).boxed()))
     }
 
     fn make_projected_stream(
@@ -2907,6 +3007,11 @@ impl PhysicalFilterContext {
             });
         }
         let column_metadata = Self::validated_column(sst_meta, expected_meta, &column_name)?;
+        // The filter is bound to the logical type, which a hinted layout may
+        // not read. Filters above the scan still check every row.
+        if read_format.has_physical_field_override(column_metadata.column_id) {
+            return None;
+        }
 
         // The column must be present in the projected arrow schema for the
         // prefilter to be able to read it.
@@ -4526,6 +4631,7 @@ mod tests {
                 parquet_meta,
                 parquet_metadata_size: 0,
                 arrow_metadata,
+                sst_metadata: metadata.clone(),
                 output_schema,
                 json2_rewrite_targets: HashMap::new(),
                 object_store,

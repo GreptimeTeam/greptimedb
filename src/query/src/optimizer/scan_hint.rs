@@ -43,7 +43,7 @@ use store_api::storage::{
     ColumnStatFlags, MetadataAggrHint, StatAggrKind, TimeSeriesDistribution, TimeSeriesRowSelector,
     TimeTopK,
 };
-use table::predicate::{build_time_range_predicate, implied_time_range_from_exprs};
+use table::predicate::{build_time_range_predicate, column_reads, implied_time_range_from_exprs};
 
 use crate::dummy_catalog::DummyTableProvider;
 use crate::optimizer::apply_scan_type_hint;
@@ -394,6 +394,64 @@ impl ScanHintRule {
             return Ok(Transformed::no(plan));
         }
         Self::with_select_term_rows(&plan, input, term.scan, provider)
+    }
+
+    /// Asks the scan to read string fields that only a filter compares with
+    /// literals as dictionaries, so the comparison runs once per distinct
+    /// value instead of materializing every row's string. The plan must be an
+    /// aggregate or a projection, which pass on only their own expressions, so
+    /// no node above sees the dictionary type.
+    fn set_filter_dictionary_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let input = match &plan {
+            LogicalPlan::Aggregate(aggregate) => aggregate.input.as_ref(),
+            LogicalPlan::Projection(projection) => projection.input.as_ref(),
+            _ => return Ok(Transformed::no(plan)),
+        };
+        let LogicalPlan::Filter(filter) = input else {
+            return Ok(Transformed::no(plan));
+        };
+        let LogicalPlan::TableScan(scan) = filter.input.as_ref() else {
+            return Ok(Transformed::no(plan));
+        };
+        if scan.fetch.is_some() {
+            return Ok(Transformed::no(plan));
+        }
+        let reads = column_reads(&filter.predicate);
+        let mut columns = reads.literal_compared;
+        let mut referenced = HashSet::default();
+        for expr in plan.expressions() {
+            utils::expr_to_columns(&expr, &mut referenced)?;
+        }
+        columns.retain(|column| {
+            !reads.others.contains(column)
+                && !referenced.contains(column)
+                && scan
+                    .projected_schema
+                    .field_from_column(column)
+                    .is_ok_and(|field| field.data_type() == &DataType::Utf8)
+        });
+        if columns.is_empty() {
+            return Ok(Transformed::no(plan));
+        }
+        let mut scan = scan.clone();
+        let changed = apply_scan_type_hint(&mut scan, |p| {
+            let mut changed = false;
+            for column in &columns {
+                changed |=
+                    p.with_physical_type_hint(column.name.clone(), STRING_DICTIONARY_TYPE.clone())?;
+            }
+            Ok(changed)
+        })?;
+        if !changed {
+            return Ok(Transformed::no(plan));
+        }
+        let filter = LogicalPlan::Filter(Filter::try_new(
+            filter.predicate.clone(),
+            Arc::new(LogicalPlan::TableScan(scan)),
+        )?);
+        Ok(Transformed::yes(
+            plan.with_new_exprs(plan.expressions(), vec![filter])?,
+        ))
     }
 
     /// The physical rule maps only plain column projections onto the proven
@@ -924,10 +982,15 @@ impl TreeNodeRewriter for ScanHintRewriter {
         let topk = ScanHintRule::set_time_topk_hint(node)?;
         let counted = ScanHintRule::set_aggregate_hint(topk.data)?;
         let selected = ScanHintRule::set_select_term_rows_hint(counted.data)?;
-        let hinted = ScanHintRule::set_hints(selected.data, self, fused_series_input)?;
+        let dictionary = ScanHintRule::set_filter_dictionary_hint(selected.data)?;
+        let hinted = ScanHintRule::set_hints(dictionary.data, self, fused_series_input)?;
         Ok(Transformed::new(
             hinted.data,
-            topk.transformed || counted.transformed || selected.transformed || hinted.transformed,
+            topk.transformed
+                || counted.transformed
+                || selected.transformed
+                || dictionary.transformed
+                || hinted.transformed,
             hinted.tnr,
         ))
     }
@@ -2932,5 +2995,131 @@ mod test {
             scan_requests(&rewritten)[0].series_row_selector,
             Some(TimeSeriesRowSelector::LastRow { after_merge: true })
         );
+    }
+
+    #[test]
+    fn filter_dictionary_hint_covers_columns_only_compared_with_literals() {
+        use datafusion::functions_aggregate::expr_fn::count;
+        use datafusion_expr::in_list;
+
+        let region_id = RegionId::new(1, 1);
+        let mut builder = RegionMetadataBuilder::new(region_id);
+        for (id, name, data_type, semantic_type) in [
+            (
+                1,
+                "k0",
+                ConcreteDataType::string_datatype(),
+                SemanticType::Tag,
+            ),
+            (
+                2,
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                SemanticType::Timestamp,
+            ),
+            (
+                3,
+                "level",
+                ConcreteDataType::string_datatype(),
+                SemanticType::Field,
+            ),
+            (
+                4,
+                "service",
+                ConcreteDataType::string_datatype(),
+                SemanticType::Field,
+            ),
+        ] {
+            builder.push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(name, data_type, id != 2),
+                semantic_type,
+                column_id: id,
+            });
+        }
+        builder.primary_key(vec![1]);
+        let metadata = Arc::new(builder.build().unwrap());
+        let provider = Arc::new(DummyTableProvider::new(
+            region_id,
+            Arc::new(MetaRegionEngine::with_metadata(metadata.clone()).with_engine_name("mito")),
+            metadata,
+        ));
+        let hinted = |plan: LogicalPlan| {
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
+            let mut names: Vec<_> = scan_requests(&rewritten)[0]
+                .physical_type_hints
+                .keys()
+                .cloned()
+                .collect();
+            names.sort();
+            names
+        };
+        let filtered = |predicate: Expr| {
+            LogicalPlanBuilder::from(scan_plan(provider.clone(), "t"))
+                .filter(predicate)
+                .unwrap()
+        };
+        let count_by = |predicate: Expr, groups: Vec<Expr>| {
+            filtered(predicate)
+                .aggregate(groups, vec![count(lit(1i64))])
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+
+        assert_eq!(
+            hinted(count_by(col("level").eq(lit("ERROR")), vec![])),
+            ["level"]
+        );
+        assert_eq!(
+            hinted(count_by(
+                in_list(col("level"), vec![lit("ERROR"), lit("WARN")], false)
+                    .and(lit("x").not_eq(col("service")))
+                    .and(col("k0").is_not_null()),
+                vec![],
+            )),
+            ["level", "service"]
+        );
+        // The group reads `service`, so only `level` is hinted.
+        assert_eq!(
+            hinted(count_by(
+                col("level")
+                    .eq(lit("ERROR"))
+                    .and(col("service").eq(lit("api"))),
+                vec![col("service")],
+            )),
+            ["level"]
+        );
+        // A non-literal comparison reads the strings.
+        assert!(
+            hinted(count_by(
+                col("level")
+                    .eq(lit("ERROR"))
+                    .or(col("level").like(lit("E%"))),
+                vec![],
+            ))
+            .is_empty()
+        );
+        assert!(hinted(count_by(col("level").eq(col("service")), vec![])).is_empty());
+        // A projection that outputs the column, or a node that passes it on.
+        let projected = filtered(col("level").eq(lit("ERROR")))
+            .project(vec![col("ts"), col("level")])
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(hinted(projected).is_empty());
+        let limited = filtered(col("level").eq(lit("ERROR")))
+            .limit(0, Some(10))
+            .unwrap()
+            .project(vec![col("ts")])
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(hinted(limited).is_empty());
+        let projected = filtered(col("level").eq(lit("ERROR")))
+            .project(vec![col("ts")])
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(hinted(projected), ["level"]);
     }
 }

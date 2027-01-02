@@ -447,6 +447,14 @@ impl FlatReadFormat {
         self.read_cols.json_target_types()
     }
 
+    /// Whether a scan hint may change the layout this format reads `column_id`
+    /// in, which [`Self::dictionary_read_schema`] decides per file.
+    pub(crate) fn has_physical_field_override(&self, column_id: ColumnId) -> bool {
+        self.read_cols
+            .physical_field_overrides
+            .contains_key(&column_id)
+    }
+
     /// Gets the projection in the flat format.
     ///
     /// When `skip_auto_convert` is enabled (primary-key format read), this returns the

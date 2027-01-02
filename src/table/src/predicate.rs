@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -28,8 +29,8 @@ use common_time::timestamp::TimeUnit;
 use datafusion_common::Result as DfResult;
 use datafusion_common::ScalarValue;
 use datafusion_common::pruning::PruningStatistics;
-use datafusion_common::tree_node::TreeNode;
-use datafusion_common::{DFSchema, DataFusionError, ToDFSchema};
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::{Column, DFSchema, DataFusionError, ToDFSchema};
 use datafusion_expr::ColumnarValue;
 use datafusion_expr::expr::{Expr, InList, ScalarFunction};
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
@@ -244,6 +245,61 @@ macro_rules! return_none_if_utf8 {
             return None;
         }
     };
+}
+
+/// The columns an expression reads, split by how it reads them.
+#[derive(Debug, Default)]
+pub struct ColumnReads {
+    /// Columns compared with literals by `=`, `<>`, `IN`, or a null test,
+    /// which Arrow evaluates on dictionary values.
+    pub literal_compared: HashSet<Column>,
+    /// Columns read in any other way.
+    pub others: HashSet<Column>,
+}
+
+pub fn column_reads(expr: &Expr) -> ColumnReads {
+    fn literal(expr: &Expr) -> bool {
+        matches!(expr, Expr::Literal(..))
+    }
+    let mut reads = ColumnReads::default();
+    // Visiting never fails.
+    let _ = expr.apply(|expr| {
+        let compared = match expr {
+            Expr::BinaryExpr(binary) if matches!(binary.op, Operator::Eq | Operator::NotEq) => {
+                match (binary.left.as_ref(), binary.right.as_ref()) {
+                    (Expr::Column(column), other) | (other, Expr::Column(column))
+                        if literal(other) =>
+                    {
+                        Some(column)
+                    }
+                    _ => None,
+                }
+            }
+            Expr::InList(in_list) if in_list.list.iter().all(literal) => {
+                match in_list.expr.as_ref() {
+                    Expr::Column(column) => Some(column),
+                    _ => None,
+                }
+            }
+            Expr::IsNull(inner) | Expr::IsNotNull(inner) => match inner.as_ref() {
+                Expr::Column(column) => Some(column),
+                _ => None,
+            },
+            Expr::Column(column) => {
+                reads.others.insert(column.clone());
+                None
+            }
+            _ => None,
+        };
+        Ok(match compared {
+            Some(column) => {
+                reads.literal_compared.insert(column.clone());
+                TreeNodeRecursion::Jump
+            }
+            None => TreeNodeRecursion::Continue,
+        })
+    });
+    reads
 }
 
 pub fn is_string_timestamp_literal(scalar: &ScalarValue) -> bool {

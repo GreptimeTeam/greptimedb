@@ -35,7 +35,7 @@ FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
 |       | 2 |
 +-------+---+
 
--- Mixed input keeps ordinary string grouping when the scan declines dictionary output.
+-- Mixed input reads dictionaries too; memtable rows are counted from the scanned rows.
 -- SQLNESS REPLACE (?m)^\|.*PositionCountExec.*$ PositionCountExec
 -- SQLNESS REPLACE (?m)^\|.*AggregateExec:\s+mode=Partial.*$ Partial aggregate
 -- SQLNESS REPLACE (?m)^\|.*UnorderedScan:.*"physical_field_overrides":.*Dictionary\(Int32,\s*Utf8\).*$ Dictionary scan
@@ -43,7 +43,8 @@ FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
 EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
 FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
 
-Partial aggregate
+PositionCountExec
+Dictionary scan
 
 
 SELECT payload.event.kind AS event, count() AS n
@@ -337,7 +338,8 @@ FROM low_cardinality_strings GROUP BY event ORDER BY n DESC, event ASC NULLS LAS
 EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(host) AS event, count(*) AS n
 FROM low_cardinality_strings GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
 
-Partial aggregate
+PositionCountExec
+Dictionary scan
 
 
 ADMIN FLUSH_TABLE('low_cardinality_strings');
@@ -547,6 +549,7 @@ SELECT event IS NULL AS is_null, event, n FROM (
 EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(host) AS event, count(*) AS n
 FROM low_cardinality_regions GROUP BY event;
 
+Dictionary scan
 Dictionary scan
 
 
