@@ -478,14 +478,21 @@ async fn test_scan_filter_field_after_delete_with_format(flat_format: bool) {
 
 /// Renames fields through `SyncColumns` after a flush, compacts, then restores
 /// the names. A flushed SST keeps the old names, and compaction must write the
-/// new ones, so the prefilter has to read each filter's column by id.
+/// new ones, so the prefilter has to read each filter's column by id and the
+/// index of column 1 has to hold its values.
 #[rstest::rstest]
-#[case::swap_names(true, true)]
-#[case::new_name(false, true)]
-#[case::swap_names_legacy(true, false)]
-#[case::new_name_legacy(false, false)]
+#[case::swap_names(true, true, false)]
+#[case::new_name(false, true, false)]
+#[case::swap_names_legacy(true, false, false)]
+#[case::new_name_legacy(false, false, false)]
+#[case::swap_names_indexed(true, true, true)]
+#[case::swap_names_indexed_legacy(true, false, true)]
 #[tokio::test]
-async fn test_prefilter_reads_renamed_fields_by_id(#[case] swap: bool, #[case] flat_format: bool) {
+async fn test_prefilter_reads_renamed_fields_by_id(
+    #[case] swap: bool,
+    #[case] flat_format: bool,
+    #[case] indexed: bool,
+) {
     use api::v1::helper::row;
     use api::v1::region::{StrictWindow, compact_request};
     use api::v1::value::ValueData;
@@ -501,11 +508,20 @@ async fn test_prefilter_reads_renamed_fields_by_id(#[case] swap: bool, #[case] f
         })
         .await;
     let region_id = RegionId::new(1, 1);
-    let request = CreateRequestBuilder::new()
+    let mut request = CreateRequestBuilder::new()
         .field_num(2)
         .field_datatype(ConcreteDataType::int64_datatype())
         .insert_option("append_mode", "true")
         .build();
+    if indexed {
+        request
+            .column_metadatas
+            .iter_mut()
+            .find(|column| column.column_id == 1)
+            .unwrap()
+            .column_schema
+            .set_inverted_index(true);
+    }
     let schema = rows_schema(&request);
     engine
         .handle_request(region_id, RegionRequest::Create(request))

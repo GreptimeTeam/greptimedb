@@ -63,7 +63,7 @@ use crate::region::options::MergeMode;
 use crate::sst::file::{FileMeta, NarthexFileKind, RegionFileId};
 use crate::sst::index::{Indexer, IndexerBuilder};
 use crate::sst::parquet::flat_format::{
-    FlatWriteFormat, primary_key_column_index, time_index_column_index,
+    FlatWriteFormat, primary_key_column_index, time_index_column_index, with_sst_column_names,
 };
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyWriteFormat};
 use crate::sst::parquet::metadata::deduped_sst_marker;
@@ -77,6 +77,7 @@ use crate::sst::parquet::{
 use crate::sst::upload::{self, UploadError};
 use crate::sst::{
     DEFAULT_WRITE_CONCURRENCY, FlatSchemaOptions, SeriesEstimator, maybe_wrap_schema,
+    to_flat_sst_arrow_schema,
 };
 
 /// Converts a flat RecordBatch for writing to parquet.
@@ -681,6 +682,10 @@ where
         let mut results = smallvec![];
         let mut stats = SourceStats::default();
         let dedup_mode = source.dedup_mode();
+        let sst_schema = to_flat_sst_arrow_schema(
+            &self.metadata,
+            &FlatSchemaOptions::from_encoding(self.metadata.primary_key_encoding),
+        );
 
         loop {
             let start = Instant::now();
@@ -694,7 +699,11 @@ where
             } else {
                 source.next_batch().await
             };
-            let batch = match next {
+            let batch = match next.and_then(|batch| {
+                batch
+                    .map(|batch| with_sst_column_names(batch, &sst_schema))
+                    .transpose()
+            }) {
                 Ok(Some(batch)) => batch,
                 Ok(None) => break,
                 Err(e) => {

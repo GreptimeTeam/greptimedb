@@ -106,36 +106,40 @@ impl FlatWriteFormat {
     pub(crate) fn convert_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         debug_assert_eq!(batch.num_columns(), self.arrow_schema.fields().len());
 
-        let batch = self.with_sst_column_names(batch)?;
         let Some(override_sequence) = self.override_sequence else {
-            return Ok(batch);
+            return Ok(batch.clone());
         };
 
-        replace_sequence_column(&batch, override_sequence)
+        replace_sequence_column(batch, override_sequence)
     }
+}
 
-    /// Renames the columns of `batch` to the names in the region metadata, keeping
-    /// their types and field metadata. Compaction passes through the batches of
-    /// its input files, which keep the names they had before a column rename,
-    /// while readers resolve columns by the names in the SST metadata.
-    fn with_sst_column_names(&self, batch: &RecordBatch) -> Result<RecordBatch> {
-        let schema = batch.schema();
-        let names = self.arrow_schema.fields().iter().map(|field| field.name());
-        if schema.fields().iter().map(|field| field.name()).eq(names) {
-            return Ok(batch.clone());
-        }
-        let fields: Vec<_> = schema
-            .fields()
-            .iter()
-            .zip(self.arrow_schema.fields())
-            .map(|(field, sst_field)| field.as_ref().clone().with_name(sst_field.name()))
-            .collect();
-        RecordBatch::try_new(
-            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
-            batch.columns().to_vec(),
-        )
-        .context(NewRecordBatchSnafu)
+/// Renames the columns of a flat `batch` to the names of `sst_schema` by
+/// position, keeping their types and field metadata. Compaction passes through
+/// the batches of its input files, which keep the names they had before a
+/// column rename, while the SST metadata, the index creators and the readers
+/// use the current names.
+pub(crate) fn with_sst_column_names(
+    batch: RecordBatch,
+    sst_schema: &Schema,
+) -> Result<RecordBatch> {
+    let schema = batch.schema();
+    debug_assert_eq!(schema.fields().len(), sst_schema.fields().len());
+    let names = sst_schema.fields().iter().map(|field| field.name());
+    if schema.fields().iter().map(|field| field.name()).eq(names) {
+        return Ok(batch);
     }
+    let fields: Vec<_> = schema
+        .fields()
+        .iter()
+        .zip(sst_schema.fields())
+        .map(|(field, sst_field)| field.as_ref().clone().with_name(sst_field.name()))
+        .collect();
+    RecordBatch::try_new(
+        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+        batch.columns().to_vec(),
+    )
+    .context(NewRecordBatchSnafu)
 }
 
 /// Replaces the sequence column of a flat SST batch with a uniform value.
