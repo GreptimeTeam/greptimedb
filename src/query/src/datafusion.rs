@@ -597,9 +597,6 @@ impl DatafusionQueryEngine {
         {
             return Ok(optimized_plan);
         }
-        let Some(stats) = stats else {
-            return Ok(optimized_plan);
-        };
         let mut candidates = Vec::new();
         find_materializable_joins(&optimized_plan, &mut candidates);
         if candidates.is_empty() {
@@ -610,6 +607,24 @@ impl DatafusionQueryEngine {
         // instead of keeping the frontend join of the whole plan: a plan may hold a join the
         // broadcast cannot serve above one it can, and the first must not cost the second its
         // rewrite. The cheap checks come first, the template and its encoding last.
+        struct Replace {
+            original: Join,
+            replacement: LogicalPlan,
+        }
+        impl TreeNodeRewriter for Replace {
+            type Node = LogicalPlan;
+            fn f_up(
+                &mut self,
+                plan: LogicalPlan,
+            ) -> datafusion_common::Result<Transformed<LogicalPlan>> {
+                if let LogicalPlan::Join(join) = &plan
+                    && *join == self.original
+                {
+                    return Ok(Transformed::yes(self.replacement.clone()));
+                }
+                Ok(Transformed::no(plan))
+            }
+        }
         for (original_join, left, right) in candidates {
             // The materialized payload is encoded from the remote plan, and Substrait/Arrow IPC
             // can drop the JSON2 extension type that `JsonSchemaConcretizeRule` put on a boundary
@@ -623,6 +638,37 @@ impl DatafusionQueryEngine {
                 side_base_table_id(left.merge_scan.input()),
                 side_base_table_id(right.merge_scan.input()),
             ) else {
+                continue;
+            };
+            // Aligned leaders do not require a materialized build or table-size statistics.
+            if original_join.join_type == JoinType::Inner
+                && self.state.with_dist_planner()
+                && original_join.filter.is_none()
+                && original_join.null_equality == datafusion_common::NullEquality::NullEqualsNothing
+                && original_join.on.len() == 1
+                && left_table != right_table
+                && ctx.query_ctx().read_preference() == session::ReadPreference::Leader
+                && !crate::dist_plan::query_context_has_read_fences(&ctx.query_ctx())
+                && let Some(planner) = &self.state.dist_planner
+            {
+                let mut remote = original_join.clone();
+                remote.left = Arc::new(left.fragment.clone());
+                remote.right = Arc::new(right.fragment.clone());
+                let remote = LogicalPlan::Join(remote);
+                if !plan_contains_subquery(&remote)
+                    && !calls_async_udf(&remote)?
+                    && let Some(stage) = planner.colocated_join(&remote).await
+                    && remote_join_round_trips(&remote, ctx).await
+                {
+                    return Ok(optimized_plan
+                        .rewrite(&mut Replace {
+                            original: original_join,
+                            replacement: stage.into_logical_plan(),
+                        })?
+                        .data);
+                }
+            }
+            let Some(stats) = stats else {
                 continue;
             };
             // `favors_right_build(probe, build)` = probe_regions * build_bytes < probe_bytes.
@@ -752,24 +798,6 @@ impl DatafusionQueryEngine {
                 probe.merge_scan.input().clone(),
             );
 
-            struct Replace {
-                original: Join,
-                replacement: LogicalPlan,
-            }
-            impl TreeNodeRewriter for Replace {
-                type Node = LogicalPlan;
-                fn f_up(
-                    &mut self,
-                    plan: LogicalPlan,
-                ) -> datafusion_common::Result<Transformed<LogicalPlan>> {
-                    if let LogicalPlan::Join(join) = &plan
-                        && *join == self.original
-                    {
-                        return Ok(Transformed::yes(self.replacement.clone()));
-                    }
-                    Ok(Transformed::no(plan))
-                }
-            }
             return Ok(optimized_plan
                 .rewrite(&mut Replace {
                     original: original_join,

@@ -14,6 +14,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -117,22 +118,23 @@ pub(crate) fn requires_whole_series_routes(plan: &LogicalPlan) -> Result<bool> {
 
 /// Partition layout of a table route captured by a distributed scan.
 ///
-/// The layout compares region numbers and their partition rules, ignoring
-/// leader placement and the route version: a leader failover leaves it
-/// unchanged, while a repartition that reuses a region number for another
-/// partition changes it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The layout compares region numbers, their partition rules and write-route
+/// policy, ignoring leader placement and the route version: a leader failover
+/// leaves it unchanged, while a repartition that reuses a region number for
+/// another partition or marks a region `IgnoreAllWrites` changes it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RouteLayout {
     table_id: TableId,
     physical_table_id: TableId,
     regions: Vec<RegionPartitionLayout>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct RegionPartitionLayout {
     region_number: RegionNumber,
     partition_expr: String,
     staging: bool,
+    ignore_all_writes: bool,
 }
 
 impl RouteLayout {
@@ -147,14 +149,22 @@ impl RouteLayout {
                 region_number: route.region.id.region_number(),
                 partition_expr: normalized_partition_expr(&route.region.partition_expr()),
                 staging: route.is_leader_staging(),
+                ignore_all_writes: route.is_ignore_all_writes(),
             })
             .collect::<Vec<_>>();
         regions.sort_unstable_by(|left, right| {
-            (left.region_number, &left.partition_expr, left.staging).cmp(&(
-                right.region_number,
-                &right.partition_expr,
-                right.staging,
-            ))
+            (
+                left.region_number,
+                &left.partition_expr,
+                left.staging,
+                left.ignore_all_writes,
+            )
+                .cmp(&(
+                    right.region_number,
+                    &right.partition_expr,
+                    right.staging,
+                    right.ignore_all_writes,
+                ))
         });
         Self {
             table_id,
@@ -169,18 +179,24 @@ impl RouteLayout {
 
     pub(crate) fn matches(&self, physical_table_id: TableId, routes: &[RegionRoute]) -> bool {
         let current = Self::new(self.table_id, physical_table_id, routes);
-        self.physical_table_id == current.physical_table_id
-            && self.regions.len() == current.regions.len()
-            && self
-                .regions
-                .iter()
-                .zip(&current.regions)
-                .all(|(left, right)| {
-                    left.region_number == right.region_number
-                        && left.partition_expr == right.partition_expr
-                        && left.staging == right.staging
-                })
+        self.physical_table_id == current.physical_table_id && self.regions == current.regions
     }
+}
+
+/// The paired regions of a join whose two scans read the same partition range
+/// from the same leader node.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ColocatedScan {
+    /// Left region to the right region paired with it by partition range.
+    pub pairs: BTreeMap<RegionId, RegionId>,
+    /// The route layout the right side selected its regions from.
+    pub right_layout: RouteLayout,
+    /// The right table, reloaded to validate [`Self::right_layout`].
+    pub right_table: TableName,
+    /// The left scan's table name inside the remote plan.
+    pub left_name: String,
+    /// The right scan's table name inside the remote plan.
+    pub right_name: String,
 }
 
 fn normalized_partition_expr(expr: &str) -> String {
@@ -210,29 +226,42 @@ fn is_stale_region_target(error: &impl ErrorExt) -> bool {
         )
 }
 
-async fn refresh_region_route(
+async fn verify_read_routes(
     manager: &PartitionRuleManagerRef,
-    layout: &RouteLayout,
+    left: &RouteLayout,
     table: &TableName,
+    colocated: Option<&ColocatedScan>,
+    refresh: bool,
 ) -> Result<()> {
-    manager
-        .invalidate_physical_route(layout.physical_table_id)
-        .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    verify_route_layout(manager, layout, table).await
+    let right = colocated.map(|scan| (&scan.right_layout, &scan.right_table));
+    for (layout, name) in std::iter::once((left, table)).chain(right) {
+        if refresh {
+            manager
+                .invalidate_physical_route(layout.physical_table_id)
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        }
+        verify_route_layout(manager, layout, name, colocated.is_some()).await?;
+    }
+    Ok(())
 }
 
 async fn verify_route_layout(
     partition_rule_manager: &PartitionRuleManagerRef,
     layout: &RouteLayout,
     table: &TableName,
+    require_healthy_leaders: bool,
 ) -> Result<()> {
     match partition_rule_manager
         .find_physical_table_route_with_id(layout.table_id())
         .await
     {
         Ok((physical_table_id, route))
-            if layout.matches(physical_table_id, &route.region_routes) =>
+            if layout.matches(physical_table_id, &route.region_routes)
+                && (!require_healthy_leaders
+                    || route.region_routes.iter().all(|route| {
+                        super::colocated_routes::ordinary_leader(route).is_some()
+                    })) =>
         {
             Ok(())
         }
@@ -673,6 +702,9 @@ pub struct MergeScanExec {
     resolved_scan_bounds: Option<store_api::region_engine::RegionScanBounds>,
     /// The local build side when this stage is a materialized broadcast join.
     broadcast: Option<MergeScanBroadcast>,
+    /// The paired right regions when this stage executes both sides of a join at each
+    /// region's leader.
+    colocated: Option<ColocatedScan>,
     /// The route layout this stage selected its regions from.
     route_layout: Option<RouteLayout>,
     /// Which tables each region has passed, if the stage reads a physical metric table in
@@ -687,6 +719,7 @@ impl std::fmt::Debug for MergeScanExec {
             .field("regions", &self.regions)
             .field("plan", &self.plan)
             .field("broadcast", &self.broadcast)
+            .field("colocated", &self.colocated)
             .finish()
     }
 }
@@ -787,6 +820,7 @@ impl MergeScanExec {
             enable_per_region_metrics,
             resolved_scan_bounds: None,
             broadcast: None,
+            colocated: None,
             route_layout: None,
             table_progress,
         })
@@ -797,12 +831,17 @@ impl MergeScanExec {
         mut self,
         bounds: Option<store_api::region_engine::RegionScanBounds>,
     ) -> Self {
-        self.resolved_scan_bounds = bounds;
+        if self.colocated.is_none() {
+            self.resolved_scan_bounds = bounds;
+        }
         self
     }
 
     /// Returns the planning-time row bound and scan cost resolved for this occurrence.
     pub fn resolved_scan_bounds(&self) -> Option<store_api::region_engine::RegionScanBounds> {
+        if self.colocated.is_some() {
+            return None;
+        }
         self.resolved_scan_bounds
     }
 
@@ -812,6 +851,23 @@ impl MergeScanExec {
     /// and encodes the bound remote join instead of planning anything new.
     pub(crate) fn with_broadcast(mut self, broadcast: MergeScanBroadcast) -> Self {
         self.broadcast = Some(broadcast);
+        self
+    }
+
+    /// Declares that this stage runs both sides of a join at each paired region's leader.
+    pub(crate) fn with_colocated(mut self, scan: ColocatedScan) -> Self {
+        self.colocated = Some(scan);
+        // A colocated stage spans two tables: a single scan's dynamic filters, scan
+        // bounds and ordering do not describe its output.
+        self.remote_dyn_filter_producer_id = None;
+        self.resolved_scan_bounds = None;
+        let equivalence = EquivalenceProperties::new(self.arrow_schema.clone());
+        self.properties = Arc::new(
+            self.properties
+                .as_ref()
+                .clone()
+                .with_eq_properties(equivalence),
+        );
         self
     }
 
@@ -890,6 +946,9 @@ impl MergeScanExec {
     /// can see more rows, so this must never affect DataFusion's CollectLeft
     /// decision or the selectivity applied by a parent filter.
     pub(crate) fn join_row_bound(&self) -> Option<usize> {
+        if self.colocated.is_some() {
+            return None;
+        }
         let rows = usize::try_from(self.resolved_scan_bounds?.max_rows).ok()?;
         if self.broadcast.is_some() || !remote_plan_preserves_scan_upper_bound(&self.plan) {
             return None;
@@ -929,13 +988,18 @@ impl MergeScanExec {
         let partition_metrics_moved = self.partition_metrics.clone();
         let plan = self.plan.clone();
         let broadcast = self.broadcast.clone();
+        let colocated = self.colocated.clone();
         let table = self.table.clone();
         let route_layout = self.route_layout.clone();
         let table_progress = self.table_progress.clone();
         let engine_state = query_engine_state_from_task_context(context.as_ref());
         let target_partition =
             Self::output_partition_count(self.regions.len(), self.target_partition);
-        let remote_dyn_filter_enabled = remote_dyn_filter_enabled(&self.query_ctx)?;
+        let remote_dyn_filter_enabled = if self.colocated.is_some() {
+            false
+        } else {
+            remote_dyn_filter_enabled(&self.query_ctx)?
+        };
         let captured_remote_dyn_filters = if remote_dyn_filter_enabled {
             self.captured_remote_dyn_filters()
         } else {
@@ -966,12 +1030,16 @@ impl MergeScanExec {
                 MERGE_SCAN_REGIONS.observe(regions.len() as f64);
             }
 
-            let route = engine_state
+            let manager = engine_state
                 .as_ref()
-                .and_then(|state| state.partition_rule_manager())
-                .zip(route_layout.as_ref());
+                .and_then(|state| state.partition_rule_manager());
+            let route = manager.zip(route_layout.as_ref());
+            let leader_read = read_preference == session::ReadPreference::Leader;
+            if colocated.is_some() && (!leader_read || route.is_none()) {
+                Err(routes_changed_error(&table))?;
+            }
             if let Some((manager, layout)) = route {
-                verify_route_layout(manager, layout, &table).await?;
+                verify_read_routes(manager, layout, &table, colocated.as_ref(), false).await?;
             }
 
             let mut timer = PartitionTimer::new(metric.clone());
@@ -1018,6 +1086,14 @@ impl MergeScanExec {
                 }
                 None => (plan, None),
             };
+            // Encode the joined plan once before iterating its region pairs; each pair
+            // only wraps these bytes with its own right region.
+            let colocated_plan =
+                if colocated.is_some() && broadcast.is_none() && !regions.is_empty() {
+                    Some(Self::encode_plan(&plan)?)
+                } else {
+                    None
+                };
 
             let mut pending_regions = regions
                 .iter()
@@ -1026,7 +1102,6 @@ impl MergeScanExec {
                 .skip(partition)
                 .step_by(target_partition)
                 .peekable();
-            let leader_read = read_preference == session::ReadPreference::Leader;
             let mut retrying = false;
             // Keep the current region pending until EOF. A new attempt must rebind
             // all remote filters to the newly selected peer and reacquire its permit.
@@ -1035,8 +1110,18 @@ impl MergeScanExec {
                     && leader_read
                     && let Some((manager, layout)) = route
                 {
-                    refresh_region_route(manager, layout, &table).await?;
+                    verify_read_routes(manager, layout, &table, colocated.as_ref(), true).await?;
                 }
+                let right_region = if let Some(colocated) = colocated.as_ref() {
+                    Some(colocated.pairs.get(&region_id).copied().ok_or_else(|| {
+                        MERGE_SCAN_ERRORS_TOTAL.inc();
+                        DataFusionError::Execution(format!(
+                            "Colocated join over table {table} has no paired right region for {region_id}"
+                        ))
+                    })?)
+                } else {
+                    None
+                };
                 let mut can_retry = !retrying && route.is_some();
                 let region_span = tracing_context.attach(tracing::info_span!(
                     parent: &Span::current(),
@@ -1058,6 +1143,22 @@ impl MergeScanExec {
                         MERGE_SCAN_ERRORS_TOTAL.inc();
                         DataFusionError::External(Box::new(e))
                     })?;
+                if let Some(right_region) = right_region {
+                    let right_target = region_query_handler
+                        .select_target(read_preference, right_region)
+                        .instrument(region_span.clone())
+                        .await
+                        .map_err(|e| {
+                            MERGE_SCAN_ERRORS_TOTAL.inc();
+                            DataFusionError::External(Box::new(e))
+                        })?;
+                    if target.peer() != right_target.peer() {
+                        MERGE_SCAN_ERRORS_TOTAL.inc();
+                        Err::<(), DataFusionError>(DataFusionError::Execution(format!(
+                            "Colocated join regions {region_id} and {right_region} select different leader peers"
+                        )))?;
+                    }
+                }
                 let select_target_cost = select_target_start.elapsed();
                 let mut subscriber_rollback =
                     remote_dyn_filter_registry_lease.as_ref().map(|lease| {
@@ -1071,11 +1172,15 @@ impl MergeScanExec {
                             ),
                         )
                     });
-                let mut region_query_ctx = query_context_with_refreshed_initial_dyn_filter_regs(
-                    &query_ctx,
-                    region_id,
-                    &captured_remote_dyn_filters,
-                );
+                let mut region_query_ctx = if colocated.is_some() {
+                    query_ctx.as_ref().clone()
+                } else {
+                    query_context_with_refreshed_initial_dyn_filter_regs(
+                        &query_ctx,
+                        region_id,
+                        &captured_remote_dyn_filters,
+                    )
+                };
                 if live_analyze_metrics || is_explain_analyze {
                     let remote_query_id = region_query_ctx.remote_query_id().map(str::to_string);
                     if let Some(remote_query_id) = remote_query_id {
@@ -1085,6 +1190,18 @@ impl MergeScanExec {
                         );
                     }
                 }
+                let request_prepared_plan =
+                    match (colocated.as_ref(), colocated_plan.as_ref(), right_region) {
+                        (Some(colocated), Some(encoded), Some(right_region)) => Some(
+                            common_query::request::ColocatedRead {
+                                left_name: colocated.left_name.clone(),
+                                right_name: colocated.right_name.clone(),
+                                right_region,
+                            }
+                            .encode(encoded.as_ref()),
+                        ),
+                        _ => prepared_plan.clone(),
+                    };
                 let request = QueryRequest {
                     header: Some(RegionRequestHeader {
                         tracing_context: tracing_context.to_w3c(),
@@ -1095,7 +1212,7 @@ impl MergeScanExec {
                     plan: plan.clone(),
                     // In-process routes inject sources into the logical form, remote routes
                     // ship the bytes encoded once for this stage.
-                    prepared_plan: prepared_plan.clone(),
+                    prepared_plan: request_prepared_plan,
                 };
                 if explain_verbose {
                     common_telemetry::info!(
@@ -1598,6 +1715,17 @@ impl ExecutionPlan for MergeScanExec {
             .map(|filter| filter.filter)
             .collect::<Vec<_>>();
 
+        if self.colocated.is_some() {
+            // A colocated stage spans two tables, so a filter cannot be remapped by
+            // unqualified column name onto one region request.
+            self.captured_remote_dyn_filters.lock().unwrap()[pushdown_phase_slot(phase)].clear();
+            let new_self = Arc::new(self.clone());
+            return Ok(FilterPushdownPropagation {
+                filters: parent_filters.into_iter().map(|_| PushedDown::No).collect(),
+                updated_node: Some(new_self),
+            });
+        }
+
         if !remote_dyn_filter_enabled(&self.query_ctx)? {
             // Reject remote pushdown instead of pretending success: this keeps
             // DataFusion/local dynamic filter semantics intact while disabling
@@ -1683,6 +1811,9 @@ impl DisplayAs for MergeScanExec {
             write!(f, "{}, ", region_id)?;
         }
         write!(f, "]")?;
+        if self.colocated.is_some() {
+            write!(f, ", ColocatedJoin")?;
+        }
 
         if matches!(t, DisplayFormatType::Verbose) {
             let partition_metrics = self.partition_metrics();
@@ -2215,6 +2346,52 @@ mod tests {
     }
 
     #[test]
+    fn legacy_substrait_decoder_rejects_colocated_read() {
+        use prost::Message;
+        use substrait::substrait_proto_df::proto::Plan;
+
+        let plan = Plan::default().encode_to_vec();
+        let read = common_query::request::ColocatedRead {
+            left_name: "l".into(),
+            right_name: "r".into(),
+            right_region: RegionId::new(1025, 3),
+        };
+        assert!(Plan::decode(plan.as_slice()).is_ok());
+        assert!(Plan::decode(read.encode(&plan)).is_err());
+    }
+
+    #[tokio::test]
+    async fn colocated_read_rejects_only_right_leader_downgrading_on_refresh() {
+        let left = vec![route_partition(1024, 1, None)];
+        let mut right = vec![route_partition(1025, 3, None)];
+        let layout = RouteLayout::new(1024, 1024, &left);
+        let table = TableName::new("greptime", "public", "l");
+        let pair = ColocatedScan {
+            pairs: BTreeMap::from([(left[0].region.id, right[0].region.id)]),
+            right_layout: RouteLayout::new(1025, 1025, &right),
+            right_table: TableName::new("greptime", "public", "r"),
+            left_name: "l".into(),
+            right_name: "r".into(),
+        };
+        let (state, _, backend) = route_query_engine_state(1024, left).await;
+        let manager = state.partition_rule_manager().unwrap();
+        put_route(&backend, 1025, right.clone()).await;
+        verify_read_routes(manager, &layout, &table, Some(&pair), false)
+            .await
+            .unwrap();
+        right[0].leader_state = Some(common_meta::rpc::router::LeaderState::Downgrading);
+        put_route(&backend, 1025, right).await;
+        assert!(
+            verify_read_routes(manager, &layout, &table, Some(&pair), true)
+                .await
+                .is_err()
+        );
+        verify_read_routes(manager, &pair.right_layout, &pair.right_table, None, false)
+            .await
+            .unwrap();
+    }
+
+    #[test]
     fn route_layout_ignores_leader_changes_and_detects_reused_region_ids() {
         let table_id = 1024;
         let old_routes = vec![route_partition(table_id, 1, None)];
@@ -2227,6 +2404,8 @@ mod tests {
         });
         leader_changed[0].leader_state = Some(common_meta::rpc::router::LeaderState::Downgrading);
         assert!(layout.matches(table_id, &leader_changed));
+        leader_changed[0].set_ignore_all_writes();
+        assert!(!layout.matches(table_id, &leader_changed));
 
         let lower = partition_col("ts")
             .lt(Value::Int64(150_000))

@@ -13,6 +13,8 @@
 // limitations under the License.
 
 mod analyzer;
+mod colocated_join;
+mod colocated_routes;
 mod commutativity;
 mod dist_join_planner;
 mod dyn_filter_bridge;
@@ -29,6 +31,7 @@ mod remote_dyn_filter_registry;
 mod scan_bounds;
 
 pub use analyzer::{DistPlannerAnalyzer, DistPlannerOptions};
+pub(crate) use colocated_join::ColocatedJoin;
 pub use common_query::logical_plan::MergeScanLogicalPlan;
 pub(crate) use common_query::logical_plan::{MaterializedInput, RemoteDynFilterProducerId};
 pub(crate) use commutativity::requires_single_region_route;

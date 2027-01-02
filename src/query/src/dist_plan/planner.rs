@@ -35,7 +35,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion, TreeNodeVisitor};
 use datafusion_common::{DataFusionError, TableReference};
-use datafusion_expr::{Extension, LogicalPlan, UserDefinedLogicalNode};
+use datafusion_expr::{Expr, Extension, LogicalPlan, UserDefinedLogicalNode};
 use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::series::frame::SeriesIdentityEncoding;
@@ -57,7 +57,7 @@ use crate::dist_plan::dist_join_planner::{PricedJoinRegions, partition_join_scan
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
 use crate::dist_plan::merge_scan::{
-    MergeScanBroadcast, MergeScanExec, RouteLayout, routes_changed_error,
+    ColocatedScan, MergeScanBroadcast, MergeScanExec, RouteLayout, routes_changed_error,
 };
 use crate::dist_plan::merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 use crate::dist_plan::region_pruner::{ConstraintPruner, partition_comparison_matches};
@@ -337,6 +337,33 @@ impl ExtensionPlanner for DistExtensionPlanner {
         session: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        if let Some(join) = node.as_any().downcast_ref::<super::ColocatedJoin>() {
+            let state = session
+                .as_any()
+                .downcast_ref::<SessionState>()
+                .ok_or_else(|| {
+                    DataFusionError::Internal("ColocatedJoin requires a SessionState".into())
+                })?;
+            let ctx = state
+                .config()
+                .get_extension()
+                .unwrap_or_else(QueryContext::arc);
+            let exec = MergeScanExec::new(
+                state,
+                join.table.clone(),
+                join.scan.pairs.keys().copied().collect(),
+                join.remote.clone(),
+                join.remote.schema().as_arrow(),
+                self.region_query_handler.clone(),
+                ctx,
+                session.config().target_partitions(),
+                None,
+                self.enable_per_region_metrics,
+            )?
+            .with_route_layout(join.layout.clone())
+            .with_colocated(join.scan.clone());
+            return Ok(Some(Arc::new(exec)));
+        }
         if let Some(materialized) = node.as_any().downcast_ref::<MaterializedInput>() {
             let schema = materialized
                 .batches()
@@ -590,6 +617,147 @@ impl DistExtensionPlanner {
         self.get_region_plan(table_name, logical_plan, &regional_route)
             .await
             .map(|plan| (plan.regions, plan.series_disjoint))
+    }
+
+    /// Resolve both scans independently, then intersect their static selections only after
+    /// proving the full routes match. Keep both layouts for execution-time validation.
+    pub(crate) async fn colocated_join(
+        &self,
+        remote: &LogicalPlan,
+    ) -> Option<super::ColocatedJoin> {
+        let LogicalPlan::Join(join) = remote else {
+            return None;
+        };
+        let [(Expr::Column(left), Expr::Column(right))] = join.on.as_slice() else {
+            return None;
+        };
+        let (left_name, left_key, l) = self.colocated_side(&join.left, left).await?;
+        let (right_name, right_key, r) = self.colocated_side(&join.right, right).await?;
+        if left_name.table_name == right_name.table_name
+            || l.physical_table_id == r.physical_table_id
+        {
+            return None;
+        }
+        let left_type = &l
+            .table_info
+            .meta
+            .schema
+            .column_schema_by_name(&left_key)?
+            .data_type;
+        if left_type
+            != &r
+                .table_info
+                .meta
+                .schema
+                .column_schema_by_name(&right_key)?
+                .data_type
+        {
+            return None;
+        }
+        let mut pairs = super::colocated_routes::pair_leaders(
+            &l.physical_table_route.region_routes,
+            &r.physical_table_route.region_routes,
+            &left_key,
+            &right_key,
+            left_type,
+        )?;
+        let ls = l.regions.into_iter().collect::<BTreeSet<_>>();
+        let rs = r.regions.into_iter().collect::<BTreeSet<_>>();
+        pairs.retain(|left, right| ls.contains(left) && rs.contains(right));
+        let scan = ColocatedScan {
+            pairs,
+            right_layout: r.route_layout,
+            left_name: left_name.table_name.clone(),
+            right_name: right_name.table_name.clone(),
+            right_table: right_name,
+        };
+        Some(super::ColocatedJoin {
+            remote: remote.clone(),
+            table: left_name,
+            layout: l.route_layout,
+            scan,
+        })
+    }
+
+    async fn colocated_side(
+        &self,
+        plan: &LogicalPlan,
+        key: &datafusion_common::Column,
+    ) -> Option<(TableName, String, RegionReadPlan)> {
+        // Track the join field by ordinal through aliases. Expressions and a row limit
+        // would break the partition proof or change the result of per-region execution.
+        let mut node = plan;
+        let mut index = node.schema().index_of_column(key).ok()?;
+        let mut filters = Vec::new();
+        let scan = loop {
+            node = match node {
+                LogicalPlan::Projection(p) => {
+                    let Expr::Column(column) = p.expr.get(index)? else {
+                        return None;
+                    };
+                    if !p.expr.iter().all(|e| matches!(e, Expr::Column(_))) {
+                        return None;
+                    }
+                    index = p.input.schema().index_of_column(column).ok()?;
+                    &p.input
+                }
+                LogicalPlan::Filter(f) if !f.predicate.is_volatile() => {
+                    filters.push(&f.predicate);
+                    &f.input
+                }
+                LogicalPlan::SubqueryAlias(a)
+                    if a.schema.field(index).name() == a.input.schema().field(index).name() =>
+                {
+                    &a.input
+                }
+                LogicalPlan::TableScan(scan)
+                    if scan.fetch.is_none() && !scan.filters.iter().any(Expr::is_volatile) =>
+                {
+                    break scan;
+                }
+                _ => return None,
+            };
+        };
+        let name = Self::extract_full_table_name(plan).ok()??;
+        if scan.table_name.table() != name.table_name {
+            return None;
+        }
+        let column = scan.projected_schema.field(index).name().clone();
+        // Only bare, name-preserving projections and relation aliases are allowed above.
+        // Group all scan conjuncts for routing. An injected `key IS NOT NULL` would
+        // otherwise prevent integer normalization of the other bounds. The actual
+        // remote plan retains every predicate, including the null guard.
+        let mut routing = scan.clone();
+        routing.filters = filters.into_iter().chain(&scan.filters)
+            .flat_map(datafusion_expr::utils::split_conjunction)
+            .filter(|expr| !matches!(expr, Expr::IsNotNull(inner) if matches!(inner.as_ref(), Expr::Column(c) if c.name == column)))
+            .cloned().collect();
+        let routing = LogicalPlan::TableScan(routing);
+        let regional = crate::promql::planner::native::regional_route_on_plan(&routing).ok()?;
+        let read = self
+            .get_region_plan(&name, &routing, &regional)
+            .await
+            .ok()?;
+        let info = &read.table_info;
+        if info.table_id() != read.physical_table_id
+            || info.meta.engine != "mito"
+            || read
+                .physical_table_route
+                .region_routes
+                .iter()
+                .any(|r| r.region.id.table_id() != info.table_id())
+            || (read.physical_table_route.region_routes.len() > 1
+                && (!info.meta.partition_column_names().eq([&column])
+                    || info
+                        .meta
+                        .schema
+                        .column_schema_by_name(&column)?
+                        .default_constraint()
+                        .is_some()))
+        {
+            return None;
+        }
+        Some((name, column, read))
     }
 
     /// Resolves the pruned region IDs and route layouts for a single partition-filtered inner
