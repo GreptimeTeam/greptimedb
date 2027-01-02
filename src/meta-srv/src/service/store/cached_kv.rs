@@ -100,8 +100,9 @@ impl LeaderCachedKvBackend {
     /// write is dropped from the cache again, and read through later.
     pub async fn load(&self) -> Result<()> {
         for prefix in &CACHE_KEY_PREFIXES[..] {
-            let _timer =
-                metrics::METRIC_META_LEADER_CACHED_KV_LOAD_ELAPSED.with_label_values(&[prefix]);
+            let _timer = metrics::METRIC_META_LEADER_CACHED_KV_LOAD_ELAPSED
+                .with_label_values(&[prefix])
+                .start_timer();
             let ver = self.get_version();
 
             // TODO(weny): Refactors PaginationStream's output to unary output.
@@ -952,6 +953,22 @@ mod tests {
     fn create_leader_cached_kv_backend() -> LeaderCachedKvBackend {
         let store = Arc::new(MemoryKvBackend::new());
         LeaderCachedKvBackend::with_always_leader(store)
+    }
+
+    #[tokio::test]
+    async fn test_load_records_leader_cache_kv_load_histogram() {
+        use common_meta::key::CACHE_KEY_PREFIXES;
+
+        let store = create_leader_cached_kv_backend();
+        let prefix = CACHE_KEY_PREFIXES[0];
+        let histogram =
+            metrics::METRIC_META_LEADER_CACHED_KV_LOAD_ELAPSED.with_label_values(&[prefix]);
+        let before = histogram.get_sample_count();
+        store.load().await.unwrap();
+        assert!(
+            histogram.get_sample_count() > before,
+            "expected load() to observe greptime_meta_leader_cache_kv_load for prefix {prefix}"
+        );
     }
 
     #[tokio::test]
