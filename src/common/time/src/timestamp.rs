@@ -442,6 +442,7 @@ impl Timestamp {
     /// Supported format:
     /// - `2022-09-20T14:16:43.012345Z` (Zulu timezone)
     /// - `2022-09-20T14:16:43.012345+08:00` (Explicit offset)
+    /// - `2022-09-20 14:16:43.012345+08` (Explicit offset with optional minutes)
     /// - `2022-09-20T14:16:43.012345` (The given timezone, with T)
     /// - `2022-09-20T14:16:43` (Zulu timezone, no fractional seconds, with T)
     /// - `2022-09-20 14:16:43.012345Z` (Zulu timezone, without T)
@@ -455,7 +456,11 @@ impl Timestamp {
             return Timestamp::from_chrono_datetime(ts.naive_utc())
                 .context(ParseTimestampSnafu { raw: s });
         }
-        if let Ok(ts) = DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%:z") {
+        if let Ok(ts) = DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%#z") {
+            return Timestamp::from_chrono_datetime(ts.naive_utc())
+                .context(ParseTimestampSnafu { raw: s });
+        }
+        if let Ok(ts) = DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%#z") {
             return Timestamp::from_chrono_datetime(ts.naive_utc())
                 .context(ParseTimestampSnafu { raw: s });
         }
@@ -1003,6 +1008,34 @@ mod tests {
             "2020-09-08T13:42:29.0042+08:00",
             "2020-09-08 05:42:29.004200",
         );
+    }
+
+    #[test]
+    fn test_from_str_two_digit_offset() {
+        // Two-digit hour offsets (as emitted by PostgreSQL timestamptz / pg_dump)
+        check_from_str("2026-12-01 10:00:00.5+08", "2026-12-01 02:00:00.500");
+        check_from_str("2026-12-01 10:00:00+08", "2026-12-01 02:00:00");
+        check_from_str("2026-12-01 10:00:00.5-05", "2026-12-01 15:00:00.500");
+        check_from_str("2026-12-01 10:00:00+00", "2026-12-01 10:00:00");
+        check_from_str("2026-12-01T10:00:00.5+08", "2026-12-01 02:00:00.500");
+        check_from_str("2026-12-01T10:00:00+08", "2026-12-01 02:00:00");
+        check_from_str("2026-12-01T10:00:00.5-05", "2026-12-01 15:00:00.500");
+        check_from_str("2026-12-01T10:00:00+0800", "2026-12-01 02:00:00");
+
+        // Explicit two-digit offset must override the session timezone
+        let new_york = Timezone::from_tz_string("America/New_York").unwrap();
+        let ts = Timestamp::from_str("2026-12-01 10:00:00.5+08", Some(&new_york)).unwrap();
+        assert_eq!(
+            "2026-12-01 02:00:00.500",
+            ts.to_chrono_datetime().unwrap().to_string()
+        );
+
+        // Invalid offsets must still be rejected
+        assert!(Timestamp::from_str_utc("2026-12-01 10:00:00.5+24").is_err());
+        assert!(Timestamp::from_str_utc("2026-12-01 10:00:00.5+8").is_err());
+        assert!(Timestamp::from_str_utc("2026-12-01 10:00:00.5+08:60").is_err());
+        assert!(Timestamp::from_str_utc("2026-12-01 10:00:00.5+08:0").is_err());
+        assert!(Timestamp::from_str_utc("2026-12-01 10:00:00.5+08extra").is_err());
     }
 
     #[test]

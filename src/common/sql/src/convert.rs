@@ -897,10 +897,38 @@ mod test {
             }
         }
 
+        match call_parse_string_to_value!(
+            "timestamp_col",
+            "2022-02-22T00:01:01+08".to_string(),
+            ConcreteDataType::timestamp_datatype(TimeUnit::Nanosecond)
+        )? {
+            Value::Timestamp(ts) => {
+                assert_eq!(1645459261000000000, ts.value());
+                assert_eq!(TimeUnit::Nanosecond, ts.unit());
+            }
+            _ => {
+                unreachable!()
+            }
+        }
+
+        match call_parse_string_to_value!(
+            "timestamp_col",
+            "2026-12-01 10:00:00.5+08".to_string(),
+            ConcreteDataType::timestamp_datatype(TimeUnit::Millisecond)
+        )? {
+            Value::Timestamp(ts) => {
+                assert_eq!(1796090400500, ts.value());
+                assert_eq!(TimeUnit::Millisecond, ts.unit());
+            }
+            _ => {
+                unreachable!()
+            }
+        }
+
         assert!(
             call_parse_string_to_value!(
                 "timestamp_col",
-                "2022-02-22T00:01:01+08".to_string(),
+                "2022-02-22T00:01:01+24".to_string(),
                 ConcreteDataType::timestamp_datatype(TimeUnit::Nanosecond)
             )
             .is_err()
