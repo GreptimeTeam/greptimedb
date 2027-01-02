@@ -228,9 +228,24 @@ fn build_calc_fn(
                     )*
                 }
 
-                let mut result_array = Vec::new();
-                for index in 0..#first_range_array_name.len(){
-                    #( let #param_names = #range_array_names.get(index).unwrap().as_any().downcast_ref::<#unref_param_types>().unwrap().clone(); )*
+                // Slice the concrete arrays to avoid allocating an ArrayRef per
+                // argument and window. An empty batch never needs the values.
+                if #first_range_array_name.is_empty() {
+                    return Ok(ColumnarValue::Array(Arc::new(#ret_type::new_null(0))));
+                }
+                #(
+                    let #param_names = #range_array_names.values().as_any()
+                        .downcast_ref::<#unref_param_types>().unwrap();
+                )*
+
+                let mut result_array = Vec::with_capacity(#first_range_array_name.len());
+                for index in 0..#first_range_array_name.len() {
+                    #(
+                        let #param_names = {
+                            let (offset, length) = #range_array_names.get_offset_length(index).unwrap();
+                            #param_names.slice(offset, length)
+                        };
+                    )*
 
                     // check element len
                     {

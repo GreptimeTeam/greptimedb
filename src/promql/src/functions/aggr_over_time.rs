@@ -1188,7 +1188,7 @@ mod test {
         )
     }
 
-    fn assert_specialized_matches_oracle(
+    fn assert_matches_slice_oracle(
         udf: ScalarUDF,
         kernel: fn(&TimestampMillisecondArray, &Float64Array) -> Option<f64>,
     ) {
@@ -1226,11 +1226,62 @@ mod test {
     }
 
     #[test]
+    fn generic_range_udfs_match_slice_oracles() {
+        assert_matches_slice_oracle(SumOverTime::scalar_udf(), sum_over_time);
+        assert_matches_slice_oracle(AvgOverTime::scalar_udf(), avg_over_time);
+        assert_matches_slice_oracle(StdvarOverTime::scalar_udf(), stdvar_over_time);
+        assert_matches_slice_oracle(StddevOverTime::scalar_udf(), stddev_over_time);
+    }
+
+    #[test]
+    fn generic_range_udf_skips_downcasts_for_empty_inputs() {
+        // An empty batch has no typed window to evaluate.
+        let empty = || RangeArray::from_ranges(Arc::new(Float64Array::new_null(0)), []).unwrap();
+        let result = invoke_range_udf(SumOverTime::scalar_udf(), empty(), empty()).unwrap();
+        let array = extract_array(&result).unwrap();
+        assert!(array.is_empty());
+        assert_eq!(array.data_type(), &DataType::Float64);
+
+        // Batch length validation must still precede the empty result and downcasts.
+        let one = RangeArray::from_ranges(Arc::new(Float64Array::new_null(0)), [(0, 0)]).unwrap();
+        let error = invoke_range_udf(SumOverTime::scalar_udf(), empty(), one).unwrap_err();
+        crate::functions::test_util::assert_execution_error(
+            error,
+            "RangeArray have different lengths in PromQL function prom_sum_over_time: array1=0, array2=1",
+        );
+    }
+
+    #[test]
+    fn stdvar_range_udf_does_not_turn_computed_nan_into_a_stale_marker() {
+        use crate::functions::test_util::STALE_NAN;
+
+        let times = Arc::new(TimestampMillisecondArray::from_iter_values(0..3));
+        let values = Arc::new(Float64Array::from(vec![f64::NAN, STALE_NAN, f64::INFINITY]));
+        let ranges = [(0, 2), (1, 2), (0, 3)];
+        let result = invoke_range_udf(
+            StdvarOverTime::scalar_udf(),
+            RangeArray::from_ranges(times, ranges).unwrap(),
+            RangeArray::from_ranges(values, ranges).unwrap(),
+        )
+        .unwrap();
+        let array = extract_array(&result).unwrap();
+        let output = array.as_any().downcast_ref::<Float64Array>().unwrap();
+        assert_eq!(output.len(), ranges.len());
+        for value in output.iter() {
+            // Arithmetic may propagate different quiet NaN payloads. Prometheus
+            // recognizes only one exact signaling NaN as a stale marker.
+            let value = value.unwrap();
+            assert!(value.is_nan());
+            assert_ne!(value.to_bits(), STALE_NAN.to_bits());
+        }
+    }
+
+    #[test]
     fn specialized_presence_range_udfs_match_slice_oracles() {
-        assert_specialized_matches_oracle(CountOverTime::scalar_udf(), count_over_time);
-        assert_specialized_matches_oracle(LastOverTime::scalar_udf(), last_over_time);
-        assert_specialized_matches_oracle(AbsentOverTime::scalar_udf(), absent_over_time);
-        assert_specialized_matches_oracle(PresentOverTime::scalar_udf(), present_over_time);
+        assert_matches_slice_oracle(CountOverTime::scalar_udf(), count_over_time);
+        assert_matches_slice_oracle(LastOverTime::scalar_udf(), last_over_time);
+        assert_matches_slice_oracle(AbsentOverTime::scalar_udf(), absent_over_time);
+        assert_matches_slice_oracle(PresentOverTime::scalar_udf(), present_over_time);
     }
 
     #[test]
