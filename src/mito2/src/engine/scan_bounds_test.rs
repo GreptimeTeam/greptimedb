@@ -413,6 +413,53 @@ async fn test_rfc_11016_cold_and_hot_dense_matrix_and_memtable_non_append() {
     )
     .await;
 
+    // The manifest spans both hosts. Only a cached footer can split them.
+    let b_12 = (1..=2)
+        .map(|i| u64::try_from(parquet_meta.row_group(i).compressed_size()).unwrap())
+        .sum::<u64>()
+        .min(b_file);
+    let dict_b = ScalarValue::Dictionary(
+        Box::new(ArrowDataType::UInt32),
+        Box::new(ScalarValue::Utf8(Some("b".to_string()))),
+    );
+    for filter in [
+        col("host").lt(lit("b")),
+        col("host").lt_eq(lit("a")),
+        lit(dict_b).gt(col("host")),
+        lit("a").gt_eq(Expr::Cast(Cast::new(
+            Box::new(col("host")),
+            ArrowDataType::Utf8,
+        ))),
+        col("host").gt_eq(lit("a")).and(col("host").lt(lit("b"))),
+    ] {
+        check_cold_and_hot(vec![filter], Some((300, b_file)), Some((100, b_0))).await;
+    }
+    for filter in [
+        col("host").gt(lit("a")),
+        col("host").gt_eq(lit("b")),
+        lit("a").lt(col("host")),
+        lit("b").lt_eq(col("host")),
+    ] {
+        check_cold_and_hot(vec![filter], Some((300, b_file)), Some((200, b_12))).await;
+    }
+
+    // An exclusive endpoint at the file boundary can prune even with cold footers.
+    for filter in [
+        col("host").lt(lit("a")),
+        col("host").gt(lit("b")),
+        col("host").gt_eq(lit("b")).and(col("host").lt(lit("b"))),
+        col("host").eq(lit("a")).and(col("host").gt(lit("a"))),
+    ] {
+        check_cold_and_hot(vec![filter], Some((0, 0)), Some((0, 0))).await;
+    }
+    // A time and a key constraint can exclude different groups in the same SST.
+    check_cold_and_hot(
+        vec![col("host").lt(lit("b")).and(col("ts").gt_eq(ts_ms(50)))],
+        Some((300, b_file)),
+        Some((0, 0)),
+    )
+    .await;
+
     // Row 7 (Dense half): Disjoint leading key `host = 'z'` -> Cold `(0, 0)`, Hot `(0, 0)`
     check_cold_and_hot(vec![col("host").eq(lit("z"))], Some((0, 0)), Some((0, 0))).await;
 
@@ -469,6 +516,15 @@ async fn test_rfc_11016_cold_and_hot_dense_matrix_and_memtable_non_append() {
         vec![col("ts").gt_eq(ts_ms(10)).and(col("ts").lt(ts_ms(20)))],
         Some((350, b_file + b_mem)),
         Some((150, b_0 + b_mem)),
+    )
+    .await;
+
+    // Memtable statistics have no key bounds. Even when the SST is disjoint,
+    // all 50 in-memory rows remain in the upper bound.
+    check_cold_and_hot(
+        vec![col("host").gt(lit("b"))],
+        Some((50, b_mem)),
+        Some((50, b_mem)),
     )
     .await;
 
