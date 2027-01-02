@@ -16,9 +16,11 @@ pub(crate) mod batch_aggregator;
 pub(crate) mod scan;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::time::Duration;
 
 use common_meta::DatanodeId;
 use common_meta::affinity::{AffinityFallback, AffinityRequirements, AffinityResolver};
+use common_meta::distributed_time_constants::default_distributed_time_constants;
 use common_meta::key::TableMetadataManagerRef;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::peer::Peer;
@@ -27,6 +29,7 @@ use common_time::util::current_time_millis;
 use snafu::ResultExt;
 use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
+use tokio::time::{Instant, sleep};
 
 use crate::error::{self, Result};
 use crate::key::NodeSchedulingRole;
@@ -83,10 +86,13 @@ pub(crate) async fn read_route_to_drain(
     }))
 }
 
-/// Returns an error if the drain exceeded its deadline.
-pub(crate) fn ensure_drain_deadline(ctx: &Context) -> Result<()> {
-    if current_time_millis() < ctx.persistent_ctx.deadline_ms {
-        return Ok(());
+/// Returns the remaining drain budget or an error if the deadline has elapsed.
+pub(crate) fn ensure_drain_deadline(ctx: &Context) -> Result<Duration> {
+    let now = current_time_millis();
+    if now < ctx.persistent_ctx.deadline_ms {
+        return Ok(Duration::from_millis(
+            ctx.persistent_ctx.deadline_ms.abs_diff(now),
+        ));
     }
 
     error::ExceededDeadlineSnafu {
@@ -141,6 +147,9 @@ pub(crate) async fn assign_pinned_peer(
 pub(crate) struct SelectionInputs {
     affinity: Option<AffinityRequirements>,
     excluded_peer_ids: HashSet<DatanodeId>,
+    /// Deadline for allowing datanode heartbeats to arrive after a leader change.
+    /// Shared across selection groups so unplaceable groups do not each wait a full lease.
+    candidate_deadline: Instant,
 }
 
 impl SelectionInputs {
@@ -158,6 +167,7 @@ impl SelectionInputs {
         Ok(Self {
             affinity,
             excluded_peer_ids,
+            candidate_deadline: Instant::now() + default_distributed_time_constants().node_lease,
         })
     }
 }
@@ -235,21 +245,36 @@ async fn select_peers_for_group(
 ) -> Result<Vec<(RegionId, Peer)>> {
     let mut exclude_peer_ids = inputs.excluded_peer_ids.clone();
     exclude_peer_ids.extend(region_exclusions);
-    let peers = match common::select_peers_for_group(
-        &ctx.selector,
-        selector_ctx,
-        SelectionAffinity::from_requirements(inputs.affinity.as_ref()),
-        regions.len(),
-        exclude_peer_ids,
-        None,
-    )
-    .await
-    {
-        Ok(peers) => peers,
-        Err(error) => {
-            ctx.handle_migration_error(error, &regions)?;
-            return Ok(Vec::new());
+    let mut backoff = Duration::from_millis(100);
+    let peers = loop {
+        ensure_drain_deadline(ctx)?;
+        let peers = match common::select_peers_for_group(
+            &ctx.selector,
+            selector_ctx,
+            SelectionAffinity::from_requirements(inputs.affinity.as_ref()),
+            regions.len(),
+            exclude_peer_ids.clone(),
+            None,
+        )
+        .await
+        {
+            Ok(peers) => peers,
+            Err(error) => {
+                ctx.handle_migration_error(error, &regions)?;
+                return Ok(Vec::new());
+            }
+        };
+        let drain_remaining = ensure_drain_deadline(ctx)?;
+        let candidate_remaining = inputs
+            .candidate_deadline
+            .saturating_duration_since(Instant::now());
+        if peers.len() >= regions.len() || candidate_remaining.is_zero() {
+            break peers;
         }
+
+        // Retries the whole group before recording any unplaced regions.
+        sleep(backoff.min(candidate_remaining).min(drain_remaining)).await;
+        backoff = (backoff * 2).min(Duration::from_secs(1));
     };
 
     if peers.len() < regions.len() {
@@ -274,10 +299,15 @@ fn no_migration_target(node_id: DatanodeId, regions: &[RegionId]) -> error::Erro
 mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
+    use common_meta::distributed_time_constants::default_distributed_time_constants;
     use common_meta::peer::Peer;
     use common_meta::rpc::router::RegionRoute;
+    use common_time::util::current_time_millis;
     use store_api::storage::RegionId;
+    use tokio::time::Instant;
 
     use crate::error;
     use crate::key::NodeSchedulingRole;
@@ -302,6 +332,119 @@ mod tests {
         };
         assert_eq!(targets.len(), 1);
         Ok(targets.remove(0).1)
+    }
+
+    #[derive(Default)]
+    struct ShortSelector {
+        peers: Vec<Peer>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Selector for ShortSelector {
+        type Context = SelectorContext;
+        type Output = Vec<Peer>;
+
+        async fn select(
+            &self,
+            _ctx: &SelectorContext,
+            opts: SelectorOptions<'_>,
+        ) -> error::Result<Vec<Peer>> {
+            assert!(self.peers.len() < opts.min_required_items());
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.peers.clone())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_candidate_wait_exhausted() {
+        let env = TestEnv::new().await;
+        let regions = [RegionId::new(1024, 1), RegionId::new(1024, 2)];
+        let lease = default_distributed_time_constants().node_lease;
+        for strategy in [
+            DrainDatanodeStrategy::FailFast,
+            DrainDatanodeStrategy::TryAll,
+        ] {
+            for peers in [vec![], vec![Peer::empty(2)]] {
+                let mut ctx = env.context(new_persistent_context(None, strategy));
+                let selector = Arc::new(ShortSelector {
+                    peers,
+                    ..Default::default()
+                });
+                ctx.selector = selector.clone();
+                let inputs = utils::SelectionInputs::load(None, &ctx.node_scheduling_manager, 1)
+                    .await
+                    .unwrap();
+                let routes = regions.map(|id| leader_region(id, 1)).to_vec();
+                let start = Instant::now();
+                let result = utils::select_peers(&mut ctx, &inputs, routes).await;
+                assert!(start.elapsed() >= lease);
+                assert!(start.elapsed() < lease + Duration::from_secs(1));
+                assert!(selector.calls.load(Ordering::Relaxed) > 1);
+                let unplaced = &regions[selector.peers.len()..];
+                match strategy {
+                    DrainDatanodeStrategy::FailFast => {
+                        let error = result.unwrap_err();
+                        assert!(!error.is_retryable());
+                        assert!(matches!(
+                            error,
+                            error::Error::DrainDatanodeAbort { failed_regions, .. }
+                                if failed_regions == unplaced
+                        ));
+                    }
+                    DrainDatanodeStrategy::TryAll => {
+                        let expected = regions
+                            .into_iter()
+                            .zip(selector.peers.clone())
+                            .collect::<Vec<_>>();
+                        assert_eq!(expected, result.unwrap());
+                        assert_eq!(unplaced, ctx.volatile_ctx.failed_regions);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_candidate_wait_shared_across_groups() {
+        let env = TestEnv::new().await;
+        let mut ctx = env.context(new_persistent_context(None, DrainDatanodeStrategy::TryAll));
+        let selector = Arc::new(ShortSelector::default());
+        ctx.selector = selector.clone();
+        let inputs = utils::SelectionInputs::load(None, &ctx.node_scheduling_manager, 1)
+            .await
+            .unwrap();
+        let r1 = RegionId::new(1024, 1);
+        let r2 = RegionId::new(1024, 2);
+        let routes = vec![leader_region(r1, 1), follower_region(r2, 2, 1)];
+        let lease = default_distributed_time_constants().node_lease;
+        let start = Instant::now();
+        let result = utils::select_peers(&mut ctx, &inputs, routes).await;
+        let elapsed = start.elapsed();
+        assert!(elapsed >= lease);
+        assert!(elapsed < lease + Duration::from_secs(1));
+        assert!(result.unwrap().is_empty());
+        assert_eq!(vec![r1, r2], ctx.volatile_ctx.failed_regions);
+        assert!(selector.calls.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[tokio::test]
+    async fn test_drain_deadline_during_candidate_wait() {
+        let env = TestEnv::new().await;
+        let mut ctx = env.context(new_persistent_context(None, DrainDatanodeStrategy::TryAll));
+        let selector = Arc::new(ShortSelector::default());
+        ctx.selector = selector.clone();
+        let inputs = utils::SelectionInputs::load(None, &ctx.node_scheduling_manager, 1)
+            .await
+            .unwrap();
+        let routes = vec![leader_region(RegionId::new(1024, 1), 1)];
+        ctx.persistent_ctx.deadline_ms = current_time_millis() + 1000;
+        let error = utils::select_peers(&mut ctx, &inputs, routes)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, error::Error::ExceededDeadline { .. }));
+        assert!(selector.calls.load(Ordering::Relaxed) >= 1);
+        assert!(ctx.volatile_ctx.failed_regions.is_empty());
     }
 
     #[tokio::test]
