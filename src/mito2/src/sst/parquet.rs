@@ -2650,6 +2650,29 @@ mod tests {
         assert!(cached.contains_row_group(2));
         assert!(cached.contains_row_group(3));
 
+        // Simulate two successive index appliers. The first excludes the
+        // entire file, so even the cached result above need not be looked up.
+        let no_match = build_inverted_index_applier(&[col("tag_0").eq(lit("missing"))]);
+        let builder = ParquetReaderBuilder::new(
+            FILE_DIR.to_string(),
+            PathType::Bare,
+            handle.clone(),
+            object_store.clone(),
+        )
+        .inverted_index_appliers([no_match, inverted_index_applier])
+        .cache(CacheStrategy::EnableAll(cache.clone()));
+        let mut metrics = ReaderMetrics::default();
+        assert!(
+            builder
+                .build_reader_input(&mut metrics)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(metrics.filter_metrics.rg_inverted_filtered, 4);
+        assert_eq!(metrics.filter_metrics.inverted_index_cache_miss, 1);
+        assert_eq!(metrics.filter_metrics.inverted_index_cache_hit, 0);
+
         // Data: ts tag_0 tag_1
         // Data: 0-20 [a, d]
         //       0-20 [b, d]

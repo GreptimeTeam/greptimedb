@@ -672,8 +672,10 @@ mod tests {
     use crate::access_layer::RegionFilePathFactory;
     use crate::read::{Batch, BatchColumn};
     use crate::sst::file::{RegionFileId, RegionIndexId};
-    use crate::sst::index::fulltext_index::applier::FulltextIndexApplier;
     use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, FulltextTerm};
+    use crate::sst::index::fulltext_index::applier::{
+        FulltextIndexApplier, FulltextIndexApplyMetrics,
+    };
     use crate::sst::index::puffin_manager::PuffinManagerFactory;
 
     #[tokio::test]
@@ -870,6 +872,49 @@ mod tests {
                         );
                     }
                 }
+            }
+
+            // Native postings can prove absence without false positives. Once
+            // one path rules out the group, the second blob need not be opened.
+            if backend == FulltextBackend::Tantivy {
+                let requests = hints
+                    .iter()
+                    .map(|hint| {
+                        let target = IndexTarget::new_json_path(1, hint.path.clone()).unwrap();
+                        let request = FulltextRequest {
+                            terms: vec![FulltextTerm {
+                                col_lowered: false,
+                                term: "absent".into(),
+                            }],
+                            ..Default::default()
+                        };
+                        (target, request)
+                    })
+                    .collect();
+                let applier = FulltextIndexApplier::new(
+                    "json_test".into(),
+                    PathType::Bare,
+                    store,
+                    requests,
+                    factory,
+                    &metadata,
+                );
+                let requests = applier.compatible_requests_for_sst(&metadata).unwrap();
+                assert_eq!(requests.len(), 2);
+                let mut metrics = FulltextIndexApplyMetrics::default();
+                let groups = applier
+                    .apply_coarse(
+                        index_id,
+                        None,
+                        [(4, true)].into_iter(),
+                        &requests,
+                        Some(&mut metrics),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(groups, vec![(0, vec![])]);
+                assert_eq!(metrics.blob_cache_miss, 1);
             }
         }
     }

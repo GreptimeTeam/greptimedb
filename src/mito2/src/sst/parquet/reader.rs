@@ -1368,6 +1368,9 @@ impl ParquetReaderBuilder {
             &self.inverted_index_appliers[..]
         };
         for index_applier in appliers.iter().flatten() {
+            if output.is_empty() {
+                break;
+            }
             let Ok(Some(plan)) = index_applier
                 .plan_for_sst(sst_metadata)
                 .inspect_err(|e| warn!(e; "failed to build compatible plan for sst"))
@@ -1461,6 +1464,9 @@ impl ParquetReaderBuilder {
             &self.bloom_filter_index_appliers[..]
         };
         for index_applier in appliers.iter().flatten() {
+            if output.is_empty() {
+                break;
+            }
             let Some(compatible_predicates) =
                 index_applier.compatible_predicate_for_sst(sst_metadata)
             else {
@@ -1552,6 +1558,9 @@ impl ParquetReaderBuilder {
             &self.fulltext_index_appliers[..]
         };
         for index_applier in appliers.iter().flatten() {
+            if output.is_empty() {
+                break;
+            }
             // Filter out index requests incompatible with this SST.
             let Some(requests) = index_applier
                 .compatible_requests_for_sst(sst_metadata, self.file_handle.meta_ref())
