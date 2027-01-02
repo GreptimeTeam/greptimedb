@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
+use common_meta::key::flow::flow_state::LastExecutionError;
 use common_telemetry::debug;
 use common_time::Timestamp;
 use datatypes::value::Value;
@@ -46,6 +47,8 @@ pub struct TaskState {
     last_query_duration: Duration,
     /// Last successful execution time in unix timestamp milliseconds.
     last_exec_time_millis: Option<i64>,
+    /// Last execution error, if any.
+    last_exec_error: Option<LastExecutionError>,
     /// First execution time in unix timestamp milliseconds, set once.
     start_time_millis: Option<i64>,
     /// Dirty Time windows need to be updated
@@ -81,6 +84,7 @@ impl TaskState {
             last_update_time: Instant::now(),
             last_query_duration: Duration::from_secs(0),
             last_exec_time_millis: None,
+            last_exec_error: None,
             start_time_millis: None,
             dirty_time_windows,
             checkpoint_mode: CheckpointMode::FullSnapshot,
@@ -116,6 +120,21 @@ impl TaskState {
 
     pub fn last_execution_time_millis(&self) -> Option<i64> {
         self.last_exec_time_millis
+    }
+
+    pub fn last_execution_error(&self) -> Option<LastExecutionError> {
+        self.last_exec_error.clone()
+    }
+
+    pub fn set_last_execution_error(&mut self, error: Option<String>) {
+        if let Some(message) = error {
+            self.last_exec_error = Some(LastExecutionError {
+                message,
+                occurred_at_millis: common_time::util::current_time_millis(),
+            });
+        } else {
+            self.last_exec_error = None;
+        }
     }
 
     /// First execution time in unix timestamp milliseconds, set once.

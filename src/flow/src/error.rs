@@ -23,6 +23,7 @@ use common_error::{
     GREPTIME_DB_HEADER_ERROR_RETRY_HINT, define_into_tonic_status, from_err_code_msg_to_header,
 };
 use common_macro::stack_trace_debug;
+use common_query::error::datafusion_status_code;
 use common_telemetry::common_error::ext::ErrorExt;
 use common_telemetry::common_error::status_code::StatusCode;
 use snafu::{Location, Snafu};
@@ -300,9 +301,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
-            Self::JoinTask { .. } | Self::Datafusion { .. } => StatusCode::Internal,
+            Self::JoinTask { .. } => StatusCode::Internal,
             Self::NoAvailableFrontend { .. } => StatusCode::StorageUnavailable,
             Self::FlowNotRecovered { .. } => StatusCode::IllegalState,
+            Self::Datafusion { raw, .. } => datafusion_status_code::<Self>(raw, None),
             Self::FlowAlreadyExist { .. } => StatusCode::TableAlreadyExists,
             Self::TableNotFound { .. }
             | Self::TableNotFoundMeta { .. }

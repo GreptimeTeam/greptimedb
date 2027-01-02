@@ -16,8 +16,8 @@ use std::sync::{Arc, Weak};
 
 pub use catalog_api::information_schema::flows::{
     COMMENT, CREATED_TIME, EXPIRE_AFTER, FLOW_DEFINITION, FLOW_ID, FLOW_NAME, FLOWNODE_ADDRS,
-    FLOWNODE_IDS, LAST_EXECUTION_TIME, OPTIONS, SINK_TABLE_NAME, SOURCE_TABLE_IDS,
-    SOURCE_TABLE_NAMES, STATE_SIZE, TABLE_CATALOG, UPDATED_TIME,
+    FLOWNODE_IDS, LAST_EXECUTION_ERROR, LAST_EXECUTION_ERROR_TIME, LAST_EXECUTION_TIME, OPTIONS,
+    SINK_TABLE_NAME, SOURCE_TABLE_IDS, SOURCE_TABLE_NAMES, STATE_SIZE, TABLE_CATALOG, UPDATED_TIME,
 };
 use common_catalog::consts::INFORMATION_SCHEMA_FLOW_TABLE_ID;
 use common_error::ext::BoxedError;
@@ -110,6 +110,12 @@ impl InformationSchemaFlows {
                 ),
                 (SOURCE_TABLE_NAMES, CDT::string_datatype(), true),
                 (FLOWNODE_ADDRS, CDT::string_datatype(), true),
+                (LAST_EXECUTION_ERROR, CDT::string_datatype(), true),
+                (
+                    LAST_EXECUTION_ERROR_TIME,
+                    CDT::timestamp_millisecond_datatype(),
+                    true,
+                ),
             ]
             .into_iter()
             .map(|(name, ty, nullable)| ColumnSchema::new(name, ty, nullable))
@@ -224,6 +230,8 @@ struct InformationSchemaFlowsBuilder {
     last_execution_time: TimestampMillisecondVectorBuilder,
     source_table_names: StringVectorBuilder,
     flownode_addr_groups: StringVectorBuilder,
+    last_execution_error: StringVectorBuilder,
+    last_execution_error_time: TimestampMillisecondVectorBuilder,
 }
 
 impl InformationSchemaFlowsBuilder {
@@ -253,6 +261,10 @@ impl InformationSchemaFlowsBuilder {
             created_time: TimestampMillisecondVectorBuilder::with_capacity(INIT_CAPACITY),
             updated_time: TimestampMillisecondVectorBuilder::with_capacity(INIT_CAPACITY),
             last_execution_time: TimestampMillisecondVectorBuilder::with_capacity(INIT_CAPACITY),
+            last_execution_error: StringVectorBuilder::with_capacity(INIT_CAPACITY),
+            last_execution_error_time: TimestampMillisecondVectorBuilder::with_capacity(
+                INIT_CAPACITY,
+            ),
             source_table_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             flownode_addr_groups: StringVectorBuilder::with_capacity(INIT_CAPACITY),
         }
@@ -381,6 +393,20 @@ impl InformationSchemaFlowsBuilder {
                     .get(&flow_id)
                     .map(|v| TimestampMillisecond::new(*v))
             }));
+        self.last_execution_error
+            .push(flow_stat.as_ref().and_then(|state| {
+                state
+                    .last_exec_error_map
+                    .get(&flow_id)
+                    .map(|v| v.message.as_str())
+            }));
+        self.last_execution_error_time
+            .push(flow_stat.as_ref().and_then(|state| {
+                state
+                    .last_exec_error_map
+                    .get(&flow_id)
+                    .map(|v| TimestampMillisecond::new(v.occurred_at_millis))
+            }));
         let flownode_addrs = self
             .flow_metadata_manager
             .flownode_addrs(flow_id)
@@ -420,6 +446,8 @@ impl InformationSchemaFlowsBuilder {
             Arc::new(self.last_execution_time.finish()),
             Arc::new(self.source_table_names.finish()),
             Arc::new(self.flownode_addr_groups.finish()),
+            Arc::new(self.last_execution_error.finish()),
+            Arc::new(self.last_execution_error_time.finish()),
         ];
         RecordBatch::new(self.schema.clone(), columns).context(CreateRecordBatchSnafu)
     }

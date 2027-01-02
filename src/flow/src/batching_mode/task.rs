@@ -20,7 +20,8 @@ use api::v1::{CreateTableExpr, TableName};
 use catalog::CatalogManagerRef;
 use catalog::kvbackend::KvBackendCatalogManager;
 use client::OutputWithMetrics;
-use common_error::ext::BoxedError;
+use common_error::ext::{BoxedError, ErrorExt};
+use common_meta::key::flow::flow_state::LastExecutionError;
 use common_meta::key::schema_name::SchemaNameKey;
 use common_query::OutputData;
 use common_query::logical_plan::breakup_insert_plan;
@@ -80,6 +81,8 @@ use crate::{Error, FlowId};
 
 mod ckpt;
 mod inc;
+
+const MAX_LAST_EXECUTION_ERROR_BYTES: usize = 1024;
 
 /// Returns the current wall-clock Unix timestamp in seconds.
 fn wall_clock_unix_secs() -> i64 {
@@ -505,6 +508,10 @@ impl BatchingTask {
 
     pub fn last_execution_time_millis(&self) -> Option<i64> {
         self.state.read().unwrap().last_execution_time_millis()
+    }
+
+    pub fn last_execution_error(&self) -> Option<LastExecutionError> {
+        self.state.read().unwrap().last_execution_error()
     }
 
     pub fn start_time_millis(&self) -> Option<i64> {
@@ -1106,6 +1113,27 @@ impl BatchingTask {
             .await
     }
 
+    /// Updates or clears the last execution error in `TaskState` based on `out`.
+    ///
+    /// The default execution path calls this automatically; custom `BatchingExecution`
+    /// implementations that bypass the default execution path must call this before
+    /// releasing `BatchingExecutionGuard` to populate or clear the error status.
+    ///
+    /// `Ok(None)` preserves any previously recorded error; only `Ok(Some(_))` clears it.
+    pub fn set_last_execution_error(&self, out: &ExecuteOnceOutcome) {
+        let res = &out.result;
+        if let Ok(None) = res {
+            return;
+        }
+        let err_msg = if let Err(error) = res {
+            Some(limit_error_size(error))
+        } else {
+            None
+        };
+        let mut guard = self.state.write().unwrap();
+        guard.set_last_execution_error(err_msg);
+    }
+
     /// Executes the default flow evaluation. Caller owns the execution guard.
     async fn execute_once_default_unlocked(
         &self,
@@ -1116,10 +1144,12 @@ impl BatchingTask {
         let new_query = match self.gen_insert_plan_unlocked(engine, max_window_cnt).await {
             Ok(new_query) => new_query,
             Err(err) => {
-                return ExecuteOnceOutcome {
+                let res = ExecuteOnceOutcome {
                     new_query: None,
                     result: Err(err),
                 };
+                self.set_last_execution_error(&res);
+                return res;
             }
         };
 
@@ -1137,11 +1167,19 @@ impl BatchingTask {
             if res.is_err() {
                 self.handle_executed_query_failure(Some(&new_query));
             }
-            ExecuteOnceOutcome {
+            // `execute_logical_plan_unlocked` may return `Ok(None)` when a round is
+            // skipped (e.g. an unsafe incremental delta fallback); `set_last_execution_error`
+            // preserves any previously recorded error on `Ok(None)` and only clears it on
+            // `Ok(Some(_))`.
+            let out = ExecuteOnceOutcome {
                 new_query: Some(new_query),
                 result: res,
-            }
+            };
+            self.set_last_execution_error(&out);
+            out
         } else {
+            // No dirty data to execute: keep any previously recorded execution error rather
+            // than treating an idle round as a successful recovery.
             debug!("Generate no query");
             ExecuteOnceOutcome {
                 new_query: None,
@@ -1787,6 +1825,8 @@ impl BatchingTask {
         engine: QueryEngineRef,
         frontend_client: Arc<FrontendClient>,
     ) {
+        // TODO: Early exits on invalid schedule config or cursor currently only log a warning;
+        // persisting them to `last_execution_error` is deferred to a follow-up.
         let flow_id_str = self.config.flow_id.to_string();
 
         let schedule = match &self.config.eval_schedule {
@@ -2080,10 +2120,12 @@ impl BatchingTask {
         let scheduled_time_millis = match scheduled_time_millis(scheduled_time_secs) {
             Ok(millis) => millis,
             Err(e) => {
-                return ExecuteOnceOutcome {
+                let res = ExecuteOnceOutcome {
                     new_query: None,
                     result: Err(e),
                 };
+                self.set_last_execution_error(&res);
+                return res;
             }
         };
 
@@ -2382,6 +2424,18 @@ impl BatchingTask {
 
         Ok(Some(info))
     }
+}
+
+/// Extracts the user-facing root error message (masking `Internal`/`Unknown` errors via
+/// [`ErrorExt::output_msg`]) and truncates it to [`MAX_LAST_EXECUTION_ERROR_BYTES`] on a
+/// valid UTF-8 character boundary.
+fn limit_error_size(error: &Error) -> String {
+    let mut out = error.output_msg();
+    if out.len() > MAX_LAST_EXECUTION_ERROR_BYTES {
+        let end = out.floor_char_boundary(MAX_LAST_EXECUTION_ERROR_BYTES);
+        out = String::from(&(out[..end]));
+    }
+    out
 }
 
 #[cfg(test)]

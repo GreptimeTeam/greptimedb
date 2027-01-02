@@ -444,6 +444,7 @@ impl FlowStatProvider for BatchingEngine {
         let runtime = self.runtime.read().await;
         let mut last_exec_time_map = BTreeMap::new();
         let mut start_time_map = BTreeMap::new();
+        let mut last_exec_error_map = BTreeMap::new();
 
         for (flow_id, task) in runtime.tasks.iter() {
             let id = *flow_id as u32;
@@ -453,12 +454,16 @@ impl FlowStatProvider for BatchingEngine {
             if let Some(ts) = task.start_time_millis() {
                 start_time_map.insert(id, ts);
             }
+            if let Some(err) = task.last_execution_error() {
+                last_exec_error_map.insert(id, err);
+            }
         }
 
         FlowStat {
             state_size: BTreeMap::new(),
             last_exec_time_map,
             start_time_map,
+            last_exec_error_map,
         }
     }
 }
