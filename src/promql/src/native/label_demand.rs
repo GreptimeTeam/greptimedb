@@ -31,7 +31,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use common_query::prelude::OTLP_AGGREGATION_TEMPORALITY_LABEL;
-use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datatypes::series::UNREAD_LABELS;
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 
@@ -174,30 +173,24 @@ impl DroppedLabels {
 /// run: a label set that two series can share is handled by the merge it adds.
 ///
 /// Empty when the query or a source has a label of its own with the name of a stand-in, so that no
-/// input is narrowed. A query that names [`UNREAD_LABELS`] itself is an error.
+/// input is narrowed.
 pub fn source_label_demands(
     tree: &NativeTree,
     output: &LabelDemand,
     source_tags: &[Vec<String>],
     source_metrics: &[Option<Arc<str>>],
-) -> DataFusionResult<HashMap<usize, LabelDemand>> {
+) -> HashMap<usize, LabelDemand> {
     let mut demands = Demands {
         source_tags,
         source_metrics,
         sources: HashMap::new(),
         names_stand_in: source_tags.iter().flatten().any(|tag| is_stand_in(tag)),
-        names_unread_labels: false,
     };
     demands.visit(tree.root(), output);
-    if demands.names_unread_labels {
-        return Err(DataFusionError::Plan(format!(
-            "invalid label name {UNREAD_LABELS:?}"
-        )));
-    }
-    Ok(match demands.names_stand_in {
+    match demands.names_stand_in {
         true => HashMap::new(),
         false => demands.sources,
-    })
+    }
 }
 
 /// The source whose series `tree` answers with, labels unchanged except for the metric name, and
@@ -301,7 +294,6 @@ struct Demands<'a> {
     sources: HashMap<usize, LabelDemand>,
     /// Whether the query or a source has a label that a stand-in could be taken for.
     names_stand_in: bool,
-    names_unread_labels: bool,
 }
 
 impl Demands<'_> {
@@ -314,7 +306,6 @@ impl Demands<'_> {
     /// Notes that the query reads or writes `label`.
     fn name(&mut self, label: &str) {
         self.names_stand_in |= is_stand_in(label);
-        self.names_unread_labels |= label == UNREAD_LABELS;
     }
 
     fn visit_within_stack(&mut self, node: &NativeNode, demand: &LabelDemand) {

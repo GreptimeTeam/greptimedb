@@ -6808,34 +6808,34 @@ async fn native_scans_read_only_the_labels_a_statement_needs() {
 
 /// A label that the query makes can have the name of the series ID, but not that of the digest.
 #[tokio::test]
-async fn native_queries_cannot_name_the_digest_of_unread_labels() {
+async fn native_queries_cannot_make_a_label_with_the_name_of_the_digest() {
     let state = build_query_engine_state();
-    for (query, valid) in [
-        ("absent(some_metric{__tsid=\"user\"}) and on() some_metric".to_string(), true),
-        (
-            "count by (__unread_labels) (label_replace(some_metric, \"__unread_labels\", \"1\", \"tag_0\", \".*\"))"
-                .to_string(),
-            true,
-        ),
-        (
-            format!("label_replace(some_metric, \"{UNREAD_LABELS}\", \"1\", \"tag_0\", \".*\")"),
-            false,
-        ),
+    for query in [
+        "vector(1) and label_replace(vector(2), \"{}\", \"0\", \"src\", \".*\")",
+        "count(label_replace(some_metric, \"{}\", \"1\", \"tag_0\", \".*\"))",
+        "label_join(some_metric, \"{}\", \"-\", \"tag_0\", \"tag_1\")",
+        "count_values(\"{}\", some_metric)",
     ] {
-        let plan = PromPlanner::stmt_to_plan_with_annotations(
-            count_projection_metric_provider(&["tag_0", "tag_1"], true).await,
-            &build_eval_stmt(&query),
-            &state,
-            None,
-            true,
-        )
-        .await;
-        match plan {
-            Ok(_) => assert!(valid, "{query}"),
-            Err(error) => assert!(
-                !valid && format!("{error:?}").to_lowercase().contains("invalid"),
-                "{query}: {error:?}"
-            ),
+        for (label, valid) in [(UNREAD_LABELS, false), ("__tsid", true), ("unread", true)] {
+            let query = query.replace("{}", label);
+            let plan = PromPlanner::stmt_to_plan_with_annotations(
+                count_projection_metric_provider(&["tag_0", "tag_1"], true).await,
+                &build_eval_stmt(&query),
+                &state,
+                None,
+                true,
+            )
+            .await;
+            match plan {
+                Ok(_) => assert!(valid, "{query}"),
+                Err(error) => {
+                    let error = format!("{error:?}");
+                    assert!(
+                        !valid && error.contains("label name") && error.contains(UNREAD_LABELS),
+                        "{query}: {error}"
+                    );
+                }
+            }
         }
     }
 }

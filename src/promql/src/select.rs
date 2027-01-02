@@ -29,7 +29,7 @@ use datatypes::series::samples::{
     RowCursor, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
 use datatypes::series::time::{EvalGrid, GridRange, TimeAxis, union_positions};
-use datatypes::series::{Label, SeriesLabels};
+use datatypes::series::{Label, SeriesLabels, UNREAD_LABELS};
 
 use crate::go_sort;
 use crate::grid_series::{GridSeriesBuilder, external};
@@ -430,6 +430,14 @@ pub enum MatchOp {
 /// matchers before subtracting ones), which Prometheus shows whenever storage holds data. The order
 /// matters only when a name has both an equality and another matcher.
 pub fn absent_labels(matchers: &[LabelMatcher]) -> Result<SeriesLabels> {
+    if matchers
+        .iter()
+        .any(|matcher| &*matcher.name == UNREAD_LABELS)
+    {
+        return Err(DataFusionError::Plan(format!(
+            "invalid label name {UNREAD_LABELS:?}"
+        )));
+    }
     let must_be_set: Vec<&str> = matchers
         .iter()
         .filter(|matcher| !matcher.matches_empty)

@@ -34,7 +34,7 @@ use std::time::Duration;
 use datafusion::error::{DataFusionError, Result};
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use datatypes::series::time::{EvalGrid, GridSpec};
-use datatypes::series::{SeriesLabels, SeriesOrdering};
+use datatypes::series::{SeriesLabels, SeriesOrdering, UNREAD_LABELS};
 use promql::extension_plan::FieldKind;
 use promql::histogram_eval::{HistogramFunction, NativeHistogramFunction};
 use promql::info::InfoSelector;
@@ -917,6 +917,9 @@ fn vector_aggregate(context: &Context, aggregate: &AggregateExpr) -> Result<Nati
                      literal"
                 )));
             };
+            if val == UNREAD_LABELS {
+                return Err(DataFusionError::Plan(format!("invalid label name {val:?}")));
+            }
             BoundVectorOp::CountValues {
                 label: Arc::from(val.as_str()),
                 group,

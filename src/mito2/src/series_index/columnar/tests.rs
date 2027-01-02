@@ -2334,17 +2334,23 @@ async fn opendal_reads_sparse_part_beyond_four_gib() {
     );
 }
 
-/// Holds reads of `gated` offsets until the gate opens.
+/// Reports reads that start in `watched`, and holds those in `gated` until the gate opens.
 struct GatedRead {
     inner: object_store::layers::mock::oio::Reader,
-    gated: std::ops::Range<u64>,
+    watched: [std::ops::Range<u64>; 2],
+    gated: [std::ops::Range<u64>; 2],
     waiting: Arc<tokio::sync::Notify>,
     gate: Arc<tokio::sync::Semaphore>,
 }
 impl GatedRead {
     async fn wait(&self, range: object_store::layers::mock::BytesRange) {
-        if self.gated.contains(&range.offset()) {
+        let within = |ranges: &[std::ops::Range<u64>]| {
+            ranges.iter().any(|gated| gated.contains(&range.offset()))
+        };
+        if within(&self.watched) {
             self.waiting.notify_one();
+        }
+        if within(&self.gated) {
             drop(self.gate.acquire().await.unwrap());
         }
     }
@@ -2400,59 +2406,79 @@ async fn paused_stream_does_not_stall_other_readers(#[case] page_bytes: usize) {
             page_bytes == metadata::PAGE_TARGET || keys.len() == 1,
             trailer.depth == 1
         );
-        (handle, trailer.payload_end)
+        let pages_end = trailer.root.payload.end().unwrap();
+        (handle, trailer.payload_end, pages_end)
     };
-    let (_, second_block) = payload_end(&keys[..1]).await;
-    let (handle, end) = payload_end(&keys).await;
+    let (_, second_block, first_page_end) = payload_end(&keys[..1]).await;
+    let (handle, end, _) = payload_end(&keys).await;
+    let second_page = end + first_page_end - second_block;
 
     let waiting = Arc::new(tokio::sync::Notify::new());
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let layer = MockLayerBuilder::default()
-        .reader_factory({
-            let (waiting, gate) = (waiting.clone(), gate.clone());
-            let gated = second_block..end;
-            Arc::new(move |_, _, inner| {
+    let open = async |watched: [std::ops::Range<u64>; 2], gated: [std::ops::Range<u64>; 2]| {
+        let (waiting, gate) = (waiting.clone(), gate.clone());
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |_, _, inner| {
                 Box::new(GatedRead {
                     inner,
+                    watched: watched.clone(),
                     gated: gated.clone(),
                     waiting: waiting.clone(),
                     gate: gate.clone(),
                 })
-            })
-        })
-        .build()
-        .unwrap();
-    let strategy = CacheStrategy::EnableAll(Arc::new(
-        CacheManager::builder()
-            .index_result_cache_size(1024 * 1024)
-            .build(),
-    ));
-    let reader = super::reader::ColumnarReader::open_cached(
-        store.layer(layer),
-        handle,
-        &region_dir(),
-        strategy.narthex_cache(),
-    )
-    .await
-    .unwrap();
-    // Without a permit, only the block in use is read.
+            }))
+            .build()
+            .unwrap();
+        let strategy = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .index_result_cache_size(1024 * 1024)
+                .build(),
+        ));
+        super::reader::ColumnarReader::open_cached(
+            store.clone().layer(layer),
+            handle.clone(),
+            &region_dir(),
+            strategy.narthex_cache(),
+        )
+        .await
+        .unwrap()
+    };
+    // Without a permit, only the block in use is read, and no page after its own.
+    let next_page = match page_bytes {
+        metadata::PAGE_TARGET => 0..0,
+        _ => second_page..second_page + 1,
+    };
+    let ahead = [second_block..end, next_page];
+    let reader = open(ahead.clone(), ahead).await;
     let budget = &super::reader::READ_AHEAD_PERMITS;
     let permits = budget
         .acquire_many(budget.available_permits() as u32)
         .await
         .unwrap();
     let mut limited = reader.read(request(&[TSID_COLUMN])).unwrap();
-    assert_eq!(1, limited.try_next().await.unwrap().unwrap().num_rows());
+    let first = tokio::time::timeout(Duration::from_secs(5), limited.try_next())
+        .await
+        .expect("the first block must not wait for what follows it");
+    assert_eq!(1, first.unwrap().unwrap().num_rows());
     tokio::time::timeout(Duration::from_millis(100), waiting.notified())
         .await
         .expect_err("a block must not be read ahead without a permit");
     drop((limited, permits));
 
+    // While the first block waits for its payload, the stream starts the next one.
+    let reader = open(
+        [second_block..end, 0..0],
+        [metadata::HEADER_SIZE..end, 0..0],
+    )
+    .await;
     let mut paused = reader.read(request(&[TSID_COLUMN])).unwrap();
-    assert_eq!(1, paused.try_next().await.unwrap().unwrap().num_rows());
-    tokio::time::timeout(Duration::from_secs(5), waiting.notified())
-        .await
-        .expect("the next block must be read ahead");
+    tokio::select! {
+        biased;
+        _ = paused.try_next() => panic!("the first block is held"),
+        started = tokio::time::timeout(Duration::from_secs(5), waiting.notified()) => {
+            started.expect("the next block must be read ahead");
+        }
+    }
     gate.add_permits(1);
 
     let batches = tokio::time::timeout(

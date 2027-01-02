@@ -70,7 +70,8 @@ pub struct Label {
 /// The label that stands for the labels a scan read but did not keep. Its value is the sum of their
 /// [`label_digest`]s, as [`unread_labels_value`] writes it.
 ///
-/// It is not a valid label name, so that no label of a user has it.
+/// It is not a valid label name. Everything that gives a series a label from a query, or from a
+/// stored column, must refuse it.
 pub const UNREAD_LABELS: &str = "<unread labels>";
 
 /// The digest of one label. The digest of a label set is the wrapping sum of those of its labels,

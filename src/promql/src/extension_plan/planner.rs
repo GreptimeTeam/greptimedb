@@ -210,7 +210,7 @@ fn plan_fused_series(
         &binding.tags,
         binding.metric_name.as_ref(),
         scans.len(),
-    )?;
+    );
     // The sources share one binding, which has the labels that any of them needs.
     let demands = if scans.len() > 1 {
         source_label_demands(
@@ -218,7 +218,7 @@ fn plan_fused_series(
             &LabelDemand::All,
             &vec![binding.tags.clone(); scans.len()],
             &vec![binding.metric_name.clone(); scans.len()],
-        )?
+        )
     } else {
         HashMap::new()
     };

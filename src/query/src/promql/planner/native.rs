@@ -2202,8 +2202,7 @@ impl PromPlanner {
             .context(DataFusionPlanningSnafu);
         }
         let demands =
-            source_label_demands(&tree, demand, &runtime_source_tags, &runtime_source_metrics)
-                .context(DataFusionPlanningSnafu)?;
+            source_label_demands(&tree, demand, &runtime_source_tags, &runtime_source_metrics);
         let mut bare_scans = bare_scans;
         let narrowed =
             read_only_needed_labels(&mut inputs, &mut bare_scans, demands, !per_source_inputs)?;
