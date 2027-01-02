@@ -120,7 +120,14 @@ impl Default for Set {
 #[derive(Debug, Default)]
 struct OwnerScopes {
     version: u64,
+    /// (Bucket ID, scope ID) pairs, newest bucket first.
     buckets: Vec<(i64, u32)>,
+}
+
+impl OwnerScopes {
+    fn newest_id(&self) -> Option<u32> {
+        self.buckets.first().map(|(_, id)| *id)
+    }
 }
 
 /// Never reuses a scope id, so a stale scope cannot name a live entry.
@@ -128,8 +135,27 @@ struct OwnerScopes {
 struct Registry {
     owners: HashMap<u64, OwnerScopes>,
     active: HashSet<u32>,
+    /// Active scope IDs that are currently the newest bucket of their owner.
+    ///
+    /// Older scopes are preferred for conflict eviction ahead of current-bucket entries.
+    newest_active: HashSet<u32>,
     next_id: u32,
     exhausted: bool,
+}
+
+fn sync_owner_newest(
+    newest_active: &mut HashSet<u32>,
+    prev_newest: Option<u32>,
+    next_newest: Option<u32>,
+) {
+    if prev_newest != next_newest {
+        if let Some(old_id) = prev_newest {
+            newest_active.remove(&old_id);
+        }
+        if let Some(new_id) = next_newest {
+            newest_active.insert(new_id);
+        }
+    }
 }
 
 /// Process-wide cache shared by every region of one write path.
@@ -149,9 +175,44 @@ pub struct SeriesIndexCache {
     sets: usize,
 }
 
+/// Maximum number of region owners reserved in the registry budget.
+///
+/// Sized for up to ~1,000 regions per frontend/datanode with 2x headroom (`256 KiB`),
+/// leaving nearly all of a multi-GiB cache budget for exact series slots.
+const MAX_REGISTRY_OWNERS: usize = 2_048;
+const MAX_REGISTRY_RESERVE_BYTES: usize = MAX_REGISTRY_OWNERS * REGISTRY_OWNER_BYTES;
+/// Cap the in-flight uncommitted delta budget (`128 MiB`, ~8.39M series) so large caches
+/// do not strand gigabytes of unused memory in `pending_limit`.
+const MAX_PENDING_RESERVE_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheBudget {
+    registry_bytes: usize,
+    pending_limit: usize,
+    sets_per_shard: usize,
+    owner_capacity: usize,
+}
+
+impl CacheBudget {
+    fn compute(capacity_bytes: usize) -> Self {
+        let quarter = capacity_bytes / 4;
+        let registry_bytes = quarter.min(MAX_REGISTRY_RESERVE_BYTES);
+        let pending_limit = quarter.min(MAX_PENDING_RESERVE_BYTES);
+        let set_budget = capacity_bytes.saturating_sub(registry_bytes + pending_limit);
+        let sets_per_shard = (set_budget / size_of::<Set>() / SHARDS).max(1);
+        let owner_capacity = (registry_bytes / REGISTRY_OWNER_BYTES).max(1);
+        Self {
+            registry_bytes,
+            pending_limit,
+            sets_per_shard,
+            owner_capacity,
+        }
+    }
+}
+
 impl SeriesIndexCache {
-    /// Builds a cache of at most `capacity_bytes`, split into fixed `capacity_bytes` worth of
-    /// sets and the rest of the budget for the registry, probe scratch and uncommitted deltas.
+    /// Builds a cache of at most `capacity_bytes`, capping the registry and uncommitted-delta
+    /// reserves for up to ~1,000 regions per node and giving the rest of the budget to sets.
     pub fn new(
         capacity_bytes: usize,
         bucket_seconds: i64,
@@ -164,13 +225,9 @@ impl SeriesIndexCache {
                 "series index cache budget {capacity_bytes}B is below the {MIN_CACHE_BYTES}B minimum"
             ),
         )?;
-        let set_bytes = size_of::<Set>();
-        // Half pays for the sets, a quarter for the registry, and a quarter for the rows that wait
-        // for their manifest edit to be published.
-        let reserve = capacity_bytes / 4;
-        let set_budget = capacity_bytes - 2 * reserve;
-        let sets_per_shard = (set_budget / set_bytes / SHARDS).max(1);
-        let owner_capacity = (reserve / REGISTRY_OWNER_BYTES).max(1);
+        let budget = CacheBudget::compute(capacity_bytes);
+        let sets_per_shard = budget.sets_per_shard;
+        let owner_capacity = budget.owner_capacity;
         let shards = (0..SHARDS)
             .map(|_| RwLock::new(vec![Set::default(); sets_per_shard]))
             .collect::<Vec<_>>();
@@ -194,7 +251,7 @@ impl SeriesIndexCache {
             write_cover_counter,
             owner_capacity,
             pending_bytes: AtomicUsize::new(0),
-            pending_limit: reserve,
+            pending_limit: budget.pending_limit,
             sets: sets_per_shard * SHARDS,
         }))
     }
@@ -297,10 +354,12 @@ impl SeriesIndexCache {
         let Registry {
             owners,
             active,
+            newest_active,
             next_id,
             exhausted,
         } = &mut *registry;
         let entry = owners.entry(owner).or_default();
+        let prev_newest = entry.newest_id();
         if entry.version != version {
             for (_, id) in entry.buckets.drain(..) {
                 active.remove(&id);
@@ -309,8 +368,10 @@ impl SeriesIndexCache {
         }
         // A newer bucket retires every window two buckets behind it, so a sparse or interrupted
         // writer cannot keep an old window alive by asking for it again.
-        let newest = entry.buckets.iter().map(|(bucket, _)| *bucket).max();
-        let floor = newest.map(|newest| newest.saturating_sub(1));
+        let floor = entry
+            .buckets
+            .first()
+            .map(|(bucket, _)| bucket.saturating_sub(1));
         if let Some(floor) = floor {
             let mut retired = Vec::new();
             entry.buckets.retain(|(bucket, id)| {
@@ -359,6 +420,7 @@ impl SeriesIndexCache {
             }
         }
         active.insert(id);
+        sync_owner_newest(newest_active, prev_newest, entry.newest_id());
         Some(CacheScope {
             owner,
             version,
@@ -376,6 +438,7 @@ impl SeriesIndexCache {
         let Some(entry) = registry.owners.remove(&owner) else {
             return;
         };
+        sync_owner_newest(&mut registry.newest_active, entry.newest_id(), None);
         for (_, id) in entry.buckets {
             registry.active.remove(&id);
         }
@@ -387,9 +450,16 @@ impl SeriesIndexCache {
             .registry
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(entry) = registry.owners.get_mut(&owner) else {
+        let Registry {
+            owners,
+            active,
+            newest_active,
+            ..
+        } = &mut *registry;
+        let Some(entry) = owners.get_mut(&owner) else {
             return;
         };
+        let prev_newest = entry.newest_id();
         let mut dropped = Vec::new();
         entry.buckets.retain(|(bucket, id)| {
             if drop_bucket(*bucket) {
@@ -399,13 +469,13 @@ impl SeriesIndexCache {
                 true
             }
         });
-        let empty = entry.buckets.is_empty();
         for id in dropped {
-            registry.active.remove(&id);
+            active.remove(&id);
         }
+        sync_owner_newest(newest_active, prev_newest, entry.newest_id());
         // An owner without a window holds nothing and must not keep counting against capacity.
-        if empty {
-            registry.owners.remove(&owner);
+        if entry.buckets.is_empty() {
+            owners.remove(&owner);
         }
     }
 
@@ -566,8 +636,16 @@ impl SeriesIndexCache {
                 if !registry.active.contains(&delta.scope.id) {
                     return;
                 }
+                let inserting_newest = registry.newest_active.contains(&delta.scope.id);
                 for id in chunk {
-                    self.insert(&registry.active, delta.scope, *id, covered);
+                    self.insert(
+                        &registry.active,
+                        &registry.newest_active,
+                        inserting_newest,
+                        delta.scope,
+                        *id,
+                        covered,
+                    );
                 }
                 // Dropping the guard between chunks lets `acquire_scope` through instead of
                 // waiting for the whole delta.
@@ -576,9 +654,19 @@ impl SeriesIndexCache {
     }
 
     /// Marks one row of a published file.
+    ///
+    /// When a set is full of live entries, conflict eviction prioritizes:
+    /// 1. previous-bucket `Probation`
+    /// 2. previous-bucket `Active`
+    /// 3. current-bucket `Probation`
+    /// 4. current-bucket `Active` (round-robin from `victim_cursor`)
+    ///
+    /// Late writes for a previous bucket never evict a current-bucket `Active` entry.
     fn insert(
         &self,
         active_scopes: &HashSet<u32>,
+        newest_active: &HashSet<u32>,
+        inserting_newest: bool,
         scope: CacheScope,
         id: MetricSeriesId,
         covered: bool,
@@ -591,8 +679,12 @@ impl SeriesIndexCache {
             Some(set) => set,
             None => return,
         };
+        let start = usize::from(set.victim_cursor);
         let mut reusable = None;
-        for (slot, entry) in set.entries.iter().enumerate() {
+        let mut best_victim: Option<(u8, usize)> = None;
+        for offset in 0..WAYS {
+            let slot = (start + offset) % WAYS;
+            let entry = &set.entries[slot];
             if entry.scope_id == scope.id && entry.table_id == id.table_id && entry.tsid == id.tsid
             {
                 if covered {
@@ -600,23 +692,29 @@ impl SeriesIndexCache {
                 }
                 return;
             }
-            if reusable.is_none()
-                && (entry.scope_id == 0
-                    || (entry.scope_id != scope.id && !active_scopes.contains(&entry.scope_id)))
-            {
-                reusable = Some((slot, entry.scope_id != 0));
+            if reusable.is_none() {
+                if entry.scope_id == 0
+                    || (entry.scope_id != scope.id && !active_scopes.contains(&entry.scope_id))
+                {
+                    reusable = Some((slot, entry.scope_id != 0));
+                } else {
+                    let is_newest = if entry.scope_id == scope.id {
+                        inserting_newest
+                    } else {
+                        newest_active.contains(&entry.scope_id)
+                    };
+                    let is_active = (set.active & (1 << slot)) != 0;
+                    // 0 = prev-bucket probation, 1 = prev-bucket active,
+                    // 2 = current-bucket probation, 3 = current-bucket active.
+                    let rank = (u8::from(is_newest) << 1) | u8::from(is_active);
+                    if best_victim.is_none_or(|(best_rank, _)| rank < best_rank) {
+                        best_victim = Some((rank, slot));
+                    }
+                }
             }
         }
-        let slot = reusable.map_or_else(
-            || {
-                let slot = usize::from(set.victim_cursor);
-                set.victim_cursor = ((slot + 1) % WAYS) as u8;
-                crate::metrics::NARTHEX_SERIES_CACHE_EVICTIONS
-                    .with_label_values(&[self.role, "conflict"])
-                    .inc();
-                slot
-            },
-            |(slot, reclaimed)| {
+        let slot = match reusable {
+            Some((slot, reclaimed)) => {
                 // Filling a free slot is not an eviction.
                 if reclaimed {
                     crate::metrics::NARTHEX_SERIES_CACHE_EVICTIONS
@@ -624,8 +722,19 @@ impl SeriesIndexCache {
                         .inc();
                 }
                 slot
-            },
-        );
+            }
+            None => {
+                let (victim_rank, slot) = best_victim.unwrap_or((3, start));
+                if victim_rank == 3 && !inserting_newest {
+                    return;
+                }
+                set.victim_cursor = ((slot + 1) % WAYS) as u8;
+                crate::metrics::NARTHEX_SERIES_CACHE_EVICTIONS
+                    .with_label_values(&[self.role, "conflict"])
+                    .inc();
+                slot
+            }
+        };
         set.entries[slot] = CacheEntry {
             scope_id: scope.id,
             table_id: id.table_id,
@@ -1599,12 +1708,31 @@ mod tests {
     #[test]
     fn capacity_is_bounded_by_the_budget() {
         for bytes in [MIN_CACHE_BYTES, 64 * 1024, 1024 * 1024, 128 * 1024 * 1024] {
+            let budget = CacheBudget::compute(bytes);
             let cache = SeriesIndexCache::new(bytes, HOUR, "datanode").unwrap();
-            assert!(cache.table_bytes() + 2 * (bytes / 4) <= bytes, "{bytes}");
+            assert!(
+                cache.table_bytes() + budget.registry_bytes + cache.pending_limit <= bytes,
+                "{bytes}"
+            );
             assert!(cache.sets_per_shard >= 1, "{bytes}");
             assert!(cache.capacity() >= WAYS);
             assert_eq!(size_of::<Set>(), 136);
         }
+    }
+
+    #[test]
+    fn large_budget_allocates_almost_all_memory_to_sets() {
+        let capacity_bytes = 8 * 1024 * 1024 * 1024usize;
+        let budget = CacheBudget::compute(capacity_bytes);
+        let table_bytes = budget.sets_per_shard * SHARDS * size_of::<Set>();
+        let slots = budget.sets_per_shard * SHARDS * WAYS;
+        assert_eq!(budget.owner_capacity, MAX_REGISTRY_OWNERS);
+        assert_eq!(budget.registry_bytes, MAX_REGISTRY_RESERVE_BYTES);
+        assert_eq!(budget.pending_limit, MAX_PENDING_RESERVE_BYTES);
+        assert!(table_bytes + budget.registry_bytes + budget.pending_limit <= capacity_bytes);
+        // >98% of an 8 GiB cache goes directly into series slots (~497M slots vs 252M before).
+        assert!(table_bytes * 100 / capacity_bytes >= 98);
+        assert!(slots >= 490_000_000, "unexpected slot count: {slots}");
     }
 
     /// The occupancy snapshot separates the slots that still have a published row underneath.
@@ -1822,6 +1950,135 @@ mod tests {
         drop(delta);
         assert_eq!(owner.pending_bytes(), 0);
         assert_eq!(other.pending_bytes(), 0);
+    }
+
+    fn find_tsids_in_same_set(
+        cache: &SeriesIndexCache,
+        scope: CacheScope,
+        target_shard: usize,
+        target_set: usize,
+        count: usize,
+        start_tsid: u64,
+    ) -> Vec<u64> {
+        let mut found = Vec::with_capacity(count);
+        let mut tsid = start_tsid;
+        while found.len() < count {
+            let sid = id(tsid);
+            if shard_index(scope, sid) == target_shard
+                && set_index(scope, sid, cache.sets_per_shard) == target_set
+            {
+                found.push(tsid);
+            }
+            tsid += 1;
+        }
+        found
+    }
+
+    #[test]
+    fn conflict_eviction_prefers_previous_bucket_and_probation_over_current_active() {
+        let cache = SeriesIndexCache::new(MIN_CACHE_BYTES, HOUR, "datanode").unwrap();
+        let prev = filter(&cache, 0);
+        let curr = filter(&cache, 1);
+
+        let target_shard = 0;
+        let target_set = 0;
+        // Fill all 8 ways of (shard 0, set 0) with:
+        //   - 5 current-bucket Active
+        //   - 1 current-bucket Probation
+        //   - 1 previous-bucket Active
+        //   - 1 previous-bucket Probation
+        let curr_ids = find_tsids_in_same_set(&cache, curr.scope(), target_shard, target_set, 9, 1);
+        let prev_ids =
+            find_tsids_in_same_set(&cache, prev.scope(), target_shard, target_set, 2, 100_000);
+
+        // Insert current-bucket Active entries first so they occupy the earliest slots.
+        for &tsid in &curr_ids[0..5] {
+            commit(&cache, &curr, &[(tsid, true)]);
+        }
+        let curr_prob = curr_ids[5];
+        commit(&cache, &curr, &[(curr_prob, false)]);
+        let prev_active = prev_ids[0];
+        commit(&cache, &prev, &[(prev_active, true)]);
+        let prev_prob = prev_ids[1];
+        commit(&cache, &prev, &[(prev_prob, false)]);
+
+        // 1st eviction must drop previous-bucket Probation first.
+        commit(&cache, &curr, &[(curr_ids[6], true)]);
+        assert_eq!(
+            cache.probe(prev.scope(), id(prev_prob)),
+            SeriesWriteDecision::WriteTight
+        );
+        assert_eq!(
+            cache.probe(prev.scope(), id(prev_active)),
+            SeriesWriteDecision::Skip
+        );
+        assert_eq!(
+            cache.probe(curr.scope(), id(curr_prob)),
+            SeriesWriteDecision::WriteCover
+        );
+        for &tsid in &curr_ids[0..5] {
+            assert_eq!(
+                cache.probe(curr.scope(), id(tsid)),
+                SeriesWriteDecision::Skip
+            );
+        }
+
+        // 2nd eviction must drop previous-bucket Active next.
+        commit(&cache, &curr, &[(curr_ids[7], true)]);
+        assert_eq!(
+            cache.probe(prev.scope(), id(prev_active)),
+            SeriesWriteDecision::WriteTight
+        );
+        assert_eq!(
+            cache.probe(curr.scope(), id(curr_prob)),
+            SeriesWriteDecision::WriteCover
+        );
+        for &tsid in &curr_ids[0..5] {
+            assert_eq!(
+                cache.probe(curr.scope(), id(tsid)),
+                SeriesWriteDecision::Skip
+            );
+        }
+
+        // 3rd eviction must drop current-bucket Probation before any current-bucket Active.
+        commit(&cache, &curr, &[(curr_ids[8], true)]);
+        assert_eq!(
+            cache.probe(curr.scope(), id(curr_prob)),
+            SeriesWriteDecision::WriteTight
+        );
+        for &tsid in &curr_ids[0..5] {
+            assert_eq!(
+                cache.probe(curr.scope(), id(tsid)),
+                SeriesWriteDecision::Skip
+            );
+        }
+    }
+
+    #[test]
+    fn previous_bucket_insert_does_not_evict_current_bucket_active() {
+        let cache = SeriesIndexCache::new(MIN_CACHE_BYTES, HOUR, "datanode").unwrap();
+        let prev = filter(&cache, 0);
+        let curr = filter(&cache, 1);
+
+        let curr_ids = find_tsids_in_same_set(&cache, curr.scope(), 0, 0, WAYS, 1);
+        for &tsid in &curr_ids {
+            commit(&cache, &curr, &[(tsid, true)]);
+        }
+
+        let late_prev = find_tsids_in_same_set(&cache, prev.scope(), 0, 0, 1, 500_000)[0];
+        commit(&cache, &prev, &[(late_prev, true)]);
+
+        // All 8 current-bucket Active entries remain intact.
+        for &tsid in &curr_ids {
+            assert_eq!(
+                cache.probe(curr.scope(), id(tsid)),
+                SeriesWriteDecision::Skip
+            );
+        }
+        assert_eq!(
+            cache.probe(prev.scope(), id(late_prev)),
+            SeriesWriteDecision::WriteTight
+        );
     }
 
     fn ts(value: i64) -> Timestamp {
