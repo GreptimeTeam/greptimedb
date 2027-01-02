@@ -42,6 +42,10 @@ const MAX_WALK_PER_CANDIDATE: u64 = 64;
 /// blocking thread so they don't hold an async worker.
 const MAX_INLINE_WORK: u64 = 1 << 16;
 
+/// Segment reads one term lookup keeps in flight. Readers of many files run
+/// at once, so each caps its own reads.
+const SEGMENT_LOOKUP_CONCURRENCY: usize = 8;
+
 /// Looks up terms in a native postings blob.
 pub struct NativeIndexReader<'a, R> {
     /// The blob.
@@ -561,7 +565,8 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         self.lookup_in(term, with_positions, |_| true).await
     }
 
-    /// Like [`Self::lookup`], in the segments `segments` accepts.
+    /// Like [`Self::lookup`], in the segments `segments` accepts. Segments are
+    /// looked up concurrently: on object storage each may need its own read.
     async fn lookup_in(
         &self,
         term: &[u8],
@@ -569,56 +574,66 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         segments: impl Fn(usize) -> bool,
     ) -> Result<Vec<SegmentPosting>> {
         let positions = self.positions.as_ref().filter(|_| with_positions);
-        let mut postings = Vec::new();
-        for (segment, directory) in self.directories.iter().enumerate() {
-            if !segments(segment) {
-                continue;
-            }
-            // A block is keyed by its last term, so the first key at or after
-            // `term` names the only frame that can hold it.
-            let mut stream = directory.range().ge(term).into_stream();
-            let Some((key, address)) = stream.next() else {
-                continue;
-            };
-            let posting = if address & DIRECT != 0 {
-                if key != term {
-                    continue;
+        let lookups = self
+            .directories
+            .iter()
+            .enumerate()
+            .filter(|(segment, _)| segments(*segment))
+            .filter_map(|(segment, directory)| {
+                // A block is keyed by its last term, so the first key at or
+                // after `term` names the only frame that can hold it.
+                let mut stream = directory.range().ge(term).into_stream();
+                let (key, address) = stream.next()?;
+                if address & DIRECT != 0 && key != term {
+                    return None;
                 }
-                let frame = self.read_frame(address).await?;
-                let rows = RoaringBitmap::deserialize_from(frame.as_ref()).context(IoSnafu)?;
-                let positions = match positions {
-                    Some(index) => {
-                        let address = index.directories[segment]
-                            .get(term)
-                            .ok_or_else(|| invalid("missing positions"))?;
-                        Some(decompress(&self.read_frame(address).await?)?.into())
+                Some(async move {
+                    let posting = if address & DIRECT != 0 {
+                        let frame = self.read_frame(address).await?;
+                        let rows =
+                            RoaringBitmap::deserialize_from(frame.as_ref()).context(IoSnafu)?;
+                        let positions = match positions {
+                            Some(index) => {
+                                let address = index.directories[segment]
+                                    .get(term)
+                                    .ok_or_else(|| invalid("missing positions"))?;
+                                Some(decompress(&self.read_frame(address).await?)?.into())
+                            }
+                            None => None,
+                        };
+                        SegmentPosting {
+                            segment,
+                            rows,
+                            positions,
+                        }
+                    } else {
+                        match self
+                            .find_in_block(address, term, positions.is_some())
+                            .await?
+                        {
+                            Some((rows, positions)) => SegmentPosting {
+                                segment,
+                                rows,
+                                positions,
+                            },
+                            None => return Ok(None),
+                        }
+                    };
+                    if posting.rows.max().is_some_and(|row| row >= self.rows) {
+                        return Err(invalid("row id out of range"));
                     }
-                    None => None,
-                };
-                SegmentPosting {
-                    segment,
-                    rows,
-                    positions,
-                }
-            } else {
-                match self
-                    .find_in_block(address, term, positions.is_some())
-                    .await?
-                {
-                    Some((rows, positions)) => SegmentPosting {
-                        segment,
-                        rows,
-                        positions,
-                    },
-                    None => continue,
-                }
-            };
-            if posting.rows.max().is_some_and(|row| row >= self.rows) {
-                return Err(invalid("row id out of range"));
-            }
-            postings.push(posting);
-        }
-        Ok(postings)
+                    Ok(Some(posting))
+                })
+            })
+            // Collected first: over the lazy iterator, rustc fails to prove
+            // the callers' futures `Send` (higher-ranked lifetime errors).
+            .collect::<Vec<_>>();
+        let postings: Vec<_> = futures::TryStreamExt::try_collect(futures::StreamExt::buffered(
+            futures::stream::iter(lookups),
+            SEGMENT_LOOKUP_CONCURRENCY,
+        ))
+        .await?;
+        Ok(postings.into_iter().flatten().collect())
     }
 
     async fn find_in_block(
