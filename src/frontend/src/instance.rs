@@ -114,6 +114,7 @@ use sql::util::{
     extract_tables_from_statement, walk_prom_expr,
 };
 use sqlparser::ast::{AnalyzeFormat, ObjectName};
+use table::metadata::TableType;
 use tracing::Span;
 
 use crate::error::{
@@ -1809,7 +1810,11 @@ impl MetricDiscoveryVisitor {
             return None;
         }
         match scope {
-            MetricDiscoveryScope::Allowed(allowed) => Some(allowed.iter().cloned().collect()),
+            // Ordinary tables are diagnostic evidence only: a combined target list that authorized
+            // them would authorize tables that discovery never scans.
+            MetricDiscoveryScope::Allowed { metrics, .. } => {
+                Some(metrics.iter().cloned().collect())
+            }
             // The named tables alone, because a selector that cannot be resolved statically is
             // what left the query unresolved: the complete extraction would answer "no tables",
             // dropping the named ones that the same query also reads.
@@ -1901,6 +1906,11 @@ impl ExprVisitor for MetricDiscoveryVisitor {
     }
 }
 
+/// Whether every name matcher of one discovery selector matches `name`, as the planner reads them.
+fn name_matchers_match(matchers: &[Matcher], name: &str) -> bool {
+    matchers.iter().all(|matcher| matcher.is_match(name))
+}
+
 impl Instance {
     /// Bounds the metric tables this request may discover by the caller's grants.
     /// `Unavailable` would make the planner decline discovery entirely, so this always resolves to
@@ -1926,7 +1936,8 @@ impl Instance {
     }
 
     /// [`Self::prepare_metric_discovery_scope`] for the expressions one request evaluates, keeping
-    /// each discovered table that `req` may read.
+    /// each metric that `req` may read and, as diagnostic evidence only, the ordinary table a
+    /// selector's name matchers also name.
     async fn prepare_metric_discovery_scope_with(
         &self,
         visitor: &MetricDiscoveryVisitor,
@@ -1951,7 +1962,10 @@ impl Instance {
         if !visitor.needs_discovery {
             return Ok(());
         }
-        let mut allowed = HashSet::new();
+        let diagnoses_ordinary = matches!(req, PermissionReq::SqlStatement(_))
+            && !matches!(query_ctx.channel(), Channel::Prometheus | Channel::Promql);
+        let mut metrics = HashSet::new();
+        let mut ordinary = HashSet::new();
         for (schema, name_matcher_sets) in &visitor.name_matchers {
             let mut tables = self
                 .catalog_manager
@@ -1960,46 +1974,80 @@ impl Instance {
                 .await
                 .context(CatalogSnafu)?;
             tables.sort_by_key(|table| table.table_info().name.clone());
-            for table in tables {
-                let info = table.table_info();
-                if info.meta.engine != store_api::metric_engine_consts::METRIC_ENGINE_NAME
-                    || info.is_physical_table()
-                {
-                    continue;
-                }
-                if info.catalog_name != query_ctx.current_catalog() || info.schema_name != *schema {
-                    continue;
-                }
-                if !name_matcher_sets.iter().any(|matchers| {
-                    matchers
-                        .iter()
-                        .all(|matcher| matcher.is_match(info.name.as_str()))
-                }) {
-                    continue;
-                }
-                let target = PermissionTableTarget::new(
-                    query_ctx.current_catalog(),
-                    schema.as_str(),
-                    info.name.as_str(),
-                );
+            let readable = |name: &str| -> Result<Option<PermissionTableTarget>> {
+                let target =
+                    PermissionTableTarget::new(query_ctx.current_catalog(), schema.as_str(), name);
                 match checker.as_ref().check_permission_with_table_targets(
                     query_ctx.current_user(),
                     req.clone(),
                     PermissionTableTargets::resolved(vec![target.clone()]),
                     Some(schema.as_str()),
                 ) {
-                    Ok(_) => {
-                        allowed.insert(target);
-                    }
-                    // A denied metric is not discoverable; other permission errors still fail.
+                    Ok(_) => Ok(Some(target)),
                     Err(error)
                         if error.status_code()
-                            == common_error::status_code::StatusCode::PermissionDenied => {}
-                    Err(error) => return Err(error).context(PermissionSnafu),
+                            == common_error::status_code::StatusCode::PermissionDenied =>
+                    {
+                        Ok(None)
+                    }
+                    Err(error) => Err(error).context(PermissionSnafu),
+                }
+            };
+            let mut candidates = Vec::new();
+            let mut answered = vec![false; name_matcher_sets.len()];
+            for table in tables {
+                let info = table.table_info();
+                if info.is_physical_table()
+                    || info.catalog_name != query_ctx.current_catalog()
+                    || info.schema_name != *schema
+                {
+                    continue;
+                }
+                if info.meta.engine != store_api::metric_engine_consts::METRIC_ENGINE_NAME {
+                    if diagnoses_ordinary
+                        && info.table_type == TableType::Base
+                        && info.meta.schema.timestamp_column().is_some()
+                    {
+                        candidates.push(info);
+                    }
+                    continue;
+                }
+                let mut matching = name_matcher_sets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, matchers)| name_matchers_match(matchers, &info.name))
+                    .peekable();
+                if matching.peek().is_some()
+                    && let Some(target) = readable(&info.name)?
+                {
+                    metrics.insert(target);
+                    if diagnoses_ordinary {
+                        for (index, _) in matching {
+                            answered[index] = true;
+                        }
+                    }
+                }
+            }
+            // Only selectors without a readable metric need a diagnostic. Reuse the same
+            // catalog snapshot and stop at the first visible ordinary table per selector.
+            if !candidates.is_empty() {
+                for (matchers, found) in name_matcher_sets.iter().zip(answered) {
+                    if found || matchers.is_empty() {
+                        continue;
+                    }
+                    for info in &candidates {
+                        if name_matchers_match(matchers, &info.name)
+                            && let Some(target) = readable(&info.name)?
+                        {
+                            ordinary.insert(target);
+                            break;
+                        }
+                    }
                 }
             }
         }
-        Arc::make_mut(query_ctx).set_metric_discovery_scope(MetricDiscoveryScope::Allowed(allowed));
+        Arc::make_mut(query_ctx)
+            .set_metric_discovery_scope(MetricDiscoveryScope::Allowed { metrics, ordinary });
         Ok(())
     }
 
@@ -8584,12 +8632,26 @@ mod tests {
         promql_parser::parser::parse(r#"{__name__=~"cpu.*"}"#).unwrap()
     }
 
-    /// The tables a bounded scope allows, sorted so a test can state them.
+    /// The metric tables a bounded scope may discover, sorted so a test can state them. Ordinary
+    /// tables are diagnostic evidence and are never among them.
     fn allowed_tables(scope: &MetricDiscoveryScope) -> Vec<String> {
-        let MetricDiscoveryScope::Allowed(allowed) = scope else {
+        let MetricDiscoveryScope::Allowed { metrics, .. } = scope else {
             panic!("expected a table-bounded discovery scope, got {scope:?}");
         };
-        let mut tables = allowed
+        let mut tables = metrics
+            .iter()
+            .map(|target| target.table.clone())
+            .collect::<Vec<_>>();
+        tables.sort_unstable();
+        tables
+    }
+
+    /// The ordinary tables a bounded scope carries as planner diagnostic evidence, sorted.
+    fn ordinary_tables(scope: &MetricDiscoveryScope) -> Vec<String> {
+        let MetricDiscoveryScope::Allowed { ordinary, .. } = scope else {
+            panic!("expected a table-bounded discovery scope, got {scope:?}");
+        };
+        let mut tables = ordinary
             .iter()
             .map(|target| target.table.clone())
             .collect::<Vec<_>>();
@@ -9267,8 +9329,10 @@ mod tests {
         Ok(())
     }
 
-    /// Automatic and explicit Native TQL both discover only readable logical metrics, so
-    /// ordinary tables are not candidates on either route.
+    /// Automatic and explicit Native TQL both discover only readable logical metrics, so ordinary
+    /// tables never become discovery sources. A name no readable metric answers leaves the
+    /// ordinary table it names as planner diagnostic evidence, which never joins the targets the
+    /// request is authorized with.
     #[tokio::test]
     async fn test_tql_discovery_excludes_ordinary_tables() -> TestResult<()> {
         let plugins = Plugins::new();
@@ -9302,31 +9366,74 @@ mod tests {
             Arc::new(NoopProcedureExecutor),
         )
         .await?;
-        let sql = r#"TQL EVAL (0, 10, '5s') {__name__=~"cpu_.*|denied"}"#;
-        let statement = parse_one_sql(sql);
-        let ctx = test_query_ctx(1);
-        let planning_ctx = instance
-            .check_sql_permission(&statement, &ctx)
+
+        for (expression, metrics, ordinary) in [
+            (r#"{__name__=~"cpu_.*"}"#, vec!["cpu_metric"], vec![]),
+            (
+                r#"{__name__=~"cpu_metric"} or {__name__=~"other_.*"}"#,
+                vec!["cpu_metric"],
+                vec!["other_ordinary"],
+            ),
+            (
+                r#"{__name__=~"denied|other_.*"}"#,
+                vec![],
+                vec!["other_ordinary"],
+            ),
+            (r#"{__name__=~"denied"}"#, vec![], vec![]),
+        ] {
+            let statement = parse_one_sql(&format!("TQL EVAL (0, 10, '5s') {expression}"));
+            for native in [None, Some("true")] {
+                let ctx = test_query_ctx(1);
+                if let Some(native) = native {
+                    ctx.configuration_parameter()
+                        .set_query_option(NATIVE_PROMQL_OPTION, native)
+                        .unwrap();
+                }
+                let planning_ctx = instance
+                    .check_sql_permission(&statement, &ctx)
+                    .await
+                    .unwrap();
+                let scope = planning_ctx.metric_discovery_scope();
+                assert_eq!(metrics, allowed_tables(scope), "{expression} {native:?}");
+                assert_eq!(ordinary, ordinary_tables(scope), "{expression} {native:?}");
+            }
+        }
+
+        // The Prometheus and PromQL routes answer such a name with an empty vector, so they take
+        // neither the evidence nor the grants it needs.
+        let mut ctx = test_query_ctx(1);
+        Arc::make_mut(&mut ctx).set_channel(Channel::Prometheus);
+        let expr = promql_parser::parser::parse(r#"{__name__=~"other_.*"}"#).unwrap();
+        instance
+            .prepare_metric_discovery_scope(&expr, &mut ctx)
             .await
             .unwrap();
         assert_eq!(
-            vec!["cpu_metric".to_string()],
-            allowed_tables(planning_ctx.metric_discovery_scope())
+            Vec::<String>::new(),
+            allowed_tables(ctx.metric_discovery_scope())
+        );
+        assert_eq!(
+            Vec::<String>::new(),
+            ordinary_tables(ctx.metric_discovery_scope())
         );
 
-        let native_ctx = test_query_ctx(1);
-        native_ctx
-            .configuration_parameter()
-            .set_query_option(NATIVE_PROMQL_OPTION, "true")
-            .unwrap();
-        let native_planning_ctx = instance
-            .check_sql_permission(&parse_one_sql(sql), &native_ctx)
-            .await
-            .unwrap();
-        assert_eq!(
-            vec!["cpu_metric".to_string()],
-            allowed_tables(native_planning_ctx.metric_discovery_scope())
-        );
+        // A diagnostic grant must not join the final SQL permission check. Naming the
+        // same table explicitly must still trigger the combined denial.
+        instance
+            .plugins
+            .map_mut::<PermissionCheckerRef, _, _>(|checker| {
+                *checker.unwrap() =
+                    Arc::new(RejectCombinedTargets(&["cpu_metric", "other_ordinary"]));
+            });
+        let check = async |rhs: &str| {
+            let sql = format!(r#"TQL EVAL (0, 10, '5s') {{__name__=~"cpu_metric"}} or {rhs}"#);
+            instance
+                .check_sql_permission(&parse_one_sql(&sql), &test_query_ctx(1))
+                .await
+        };
+        check(r#"{__name__=~"other_.*"}"#).await.unwrap();
+        let error = check("other_ordinary").await.unwrap_err();
+        assert_eq!(StatusCode::PermissionDenied, error.status_code());
 
         Ok(())
     }

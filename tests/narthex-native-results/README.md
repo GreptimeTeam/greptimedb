@@ -42,8 +42,6 @@ any answer is read.
   (`count_values`, `histogram_quantile`) fails with `Native PromQL columns cannot be published for
   this relation`: the sink schema is persisted with the existing planner's columns, and the native
   answer adds a column and names the value its own way. Recorded as it is; tracked in #10772.
-- `{__name__=~"..."}` answers an empty table on this route while the mainline refuses the matcher,
-  and `{__name__="..."}` answers rows over the same data. Recorded as it is; tracked in #10772.
 - A statement shape this route refuses answers `1001(Unsupported), Native PromQL route declined this
   expression: <reason>` where the mainline planner answers an empty table or a `vector(...)` row.
   The refused shapes and their reasons are listed in #10772; the goldens record the decline.

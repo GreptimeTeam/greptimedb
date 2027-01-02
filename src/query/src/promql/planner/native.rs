@@ -76,7 +76,7 @@ use promql_parser::parser::value::ValueType;
 use promql_parser::parser::{
     EvalStmt, Expr as PromExpr, MatrixSelector, ParenExpr, SubqueryExpr, VectorSelector,
 };
-use session::context::{MetricDiscoveryScope, QueryContextRef};
+use session::context::{Channel, MetricDiscoveryScope, QueryContextRef};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
@@ -2860,41 +2860,52 @@ impl PromPlanner {
         if matches!(scope, MetricDiscoveryScope::Unavailable) {
             return Ok(declined("metric discovery is unavailable for this query"));
         }
-        let mut metrics = self
-            .table_provider
-            .logical_metric_tables(&effective_schema)
-            .await
-            .map_err(|error| DataFusionError::External(Box::new(error)))
-            .context(DataFusionPlanningSnafu)?;
-        if let MetricDiscoveryScope::Allowed(allowed) = scope {
-            let catalog = self.table_provider.query_ctx().current_catalog();
-            let permitted = allowed
-                .iter()
-                .map(|target| {
-                    (
-                        target.catalog.as_str(),
-                        target.schema.as_str(),
-                        target.table.as_str(),
-                    )
-                })
-                .collect::<std::collections::HashSet<_>>();
-            metrics.retain(|table| {
-                let info = table.table_info();
+        let catalog = self.table_provider.query_ctx().current_catalog();
+        // An ordinary table authorized for diagnostics must never authorize a metric that
+        // replaces it under the same name between the two catalog snapshots.
+        let permitted = match scope {
+            MetricDiscoveryScope::Allowed { metrics, ordinary } => Some(
+                metrics
+                    .iter()
+                    .map(|target| (target, true))
+                    .chain(ordinary.iter().map(|target| (target, false)))
+                    .filter(|(target, _)| {
+                        target.catalog == catalog && target.schema == effective_schema
+                    })
+                    .map(|(target, metric)| (target.table.as_str(), metric))
+                    .collect::<HashSet<_>>(),
+            ),
+            _ => None,
+        };
+        let check_ordinary = !name_matchers.is_empty()
+            && !matches!(
+                self.table_provider.query_ctx().channel(),
+                Channel::Prometheus | Channel::Promql
+            );
+        let matches = |info: &TableInfo| {
+            permitted.as_ref().is_none_or(|permitted| {
                 // Reject metadata that disagrees with where the table was enumerated.
                 info.catalog_name == catalog
                     && info.schema_name == effective_schema
-                    && permitted.contains(&(
-                        info.catalog_name.as_str(),
-                        info.schema_name.as_str(),
-                        info.name.as_str(),
-                    ))
-            });
-        }
-        metrics.retain(|table| {
-            name_matchers
+                    && permitted.contains(&(info.name.as_str(), info.meta.engine == METRIC_ENGINE))
+            }) && name_matchers
                 .iter()
-                .all(|matcher| matcher.is_match(&table.table_info().name))
-        });
+                .all(|matcher| matcher.is_match(&info.name))
+        };
+        let (mut metrics, ordinary_only) = self
+            .table_provider
+            .discovery_tables(&effective_schema, check_ordinary, matches)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))
+            .context(DataFusionPlanningSnafu)?;
+        // A metric pruned by label or field filters below still matched the name.
+        if ordinary_only {
+            return Err(DataFusionError::Plan(
+                "PromQL metric discovery cannot match ordinary time-series tables by name; name the table explicitly"
+                    .to_string(),
+            ))
+            .context(DataFusionPlanningSnafu);
+        }
         // A label a table does not carry reads as the empty string on every one of its rows, so a
         // matcher that rejects the empty string cannot match anything there.
         metrics.retain(|table| {

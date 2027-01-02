@@ -12121,7 +12121,7 @@ fn assert_labelled_rows(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn tql_discovery_ignores_ordinary_tables_but_explicit_names_still_read_them() {
+async fn tql_discovery_refuses_ordinary_only_names_but_explicit_names_still_read_them() {
     common_telemetry::init_default_ut_logging();
     let (standalone, _) = native_test_instance_with_options(
         GreptimeDbStandaloneBuilder::new("tql_discovery_ordinary_tables"),
@@ -12156,13 +12156,10 @@ async fn tql_discovery_ignores_ordinary_tables_but_explicit_names_still_read_the
     ] {
         let eval = async |selector: &str| {
             let sql = format!("TQL EVAL (0, 0, '1s') {selector}");
-            instance
-                .do_query(&sql, ctx.clone())
-                .await
-                .remove(0)
-                .unwrap()
+            instance.do_query(&sql, ctx.clone()).await.remove(0)
         };
-        let (_, rows) = native_labelled_rows(eval(r#"{__name__=~"visible_.*"}"#).await).await;
+        let (_, rows) =
+            native_labelled_rows(eval(r#"{__name__=~"visible_.*"}"#).await.unwrap()).await;
         assert_labelled_rows(
             &rows,
             &[
@@ -12179,10 +12176,19 @@ async fn tql_discovery_ignores_ordinary_tables_but_explicit_names_still_read_the
             ],
             mode,
         );
-        let empty = rows_batches(eval(r#"{__name__=~"visible_pl.*"}"#).await).await;
-        assert!(empty.iter().all(|batch| batch.num_rows() == 0), "{mode}");
+        // A name that selects only the ordinary table is refused instead of read as no data;
+        // naming the table is how it is read.
+        let error = eval(r#"{__name__=~"visible_pl.*"}"#)
+            .await
+            .map(|_| ())
+            .unwrap_err()
+            .output_msg();
+        assert!(
+            error.contains("ordinary time-series tables"),
+            "{mode}: {error}"
+        );
         assert_eq!(
-            native_rows(eval("visible_plain").await, Some("job")).await,
+            native_rows(eval("visible_plain").await.unwrap(), Some("job")).await,
             vec![(0, "api".to_string(), 1000.0)],
             "{mode}"
         );

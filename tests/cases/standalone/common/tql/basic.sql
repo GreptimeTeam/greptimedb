@@ -34,7 +34,7 @@ TQL EVAL (0, 10, '5s') {__name__="test", __field__="i"};
 -- Negative-only matchers that match the empty string are invalid
 TQL EVAL (0, 10, '5s') {__name__!="test"};
 
--- Regex matching discovers logical metrics only; ordinary tables are ignored
+-- A name that selects only ordinary tables is refused instead of read as no data
 TQL EVAL (0, 10, '5s') {__name__=~"test"};
 
 -- the point at 1ms will be shadowed by the point at 2ms

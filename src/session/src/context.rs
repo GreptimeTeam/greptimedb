@@ -59,20 +59,29 @@ pub enum MetricDiscoveryScope {
     Unavailable,
     /// Every metric table may be discovered.
     Unrestricted,
-    /// Only these tables may be discovered.
-    Allowed(std::collections::HashSet<auth::PermissionTableTarget>),
+    /// Only these tables may be discovered, with the ordinary tables a selector also names.
+    Allowed {
+        /// The logical metric tables discovery may return as sources.
+        metrics: std::collections::HashSet<auth::PermissionTableTarget>,
+        /// The ordinary tables a discovery selector's name matchers also name. Only diagnostic
+        /// evidence for the planner: an ordinary table is never a discovery source, so it must
+        /// not be scanned, and it stays out of every authorized target list.
+        ordinary: std::collections::HashSet<auth::PermissionTableTarget>,
+    },
 }
 
 impl MetricDiscoveryScope {
+    /// A scope that discovers `targets` as metrics and carries no ordinary-table evidence.
     pub fn allowed(targets: impl IntoIterator<Item = (String, String, String)>) -> Self {
-        Self::Allowed(
-            targets
+        Self::Allowed {
+            metrics: targets
                 .into_iter()
                 .map(|(catalog, schema, table)| {
                     auth::PermissionTableTarget::new(catalog, schema, table)
                 })
                 .collect(),
-        )
+            ordinary: std::collections::HashSet::new(),
+        }
     }
 }
 

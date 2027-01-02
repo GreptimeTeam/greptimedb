@@ -2313,25 +2313,74 @@ mod tests {
         assert!(message.contains("not supported"), "{message}");
     }
 
+    /// A name that selects only ordinary time-series tables has no metric to answer it. The SQL
+    /// and TQL channels refuse it instead of answering an empty vector, which a user reads as no
+    /// data. Prometheus and PromQL keep the empty answer an unknown metric gets there.
     #[tokio::test]
-    async fn test_native_discovery_ignores_ordinary_tables() {
+    async fn test_discovery_refuses_names_that_match_only_ordinary_tables() {
         let engine = create_promql_test_engine();
         let query = r#"{__name__=~"split.*"}"#;
         for (channel, extension) in [
             (Channel::HttpSql, None),
             (Channel::HttpSql, Some("true")),
-            (Channel::Prometheus, None),
-            (Channel::Promql, None),
+            (Channel::Grpc, None),
         ] {
             let ctx = promql_query_ctx_with_channel(
                 channel,
                 extension,
                 MetricDiscoveryScope::Unrestricted,
             );
+            let error = plan_promql_query(&engine, query, &ctx).await.unwrap_err();
+            let message = common_error::ext::ErrorExt::output_msg(&error);
+            assert!(
+                message.contains("ordinary time-series tables"),
+                "{channel} {extension:?}: {message}"
+            );
+        }
+        for channel in [Channel::Prometheus, Channel::Promql] {
+            let ctx =
+                promql_query_ctx_with_channel(channel, None, MetricDiscoveryScope::Unrestricted);
             let plan = plan_promql_query(&engine, query, &ctx).await.unwrap();
             assert_typed_empty_inputs(&plan, query);
         }
 
+        // A denied ordinary table is invisible, so the name selects nothing and no error names
+        // it: the discovery scope bounds what the refusal may reveal.
+        for extension in [None, Some("true")] {
+            let ctx = promql_query_ctx_with_channel(
+                Channel::HttpSql,
+                extension,
+                allowed_discovery_scope(&["some_metric"]),
+            );
+            let plan = plan_promql_query(&engine, query, &ctx).await.unwrap();
+            assert_typed_empty_inputs(&plan, query);
+        }
+
+        // Only the separate diagnostic grant can reveal an ordinary match. It cannot
+        // authorize reading a metric with the same name after a catalog change.
+        let MetricDiscoveryScope::Allowed {
+            metrics: ordinary, ..
+        } = allowed_discovery_scope(&["split_metric", "some_metric"])
+        else {
+            unreachable!()
+        };
+        let ctx = promql_query_ctx_with_channel(
+            Channel::HttpSql,
+            None,
+            MetricDiscoveryScope::Allowed {
+                metrics: Default::default(),
+                ordinary,
+            },
+        );
+        let error = plan_promql_query(&engine, query, &ctx).await.unwrap_err();
+        assert!(
+            common_error::ext::ErrorExt::output_msg(&error).contains("ordinary time-series tables")
+        );
+        let metric = r#"{__name__=~"some_.*"}"#;
+        let plan = plan_promql_query(&engine, metric, &ctx).await.unwrap();
+        assert_typed_empty_inputs(&plan, metric);
+
+        // A name that selects a metric answers it, whatever ordinary tables share the name.
         for extension in [None, Some("true")] {
             let ctx = promql_query_ctx_with_channel(
                 Channel::HttpSql,
@@ -2346,10 +2395,30 @@ mod tests {
             assert!(!formatted.contains("other_metric"), "{formatted}");
             assert!(!formatted.contains("split_metric"), "{formatted}");
         }
+
+        // A name that selects no table, or only the internal physical metric table, stays an
+        // empty answer instead of a refusal.
+        let ctx = promql_query_ctx_with_channel(
+            Channel::HttpSql,
+            None,
+            MetricDiscoveryScope::Unrestricted,
+        );
+        for query in [r#"{__name__=~"no_such_.*"}"#, r#"{__name__=~"phy"}"#] {
+            let plan = plan_promql_query(&engine, query, &ctx).await.unwrap();
+            assert_typed_empty_inputs(&plan, query);
+        }
+
+        // A metric the name selects but a later label filter drops still answered the name, so
+        // the empty answer stays: only a name that selects no metric is refused.
+        let pruned = r#"{__name__=~".*_metric", job=~".+"}"#;
+        let plan = plan_promql_query(&engine, pruned, &ctx).await.unwrap();
+        assert_typed_empty_inputs(&plan, pruned);
     }
 
+    /// `plan_relation` is the route an SQL TQL statement takes, and it refuses the same name;
+    /// naming the ordinary table is the way to read it.
     #[tokio::test]
-    async fn test_tql_discovery_ignores_ordinary_tables_but_named_reads_work() {
+    async fn test_tql_discovery_refuses_ordinary_only_names_but_named_reads_work() {
         let engine = create_promql_test_engine();
         let ctx = promql_query_ctx_with_channel(
             Channel::HttpSql,
@@ -2358,12 +2427,13 @@ mod tests {
         );
         let query = r#"{__name__=~"split.*"}"#;
         let stmt = QueryLanguageParser::parse_promql(&prom_query(query), &ctx).unwrap();
-        let relation = engine
+        let error = engine
             .planner()
             .plan_relation(&stmt, ctx.clone())
             .await
-            .unwrap();
-        assert_typed_empty_inputs(&relation, query);
+            .unwrap_err();
+        let message = common_error::ext::ErrorExt::output_msg(&error);
+        assert!(message.contains("ordinary time-series tables"), "{message}");
 
         for query in ["split_metric", r#"{__name__="split_metric"}"#] {
             let named = plan_promql_query(&engine, query, &ctx)

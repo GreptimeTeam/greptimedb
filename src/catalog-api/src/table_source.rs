@@ -28,7 +28,7 @@ use itertools::Itertools;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use table::TableRef;
-use table::metadata::TableType;
+use table::metadata::{TableInfo, TableType};
 use table::table::adapter::DfTableProviderAdapter;
 
 use crate::CatalogManagerRef;
@@ -76,19 +76,40 @@ impl DfTableSourceProvider {
         &self.query_ctx
     }
 
-    /// The logical metric tables of `schema`: the metric engine's own tables, not their physical
-    /// backing. A selector that names no metric is answered by enumerating these.
-    pub async fn logical_metric_tables(&self, schema: &str) -> Result<Vec<TableRef>> {
-        self.catalog_manager
-            .tables(&self.default_catalog, schema, Some(&self.query_ctx))
-            .try_filter(|table| {
-                std::future::ready(
-                    table.table_info().meta.engine == common_catalog::consts::METRIC_ENGINE
-                        && !table.table_info().is_physical_table(),
-                )
-            })
-            .try_collect()
-            .await
+    /// Returns matching logical metrics and, when requested, whether only ordinary
+    /// time-series tables matched. Ordinary tables are never returned as discovery sources.
+    pub async fn discovery_tables(
+        &self,
+        schema: &str,
+        check_ordinary: bool,
+        matches: impl Fn(&TableInfo) -> bool,
+    ) -> Result<(Vec<TableRef>, bool)> {
+        let mut metrics = Vec::new();
+        let mut ordinary_match = false;
+        let mut tables =
+            self.catalog_manager
+                .tables(&self.default_catalog, schema, Some(&self.query_ctx));
+        while let Some(table) = tables.try_next().await? {
+            let info = table.table_info();
+            if info.is_physical_table() {
+                continue;
+            }
+            if info.meta.engine == common_catalog::consts::METRIC_ENGINE {
+                if matches(&info) {
+                    metrics.push(table);
+                }
+            } else if check_ordinary
+                && !ordinary_match
+                && metrics.is_empty()
+                && info.table_type == TableType::Base
+                && info.meta.schema.timestamp_column().is_some()
+                && matches(&info)
+            {
+                ordinary_match = true;
+            }
+        }
+        let ordinary_only = ordinary_match && metrics.is_empty();
+        Ok((metrics, ordinary_only))
     }
 
     pub fn resolve_table_ref(&self, table_ref: TableReference) -> Result<ResolvedTableReference> {
