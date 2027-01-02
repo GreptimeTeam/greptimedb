@@ -136,6 +136,26 @@ impl PackIndex {
         }
         Ok(())
     }
+
+    /// Validates the index and that it holds no table besides `tables`.
+    pub fn validate_subset<'a>(&self, tables: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        self.validate()?;
+        let allowed: HashSet<_> = tables.into_iter().collect();
+        if let Some(table) = self
+            .tables
+            .iter()
+            .find(|t| !allowed.contains(t.table_name.as_str()))
+        {
+            return InvalidPackedSnapshotSnafu {
+                reason: format!(
+                    "index table {} is not in the snapshot DDL",
+                    table.table_name
+                ),
+            }
+            .fail();
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -170,6 +190,10 @@ mod tests {
             .validate_membership(["other", "literal.name"])
             .unwrap();
         assert!(index().validate_membership(["other"]).is_err());
+        index()
+            .validate_subset(["other", "literal.name", "later"])
+            .unwrap();
+        assert!(index().validate_subset(["other", "later"]).is_err());
         for mutate in [
             |i: &mut PackIndex| i.version = 2,
             |i: &mut PackIndex| i.objects[0].path = "../pack-0.bin".into(),

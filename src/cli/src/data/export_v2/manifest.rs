@@ -19,6 +19,7 @@ use std::time::Duration;
 use std::{fmt, str};
 
 use chrono::{DateTime, Utc};
+use common_datasource::packed_snapshot::PACKED_LAYOUT;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -27,9 +28,14 @@ use crate::data::export_v2::error::{
     ChunkTimeWindowRequiresBoundsSnafu, Result as ExportResult, TimeParseEndBeforeStartSnafu,
     TimeParseInvalidFormatSnafu,
 };
+use crate::data::export_v2::incremental::{self, IncrementalState};
+use crate::data::export_v2::schema::SCHEMA_DIR;
 
 /// Default standalone manifest version. Packed data snapshots use version 2.
 pub const MANIFEST_VERSION: u32 = 1;
+
+/// Manifest version of incremental snapshots, in either data layout.
+pub const INCREMENTAL_MANIFEST_VERSION: u32 = 3;
 
 /// Manifest file name within snapshot directory.
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -252,6 +258,13 @@ pub struct Manifest {
     /// Chunk metadata (empty for schema-only snapshots).
     #[serde(default)]
     pub chunks: Vec<ChunkMeta>,
+    /// Id of the published schema files in `schema/<schema_id>/`. Set only in
+    /// version 3, once the first run is published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_id: Option<u32>,
+    /// State of an incremental snapshot. Set only in version 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental: Option<IncrementalState>,
     /// Snapshot-level SHA256 checksum (aggregated from all chunks).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checksum: Option<String>,
@@ -267,15 +280,17 @@ impl Manifest {
         use serde::de::Error;
 
         let value: serde_json::Value = serde_json::from_slice(data)?;
-        if value["version"] == 2 {
+        if let Some(version @ (2 | 3)) = value["version"].as_u64() {
             let chunks = value["chunks"].as_array().ok_or_else(|| {
-                serde_json::Error::custom("version-2 manifest requires a chunks array")
+                serde_json::Error::custom(format!(
+                    "version-{version} manifest requires a chunks array"
+                ))
             })?;
             for chunk in chunks {
                 if !chunk["files"].is_array() {
-                    return Err(serde_json::Error::custom(
-                        "version-2 chunk requires a files array",
-                    ));
+                    return Err(serde_json::Error::custom(format!(
+                        "version-{version} chunk requires a files array"
+                    )));
                 }
             }
         }
@@ -284,47 +299,25 @@ impl Manifest {
 
     /// Validates the encoding contract before any snapshot operation.
     pub fn validate_layout(&self) -> std::result::Result<(), String> {
+        if matches!(self.version, 1 | 2) && (self.schema_id.is_some() || self.incremental.is_some())
+        {
+            return Err(format!(
+                "version-{} manifest cannot hold incremental state",
+                self.version
+            ));
+        }
         match (self.version, self.data_layout.as_deref(), self.format) {
             (1, None, _) => Ok(()),
-            (2, Some(common_datasource::packed_snapshot::PACKED_LAYOUT), DataFormat::Parquet) => {
-                if self.checksum.is_some() || self.chunks.iter().any(|c| c.checksum.is_some()) {
-                    return Err("version-2 checksums are unsupported".into());
-                }
+            (2, Some(PACKED_LAYOUT), DataFormat::Parquet) => {
                 if self.schema_only != self.chunks.is_empty() {
                     return Err("version-2 schema_only requires empty chunks; data snapshots require chunks".into());
                 }
-                let schemas: HashSet<_> = self.schemas.iter().collect();
-                if schemas.len() != self.schemas.len() {
-                    return Err("duplicate version-2 schemas".into());
-                }
-                let mut ids = HashSet::new();
-                for chunk in &self.chunks {
-                    if chunk.id == 0 || !ids.insert(chunk.id) {
-                        return Err("version-2 chunk IDs must be unique and positive".into());
-                    }
-                    let files: HashSet<_> = chunk.files.iter().collect();
-                    if files.len() != chunk.files.len() {
-                        return Err("duplicate version-2 chunk files".into());
-                    }
-                    if chunk.status == ChunkStatus::Skipped && !chunk.files.is_empty() {
-                        return Err("skipped version-2 chunks must have no files".into());
-                    }
-                    for file in &chunk.files {
-                        if file.contains('\\')
-                            || file
-                                .split('/')
-                                .any(|part| part.is_empty() || part == "." || part == "..")
-                            || !self.schemas.iter().any(|schema| {
-                                file.starts_with(&crate::data::path::data_dir_for_schema_chunk(
-                                    schema, chunk.id,
-                                ))
-                            })
-                        {
-                            return Err(format!("invalid version-2 chunk file: {file}"));
-                        }
-                    }
-                }
-                Ok(())
+                self.validate_structure()
+            }
+            (INCREMENTAL_MANIFEST_VERSION, None, _)
+            | (INCREMENTAL_MANIFEST_VERSION, Some(PACKED_LAYOUT), DataFormat::Parquet) => {
+                self.validate_structure()?;
+                incremental::validate(self)
             }
             _ => Err(format!(
                 "Manifest version mismatch or unsupported layout: version {}, layout {:?}, format {}",
@@ -333,8 +326,84 @@ impl Manifest {
         }
     }
 
+    /// Validates the rules that versions 2 and 3 share.
+    fn validate_structure(&self) -> std::result::Result<(), String> {
+        let version = self.version;
+        if self.checksum.is_some() || self.chunks.iter().any(|c| c.checksum.is_some()) {
+            return Err(format!("version-{version} checksums are unsupported"));
+        }
+        let schemas: HashSet<_> = self.schemas.iter().collect();
+        if schemas.len() != self.schemas.len() {
+            return Err(format!("duplicate version-{version} schemas"));
+        }
+        let mut ids = HashSet::new();
+        for chunk in &self.chunks {
+            if chunk.id == 0 || !ids.insert(chunk.id) {
+                return Err(format!(
+                    "version-{version} chunk IDs must be unique and positive"
+                ));
+            }
+            self.validate_chunk_files(chunk.id, chunk.status, &chunk.files)?;
+        }
+        Ok(())
+    }
+
+    /// Validates that a chunk lists distinct files in its own directories.
+    pub(crate) fn validate_chunk_files(
+        &self,
+        chunk_id: u32,
+        status: ChunkStatus,
+        files: &[String],
+    ) -> std::result::Result<(), String> {
+        let version = self.version;
+        // A packed chunk always has an index, also when it holds no rows.
+        if self.is_incremental() && self.is_packed() && status == ChunkStatus::Skipped {
+            return Err(format!(
+                "version-{version} packed chunk {chunk_id} cannot be skipped"
+            ));
+        }
+        if files.iter().collect::<HashSet<_>>().len() != files.len() {
+            return Err(format!("duplicate version-{version} chunk files"));
+        }
+        if status == ChunkStatus::Skipped && !files.is_empty() {
+            return Err(format!(
+                "skipped version-{version} chunks must have no files"
+            ));
+        }
+        for file in files {
+            if file.contains('\\')
+                || file
+                    .split('/')
+                    .any(|part| part.is_empty() || part == "." || part == "..")
+                || !self.schemas.iter().any(|schema| {
+                    file.starts_with(&crate::data::path::data_dir_for_schema_chunk(
+                        schema, chunk_id,
+                    ))
+                })
+            {
+                return Err(format!("invalid version-{version} chunk file: {file}"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_packed(&self) -> bool {
-        self.version == 2
+        self.data_layout.as_deref() == Some(PACKED_LAYOUT)
+    }
+
+    /// Returns true if the snapshot is extended by incremental runs.
+    pub fn is_incremental(&self) -> bool {
+        self.version == INCREMENTAL_MANIFEST_VERSION
+    }
+
+    /// Returns the directory of the schema files, or `None` for an incremental
+    /// snapshot whose first run is not published.
+    pub fn schema_dir(&self) -> Option<String> {
+        if self.is_incremental() {
+            self.schema_id.map(|id| format!("{SCHEMA_DIR}/{id}"))
+        } else {
+            Some(SCHEMA_DIR.to_string())
+        }
     }
 
     pub fn new_for_export(
@@ -379,6 +448,8 @@ impl Manifest {
             schema_only: true,
             format: DataFormat::Parquet,
             chunks: vec![],
+            schema_id: None,
+            incremental: None,
             checksum: None,
             created_at: now,
             updated_at: now,
@@ -403,14 +474,20 @@ impl Manifest {
             schema_only: false,
             format,
             chunks: vec![],
+            schema_id: None,
+            incremental: None,
             checksum: None,
             created_at: now,
             updated_at: now,
         }
     }
 
-    /// Returns true if all chunks are completed (or if schema-only).
+    /// Returns true if all chunks are completed (or if schema-only). An
+    /// incremental snapshot is complete once a run is published.
     pub fn is_complete(&self) -> bool {
+        if self.is_incremental() {
+            return self.schema_id.is_some();
+        }
         self.schema_only
             || (!self.chunks.is_empty()
                 && self
@@ -493,6 +570,8 @@ fn generate_single_chunk(time_range: &TimeRange) -> Vec<ChunkMeta> {
 
 #[cfg(test)]
 mod tests {
+    use crate::data::export_v2::incremental::tests::{decode, sample_manifest};
+
     #[test]
     fn packed_manifest_read_contract_preserves_legacy_writer() {
         let mut manifest =
@@ -506,9 +585,41 @@ mod tests {
         assert!(manifest.validate_layout().is_err());
         manifest.format = super::DataFormat::Parquet;
         manifest.version = 3;
-        assert!(manifest.validate_layout().is_err());
+        assert_eq!(
+            manifest.validate_layout().unwrap_err(),
+            "version-3 manifest requires the incremental state"
+        );
+        manifest.version = super::INCREMENTAL_MANIFEST_VERSION + 1;
+        assert!(
+            manifest
+                .validate_layout()
+                .unwrap_err()
+                .contains("Manifest version mismatch")
+        );
         manifest.version = 1;
         assert!(manifest.validate_layout().is_err());
+    }
+
+    #[test]
+    fn older_versions_reject_incremental_state() {
+        let incremental = decode(&sample_manifest()).unwrap();
+        for (version, data_layout) in [(1, None), (2, Some("metric-parquet-packs".to_string()))] {
+            let mut manifest =
+                super::Manifest::new_schema_only("greptime".into(), vec!["public".into()]);
+            manifest.version = version;
+            manifest.data_layout = data_layout;
+            manifest.validate_layout().unwrap();
+
+            let mut with_schema_id = manifest.clone();
+            with_schema_id.schema_id = incremental.schema_id;
+            manifest.incremental = incremental.incremental.clone();
+            for manifest in [with_schema_id, manifest] {
+                assert_eq!(
+                    manifest.validate_layout().unwrap_err(),
+                    format!("version-{version} manifest cannot hold incremental state")
+                );
+            }
+        }
     }
 
     #[test]
