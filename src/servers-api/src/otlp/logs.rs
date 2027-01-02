@@ -778,6 +778,13 @@ fn align_rows_with_existing_schema(
             continue;
         };
 
+        // The request schema already accounts for binary-encoded JSON. When
+        // types agree only the column metadata needs to be replaced.
+        let target_schema = existing_column.schema_for_request_type(request_type);
+        if target_schema.datatype == schema.datatype {
+            *schema = target_schema;
+            continue;
+        }
         let target_type = existing_column.datatype;
         let target_is_json_binary = existing_column.is_json_binary();
         for row in rows.iter_mut() {
@@ -793,7 +800,7 @@ fn align_rows_with_existing_schema(
                 table_name,
             )?;
         }
-        *schema = existing_column.schema_for_request_type(request_type);
+        *schema = target_schema;
     }
 
     Ok(())
@@ -976,7 +983,7 @@ fn parse_resource(
 
     for r in resource_logs_vec {
         let mut resource_service = None;
-        parse_ctx.resource_attr = match r.resource {
+        let resource_attr = match r.resource {
             Some(resource) => {
                 if parse_ctx.v1_schema {
                     resource_service = resource_service_name(&resource.attributes);
@@ -989,7 +996,7 @@ fn parse_resource(
         parse_ctx.resource_url = r.schema_url;
         if parse_ctx.v1_schema {
             let extracted = if parse_ctx.extract_service_name {
-                extracted_service_name(&parse_ctx.resource_attr)?
+                extracted_service_name(&resource_attr)?
             } else {
                 None
             };
@@ -999,15 +1006,39 @@ fn parse_resource(
         parse_ctx.resource_uplift_values = extract_field_from_attr_and_combine_schema(
             &parse_ctx.select_info,
             &mut parse_ctx.select_schema,
-            &parse_ctx.resource_attr,
+            &resource_attr,
             parse_ctx.existing_schema,
             parse_ctx.table_name,
         )?;
 
-        let rows = parse_scope(r.scope_logs, parse_ctx)?;
+        let rows = parse_scope(r.scope_logs, resource_attr, parse_ctx)?;
         results.extend(rows);
     }
     Ok(results)
+}
+
+/// Each log row owns its JSONB bytes. Cache the encoding only for groups
+/// with multiple rows, so a single row can use the encoder's buffer directly.
+enum GroupAttributes {
+    Raw(JsonbValue<'static>),
+    Encoded(Vec<u8>),
+}
+
+impl GroupAttributes {
+    fn new(attrs: JsonbValue<'static>, rows: usize) -> Self {
+        if rows > 1 {
+            Self::Encoded(attrs.to_vec())
+        } else {
+            Self::Raw(attrs)
+        }
+    }
+
+    fn to_vec(&self) -> Vec<u8> {
+        match self {
+            Self::Raw(attrs) => attrs.to_vec(),
+            Self::Encoded(bytes) => bytes.clone(),
+        }
+    }
 }
 
 struct ParseContext<'a> {
@@ -1028,11 +1059,11 @@ struct ParseContext<'a> {
 
     // passdown values
     resource_url: String,
-    resource_attr: JsonbValue<'a>,
+    resource_attr: GroupAttributes,
     scope_name: Option<String>,
     scope_version: Option<String>,
     scope_url: String,
-    scope_attrs: JsonbValue<'a>,
+    scope_attrs: GroupAttributes,
     // `service_name` values resolved at the resource and scope levels; a log
     // record falls back to them when its own attributes don't carry one
     resource_service_name: Option<String>,
@@ -1059,29 +1090,33 @@ impl<'a> ParseContext<'a> {
             resource_uplift_values: vec![],
             scope_uplift_values: vec![],
             resource_url: String::new(),
-            resource_attr: JsonbValue::Null,
+            resource_attr: GroupAttributes::Raw(JsonbValue::Null),
             scope_name: None,
             scope_version: None,
             scope_url: String::new(),
-            scope_attrs: JsonbValue::Null,
+            scope_attrs: GroupAttributes::Raw(JsonbValue::Null),
             resource_service_name: None,
             scope_service_name: None,
         }
     }
 }
 
-fn parse_scope(scopes_log_vec: Vec<ScopeLogs>, parse_ctx: &mut ParseContext) -> Result<Vec<Row>> {
+fn parse_scope(
+    scopes_log_vec: Vec<ScopeLogs>,
+    resource_attr: JsonbValue<'static>,
+    parse_ctx: &mut ParseContext,
+) -> Result<Vec<Row>> {
     let len = scopes_log_vec.iter().map(|l| l.log_records.len()).sum();
     let mut results = Vec::with_capacity(len);
+    parse_ctx.resource_attr = GroupAttributes::new(resource_attr, len);
 
     for scope_logs in scopes_log_vec {
         let (scope_attrs, scope_version, scope_name) = scope_to_jsonb(scope_logs.scope);
         parse_ctx.scope_name = scope_name;
         parse_ctx.scope_version = scope_version;
         parse_ctx.scope_url = scope_logs.schema_url;
-        parse_ctx.scope_attrs = scope_attrs;
         parse_ctx.scope_service_name = if parse_ctx.extract_service_name {
-            extracted_service_name(&parse_ctx.scope_attrs)?
+            extracted_service_name(&scope_attrs)?
         } else {
             None
         };
@@ -1089,11 +1124,12 @@ fn parse_scope(scopes_log_vec: Vec<ScopeLogs>, parse_ctx: &mut ParseContext) -> 
         parse_ctx.scope_uplift_values = extract_field_from_attr_and_combine_schema(
             &parse_ctx.select_info,
             &mut parse_ctx.select_schema,
-            &parse_ctx.scope_attrs,
+            &scope_attrs,
             parse_ctx.existing_schema,
             parse_ctx.table_name,
         )?;
 
+        parse_ctx.scope_attrs = GroupAttributes::new(scope_attrs, scope_logs.log_records.len());
         let rows = parse_log(scope_logs.log_records, parse_ctx)?;
         results.extend(rows);
     }
@@ -1450,6 +1486,64 @@ mod tests {
     }
 
     #[test]
+    fn test_log_attributes_follow_resource_and_scope_boundaries() {
+        let resource = vec![kv("host", OtlpValue::IntValue(1))];
+        let scope = vec![kv("debug", OtlpValue::BoolValue(true))];
+        let mut request = request_with_resource_and_logs(
+            resource.clone(),
+            vec![LogRecord::default(), LogRecord::default()],
+        );
+        let scopes = &mut request.resource_logs[0].scope_logs;
+        scopes[0].scope.as_mut().unwrap().attributes = scope.clone();
+        scopes.push(ScopeLogs::default());
+        scopes.push(ScopeLogs {
+            log_records: vec![LogRecord::default()],
+            ..Default::default()
+        });
+        request.resource_logs.push(ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                scope: Some(InstrumentationScope::default()),
+                log_records: vec![LogRecord::default()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let rows = parse_with_select(request, "host,debug", None).unwrap();
+        assert_eq!(rows.rows.len(), 4);
+        let resource = key_value_to_jsonb(resource);
+        let scope = key_value_to_jsonb(scope);
+        let empty = key_value_to_jsonb(vec![]);
+        let null = JsonbValue::Null;
+        for (i, (resource, scope)) in [
+            (&resource, &scope),
+            (&resource, &scope),
+            (&resource, &null),
+            (&null, &empty),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                value_at(&rows, i, "resource_attributes"),
+                Some(ValueData::BinaryValue(resource.to_vec()))
+            );
+            assert_eq!(
+                value_at(&rows, i, "scope_attributes"),
+                Some(ValueData::BinaryValue(scope.to_vec()))
+            );
+            assert_eq!(
+                value_at(&rows, i, "host"),
+                (i < 3).then_some(ValueData::I64Value(1))
+            );
+            assert_eq!(
+                value_at(&rows, i, "debug"),
+                (i < 2).then_some(ValueData::BoolValue(true))
+            );
+        }
+    }
+
+    #[test]
     fn test_new_table_uses_v1_schema() {
         let request = request_with_resource_and_logs(
             vec![kv(
@@ -1648,6 +1742,37 @@ mod tests {
         assert_eq!(
             rows.schema[trace_id_idx].semantic_type,
             SemanticType::Tag as i32
+        );
+    }
+
+    #[test]
+    fn test_existing_jsonb_column_keeps_binary_request_type() {
+        let existing = existing_schema(
+            vec![
+                time_column(ConcreteDataType::timestamp_nanosecond_datatype()),
+                column("resource_attributes", ConcreteDataType::json_datatype()),
+                column("trace_id", ConcreteDataType::string_datatype()),
+            ],
+            &[2],
+        );
+        let attrs = vec![kv("host", OtlpValue::IntValue(1))];
+        let request = request_with_resource_and_logs(attrs.clone(), vec![LogRecord::default()]);
+        let rows = parse_with_select(request, "", Some(&existing)).unwrap();
+        let schema = &rows.schema[column_index(&rows, "resource_attributes")];
+        assert_eq!(schema.datatype(), ColumnDataType::Binary);
+        assert_eq!(
+            schema.datatype_extension,
+            Some(ColumnDataTypeExtension {
+                type_ext: Some(TypeExt::JsonType(JsonTypeExtension::JsonBinary.into())),
+            })
+        );
+        assert_eq!(
+            value_at(&rows, 0, "resource_attributes"),
+            Some(ValueData::BinaryValue(key_value_to_jsonb(attrs).to_vec()))
+        );
+        assert_eq!(
+            rows.schema[column_index(&rows, "trace_id")].semantic_type(),
+            SemanticType::Tag
         );
     }
 
