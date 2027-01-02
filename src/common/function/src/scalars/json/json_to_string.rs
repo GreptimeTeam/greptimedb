@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use datafusion_common::DataFusionError;
 use datafusion_common::arrow::array::{Array, AsArray, StringViewBuilder};
-use datafusion_common::arrow::datatypes::DataType;
+use datafusion_common::arrow::datatypes::{DataType, Fields};
 use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, Signature, Volatility};
 use datatypes::types::jsonb_to_string;
 
@@ -38,6 +38,9 @@ impl Default for JsonToStringFunction {
                     DataType::Binary,
                     DataType::LargeBinary,
                     DataType::BinaryView,
+                    // JSON2 starts as an empty Struct during planning. A whole-column
+                    // read produces Binary (JSONB) before this function executes.
+                    DataType::Struct(Fields::empty()),
                 ],
                 Volatility::Immutable,
             ),

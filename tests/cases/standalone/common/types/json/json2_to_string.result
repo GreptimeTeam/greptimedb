@@ -1,0 +1,62 @@
+CREATE TABLE json2_to_string (
+    ts TIMESTAMP TIME INDEX,
+    j JSON2,
+    hinted JSON2 (max_auto_expanded_paths = 0, nested.x BIGINT),
+    legacy JSON
+) WITH ('append_mode' = 'true');
+
+Affected Rows: 0
+
+INSERT INTO json2_to_string VALUES
+    (1, '{"a":{"b":1},"c":"x"}', '{"nested":{"x":1,"y":2},"extra":null}', '{"a":{"b":1},"c":"x"}'),
+    (2, '{"arr":[1,true,null],"empty":{}}', '{"nested":{"x":2},"extra":"v"}', '{"arr":[1,true,null],"empty":{}}'),
+    (3, NULL, NULL, NULL);
+
+Affected Rows: 3
+
+SELECT ts,
+       json_to_string(j) AS j,
+       json_to_string(hinted) AS hinted,
+       json_to_string(legacy) AS legacy
+FROM json2_to_string ORDER BY ts;
+
++-------------------------+----------------------------------+---------------------------------------+----------------------------------+
+| ts                      | j                                | hinted                                | legacy                           |
++-------------------------+----------------------------------+---------------------------------------+----------------------------------+
+| 1970-01-01T00:00:00.001 | {"a":{"b":1},"c":"x"}            | {"extra":null,"nested":{"x":1,"y":2}} | {"a":{"b":1},"c":"x"}            |
+| 1970-01-01T00:00:00.002 | {"arr":[1,true,null],"empty":{}} | {"extra":"v","nested":{"x":2}}        | {"arr":[1,true,null],"empty":{}} |
+| 1970-01-01T00:00:00.003 |                                  |                                       |                                  |
++-------------------------+----------------------------------+---------------------------------------+----------------------------------+
+
+ADMIN FLUSH_TABLE('json2_to_string');
+
++--------------------------------------+
+| ADMIN FLUSH_TABLE('json2_to_string') |
++--------------------------------------+
+| 0                                    |
++--------------------------------------+
+
+INSERT INTO json2_to_string VALUES
+    (4, '{"mixed":"value","n":null}', '{"nested":{"x":3,"y":4}}', '{"mixed":"value","n":null}');
+
+Affected Rows: 1
+
+SELECT ts,
+       json_to_string(j) AS j,
+       json_to_string(hinted) AS hinted,
+       json_to_string(legacy) AS legacy
+FROM json2_to_string ORDER BY ts;
+
++-------------------------+----------------------------------+---------------------------------------+----------------------------------+
+| ts                      | j                                | hinted                                | legacy                           |
++-------------------------+----------------------------------+---------------------------------------+----------------------------------+
+| 1970-01-01T00:00:00.001 | {"a":{"b":1},"c":"x"}            | {"extra":null,"nested":{"x":1,"y":2}} | {"a":{"b":1},"c":"x"}            |
+| 1970-01-01T00:00:00.002 | {"arr":[1,true,null],"empty":{}} | {"extra":"v","nested":{"x":2}}        | {"arr":[1,true,null],"empty":{}} |
+| 1970-01-01T00:00:00.003 |                                  |                                       |                                  |
+| 1970-01-01T00:00:00.004 | {"mixed":"value","n":null}       | {"nested":{"x":3,"y":4}}              | {"mixed":"value","n":null}       |
++-------------------------+----------------------------------+---------------------------------------+----------------------------------+
+
+DROP TABLE json2_to_string;
+
+Affected Rows: 0
+
