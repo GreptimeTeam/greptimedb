@@ -48,6 +48,7 @@ use crate::http::event::{
     LogIngesterQueryParams, LogState, PipelineIngestRequest, execute_log_context_req,
     extract_pipeline_params_map_from_headers, transform_ndjson_array_factory,
 };
+use crate::http::extractor::string_value_from_header;
 use crate::http::header::constants::GREPTIME_PIPELINE_NAME_HEADER_NAME;
 use crate::metrics::{METRIC_HTTP_LOGS_INGESTION_COUNTER, METRIC_HTTP_LOGS_INGESTION_ELAPSED};
 use crate::pipeline::run_pipeline;
@@ -548,13 +549,18 @@ async fn resolve_pipeline_and_ingest(
     tag_columns: HashMap<String, HashSet<String>>,
 ) -> axum::response::Response {
     // Pipeline: identity by default; override via `pipeline_name` param or header.
-    let pipeline_name = pipeline_name.unwrap_or_else(|| {
-        headers
-            .get(GREPTIME_PIPELINE_NAME_HEADER_NAME)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or(GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME)
-            .to_string()
-    });
+    let header_pipeline_name = if pipeline_name.is_none() {
+        match string_value_from_header(headers, &[GREPTIME_PIPELINE_NAME_HEADER_NAME]) {
+            Ok(name) => name,
+            // HEC code 6 == "invalid data format"
+            Err((status, reason)) => return hec_response(status, 6, &reason),
+        }
+    } else {
+        None
+    };
+    let pipeline_name = pipeline_name
+        .or(header_pipeline_name)
+        .unwrap_or_else(|| GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME.to_string());
     let version = match to_pipeline_version(version.as_deref()) {
         Ok(version) => version,
         // HEC code 6 == "invalid data format" (bad `?version=`).
@@ -576,8 +582,12 @@ async fn resolve_pipeline_and_ingest(
             return hec_response(StatusCode::INTERNAL_SERVER_ERROR, 8, "pipeline error");
         }
     };
-    let pipeline_params =
-        GreptimePipelineParams::from_map(extract_pipeline_params_map_from_headers(headers));
+    let pipeline_params_map = match extract_pipeline_params_map_from_headers(headers) {
+        Ok(map) => map,
+        // HEC code 6 == "invalid data format"
+        Err((status, reason)) => return hec_response(status, 6, &reason),
+    };
+    let pipeline_params = GreptimePipelineParams::from_map(pipeline_params_map);
 
     let result = ingest_events(
         log_state.log_handler,
@@ -1253,6 +1263,51 @@ mod tests {
                 other => panic!("unexpected table {other}"),
             };
             assert_eq!(region.semantic_type, expected, "table {}", r.table_name);
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_pipeline_rejects_non_utf8_pipeline_headers() {
+        use axum::http::HeaderValue;
+
+        use crate::http::event::tests::test_log_state;
+        use crate::http::header::constants::GREPTIME_PIPELINE_PARAMS_HEADER;
+
+        for header_name in [
+            GREPTIME_PIPELINE_NAME_HEADER_NAME,
+            GREPTIME_PIPELINE_PARAMS_HEADER,
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header_name, HeaderValue::from_bytes(b"\xff").unwrap());
+
+            let resp = resolve_pipeline_and_ingest(
+                test_log_state(),
+                QueryContext::with("greptime", "public"),
+                &headers,
+                None,
+                None,
+                vec![],
+                HashMap::new(),
+            )
+            .await;
+
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "header {header_name}"
+            );
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body_json["code"], 6, "header {header_name}");
+            assert!(
+                body_json["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(&format!("`{header_name}` header is not valid UTF-8")),
+                "unexpected body for {header_name}: {body_json}"
+            );
         }
     }
 }
