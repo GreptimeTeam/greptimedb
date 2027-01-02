@@ -10,7 +10,8 @@ SELECT read_preference();
 -- SQLNESS PROTOCOL MYSQL
 SET read_preference = 'hi';
 
-Failed to execute query, err: MySqlError { ERROR 1235 (42000): (Unsupported): Not supported: Invalid read preference expr hi in set variable statement }
+Failed to execute query, err: MySqlError { ERROR 1210 (HY000): (InvalidArguments): Invalid value for parameter "read_preference": hi
+Hint: Expected a supported read preference }
 
 -- SQLNESS PROTOCOL MYSQL
 SET read_preference = 'leader';

@@ -12,7 +12,8 @@ affected_rows: 0
 -- SQLNESS PROTOCOL MYSQL
 SET skip_wal = 'invalid';
 
-Failed to execute query, err: MySqlError { ERROR 1235 (42000): (Unsupported): Not supported: Invalid skip_wal value "invalid": expected true or false }
+Failed to execute query, err: MySqlError { ERROR 1210 (HY000): (InvalidArguments): Invalid value for parameter "skip_wal": invalid
+Hint: Expected true or false }
 
 -- SQLNESS PROTOCOL MYSQL
 SET skip_wal = 1;
@@ -102,7 +103,7 @@ Affected Rows: 0
 -- SQLNESS PROTOCOL POSTGRES
 SET skip_wal = 'invalid';
 
-Failed to execute query, encountered: Error { kind: Db, cause: Some(DbError { severity: "ERROR", parsed_severity: None, code: SqlState(E0A000), message: "Not supported: Invalid skip_wal value \"invalid\": expected true or false", detail: None, hint: None, position: None, where_: None, schema: None, table: None, column: None, datatype: None, constraint: None, file: None, line: None, routine: None }) }
+Failed to execute query, encountered: Error { kind: Db, cause: Some(DbError { severity: "ERROR", parsed_severity: None, code: SqlState(E22023), message: "Invalid value for parameter \"skip_wal\": invalid\nHint: Expected true or false", detail: None, hint: None, position: None, where_: None, schema: None, table: None, column: None, datatype: None, constraint: None, file: None, line: None, routine: None }) }
 
 -- SQLNESS PROTOCOL POSTGRES
 SET skip_wal = 1;
@@ -208,7 +209,8 @@ Affected Rows: 0
 
 SET skip_wal = 'invalid';
 
-Error: 1001(Unsupported), Not supported: Invalid skip_wal value "invalid": expected true or false
+Error: 1004(InvalidArguments), Invalid value for parameter "skip_wal": invalid
+Hint: Expected true or false
 
 SET skip_wal = 1;
 
