@@ -15,11 +15,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datatypes::series::samples::{Series, SeriesSchema};
 use datatypes::series::time::{EvalGrid, GridSpec};
 
-use super::LabelRewrite;
+use super::{LabelRewrite, LabelRewriteError};
 use crate::grid_series::merge_same_labelset;
 use crate::grid_series::reference::{
     Labels, Points, assert_result_eq, canonical_bits, field_schema, golden_cases, metric_of,
@@ -29,9 +29,9 @@ use crate::grid_series::reference::{
 fn rewrite(
     schema: &Arc<SeriesSchema>,
     mut series: Vec<Series>,
-    rewrite: Result<LabelRewrite>,
+    rewrite: std::result::Result<LabelRewrite, LabelRewriteError>,
 ) -> Result<Vec<Series>> {
-    let rewrite = rewrite?;
+    let rewrite = rewrite.map_err(|error| DataFusionError::Plan(error.to_string()))?;
     for series in &mut series {
         rewrite.apply(&mut series.metric)?;
     }

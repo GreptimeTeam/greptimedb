@@ -6358,6 +6358,76 @@ async fn label_functions_reject_a_destination_label_that_names_a_value_field() {
     }
 }
 
+/// Prometheus evaluates a string literal at the expression root as a `String` for an instant
+/// query and refuses it in a range query. The native route reports that refusal as the
+/// statement's own argument error instead of declining the shape, which would read as a route
+/// that cannot plan it.
+#[tokio::test]
+async fn a_string_literal_root_is_an_invalid_argument() {
+    let query = r#""1+1""#;
+    let error = PromPlanner::stmt_to_plan_with_annotations(
+        native_engine_provider(vec![]).await,
+        &build_eval_stmt(query),
+        &build_query_engine_state(),
+        None,
+        true,
+    )
+    .await
+    .expect_err("a string literal root is refused");
+    assert_eq!(
+        error.status_code(),
+        StatusCode::InvalidArguments,
+        "`{query}`: {error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "invalid expression type \"string\" for range query, must be Scalar or instant Vector",
+        "`{query}`: {error}"
+    );
+}
+
+/// An argument `label_replace` or `label_join` refuses is the statement's own error: it keeps the
+/// `InvalidArguments` status instead of surfacing as an internal planning failure. An invalid
+/// regex, an empty `label_join` source and an empty `label_replace` destination keep the wording
+/// the existing planner reports; the existing planner accepts an empty `label_join` destination.
+#[tokio::test]
+async fn label_functions_report_a_refused_argument_as_an_invalid_argument() {
+    for (query, expected) in [
+        (
+            r#"label_replace(some_metric, "dst", "$1", "tag_0", "(")"#,
+            "Invalid regular expression in label_replace(): (",
+        ),
+        (
+            r#"label_join(some_metric, "dst", "-", "")"#,
+            "Invalid function argument for label_join",
+        ),
+        (
+            r#"label_replace(some_metric, "", "$1", "tag_0", "(.*)")"#,
+            "Invalid destination label name in label_replace(): ",
+        ),
+        (
+            r#"label_join(some_metric, "", "-", "tag_0")"#,
+            "Invalid destination label name in label_join(): ",
+        ),
+    ] {
+        let error = PromPlanner::stmt_to_plan_with_annotations(
+            native_engine_provider(vec![]).await,
+            &build_eval_stmt(query),
+            &build_query_engine_state(),
+            None,
+            true,
+        )
+        .await
+        .expect_err("a refused argument fails the statement");
+        assert_eq!(error.to_string(), expected, "`{query}`");
+        assert_eq!(
+            error.status_code(),
+            StatusCode::InvalidArguments,
+            "`{query}`"
+        );
+    }
+}
+
 /// A label rewrite that collapses the partition column runs as a canonical boundary.
 ///
 /// The rewrite gives series from different regions one label set, so the pieces of that set have to

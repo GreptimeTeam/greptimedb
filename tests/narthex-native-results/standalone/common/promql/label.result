@@ -92,7 +92,7 @@ TQL EVAL (0, 15, '5s') label_join(label_join(vector(1), "a", "", "missing"), "b"
 -- An empty source label name is invalid --
 TQL EVAL (0, 15, '5s') label_join(test{host="host1"}, "host", "-", "");
 
-Error: 3000(PlanQuery), Internal error during building DataFusion plan: Error during planning: invalid source label name in label_join(): 
+Error: 1004(InvalidArguments), Invalid function argument for label_join
 
 -- Both hosts are joined to the same `host` at 0s, leaving two series with the same label set --
 TQL EVAL (0, 15, '5s') label_join(test, "host", "-", "idc");
@@ -370,7 +370,7 @@ TQL EVAL label_replace(demo_num_cpus, "~invalid", "", "src", "(.*)");
 
 TQL EVAL label_replace(demo_num_cpus, "job", "value", "src", "(.*");
 
-Error: 3000(PlanQuery), Internal error during building DataFusion plan: Error during planning: invalid regular expression in label_replace(): (.*
+Error: 1004(InvalidArguments), Invalid regular expression in label_replace(): (.*
 
 -- Issue 6438 --
 -- SQLNESS SORT_RESULT 3 1
