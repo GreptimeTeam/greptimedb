@@ -4875,7 +4875,7 @@ fn release_notification_pending_timestamps(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::future::Future;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -9421,7 +9421,15 @@ mod tests {
             }
             Arc::new(builder.build())
         };
-        let auto_cases: Vec<(&str, &str, AutoCreateTableType, &[(&str, &str)], &str, &str)> = vec![
+        type AutoCase<'a> = (
+            &'a str,
+            &'a str,
+            AutoCreateTableType,
+            &'a [(&'a str, &'a str)],
+            &'a str,
+            &'a str,
+        );
+        let auto_cases: Vec<AutoCase<'_>> = vec![
             (
                 schema_name,
                 "t_lnn_default",
