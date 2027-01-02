@@ -495,3 +495,34 @@ fn detached_batch_labels_release_the_batch() {
     };
     assert!(Arc::ptr_eq(a, b));
 }
+
+/// A narrowed series compares equal to a complete one, whichever labels it dropped.
+#[test]
+fn a_digest_ignores_empty_values_and_follows_dropped_labels() {
+    use super::{UNREAD_LABELS, label_digest, unread_labels_value};
+
+    let all = |_: &str| true;
+    let series = |tags: &[(&str, &str)]| {
+        let tags = tags.iter().map(|(name, value)| label(name, value));
+        SeriesLabels::try_new(Some(Arc::from("m")), tags.collect()).unwrap()
+    };
+    let complete = series(&[("a", "1"), ("b", "2"), ("c", "3")]);
+    let dropped = label_digest("a", "1").wrapping_add(label_digest("c", "3"));
+    let narrowed = series(&[("b", "2"), (UNREAD_LABELS, &unread_labels_value(dropped))]);
+    assert_eq!(complete.digest(all), narrowed.digest(all));
+    assert_eq!(
+        complete.digest(|name| name != "b"),
+        narrowed.digest(|name| name != "b")
+    );
+    assert_eq!(
+        complete.digest(all),
+        series(&[("a", "1"), ("b", "2"), ("c", "3"), ("d", "")]).digest(all)
+    );
+    for other in [
+        series(&[("a", "2"), ("b", "1"), ("c", "3")]),
+        series(&[("a", "1"), ("b", "2")]),
+        series(&[("a", "12"), ("b", ""), ("c", "3")]),
+    ] {
+        assert_ne!(complete.digest(all), other.digest(all), "{other:?}");
+    }
+}

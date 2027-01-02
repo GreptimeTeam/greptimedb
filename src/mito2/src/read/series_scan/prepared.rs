@@ -15,6 +15,7 @@
 //! Scanner-wide columnar candidates and independent, lazy sample reads.
 
 mod candidates;
+mod labels;
 pub(crate) mod narthex;
 #[cfg(test)]
 mod tests;
@@ -39,7 +40,10 @@ use datatypes::arrow::compute::{cast, filter_record_batch, max, min, take};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::series::raw::{RawSeriesChunk, SeriesIdentity};
-use datatypes::series::{LabelNames, LocalLabels, SeriesLabelBatch, SeriesLabels, SeriesOrdering};
+use datatypes::series::{
+    LabelNames, LocalLabels, SeriesLabelBatch, SeriesLabels, SeriesOrdering, label_digest,
+    unread_labels_value,
+};
 use datatypes::value::Value;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -60,6 +64,8 @@ use store_api::storage::{SequenceRange, TimeSeriesRowSelector};
 use table::predicate::Predicate;
 use tokio::sync::OnceCell;
 
+pub(crate) use labels::PreparedLabelReader;
+
 use crate::error::{
     ComputeArrowSnafu, Error, InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result,
 };
@@ -77,8 +83,8 @@ use crate::read::{BoxedRecordBatchStream, ScannerMetrics};
 use crate::region::options::MergeMode;
 use crate::series_index::columnar::reader::READ_AHEAD_PERMITS;
 use crate::series_index::format::{
-    self, FormatReader, MergeSamples, SampleSelection, SamplesBatch, SamplesFormatReader,
-    SamplesReadRequest, SeriesReadRequest, TableIdSelection,
+    self, DiscoveredSeries, FormatReader, MergeSamples, SampleSelection, SamplesBatch,
+    SamplesFormatReader, SamplesReadRequest, SeriesReadRequest, TableIdSelection,
 };
 use crate::series_index::samples::{SampleIds, encode_metric_prefix, series_id};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
@@ -460,6 +466,7 @@ impl PreparedData {
         if batch_output || sample_schema.is_none() {
             required.extend(output.fields().iter().map(|field| field.name().clone()));
         }
+        let mut unread_labels = Vec::new();
         let bound_labels = match &labels {
             RawLabelSource::PrimaryKey {
                 metric_name,
@@ -477,6 +484,19 @@ impl PreparedData {
                     .collect::<Vec<_>>();
                 tags.sort_unstable();
                 let (names, ids): (Vec<_>, Vec<_>) = tags.into_iter().unzip();
+                if ids.contains(&ReservedColumnId::unread_labels()) {
+                    for field in output.fields() {
+                        let unread = metadata.column_by_name(field.name()).filter(|column| {
+                            column.semantic_type == SemanticType::Tag
+                                && !ReservedColumnId::is_reserved(column.column_id)
+                                && !ids.contains(&column.column_id)
+                        });
+                        if let Some(column) = unread {
+                            required.insert(field.name().clone());
+                            unread_labels.push((field.name().clone(), column.column_id));
+                        }
+                    }
+                }
                 let names = LabelNames::try_new(names).map_err(|e| invalid(e.to_string()))?;
                 Some((metric_name.clone(), names, ids))
             }
@@ -501,7 +521,7 @@ impl PreparedData {
         let mut candidates = candidates::CandidateRuns::default();
         let prepare_reader = |reader: &dyn FormatReader,
                               index_range: Option<FileTimeRange>,
-                              discovered_ids: Option<Arc<[MetricSeriesId]>>|
+                              discovered: Option<Arc<DiscoveredSeries>>|
          -> Result<_> {
             let started = Instant::now();
             let schema = reader.schema();
@@ -523,7 +543,7 @@ impl PreparedData {
                     DATA_SCHEMA_TABLE_ID_COLUMN_NAME | DATA_SCHEMA_TSID_COLUMN_NAME
                 ) || projected.contains(name)
             });
-            request.discovered_ids = discovered_ids;
+            request.discovered = discovered;
             // Every row of an index lies inside its time range, so an index the scan range
             // covers cannot prune anything and its bounds are not read.
             request.time_range = index_range.and_then(|(first, last)| {
@@ -576,9 +596,25 @@ impl PreparedData {
             let labels = match &bound_labels {
                 Some((_, _, ids)) => ids
                     .iter()
-                    .map(|id| position(*id))
+                    .enumerate()
+                    .filter(|(_, id)| **id != ReservedColumnId::unread_labels())
+                    .map(|(name, id)| Ok((name, position(*id)?)))
                     .collect::<Result<Vec<_>>>()?,
                 None => Vec::new(),
+            };
+            let digest = match &bound_labels {
+                Some((_, _, ids)) => ids
+                    .iter()
+                    .position(|id| *id == ReservedColumnId::unread_labels())
+                    .map(|name| {
+                        let columns = unread_labels
+                            .iter()
+                            .map(|(label, id)| Ok((label.clone(), position(*id)?)))
+                            .collect::<Result<Vec<_>>>()?;
+                        Ok(UnreadLabels { name, columns })
+                    })
+                    .transpose()?,
+                None => None,
             };
             let mut conditions = Vec::new();
             for (expr, accepted) in conjuncts.iter().zip(&accepted) {
@@ -600,15 +636,23 @@ impl PreparedData {
                 count: projected_schema.fields().len(),
                 value_tags,
                 labels,
+                digest,
                 residual,
             };
             let elapsed = started.elapsed();
             Ok((columns, reader.read(request)?, elapsed))
         };
         let mut read_ahead = VecDeque::new();
-        let discovered_id_reservation = reservation.new_empty();
-        let mut discovered_ids: Option<Arc<[MetricSeriesId]>> = None;
-        let mut first_memtable_reader = true;
+        // Skipping a series saves an index its labels, and a memtable also the key.
+        let index_labels = !required.is_empty();
+        let discovered_reservation = reservation.new_empty();
+        let discovered = (index_labels || series.iter().any(|(_, range)| range.is_none()))
+            .then(|| Arc::new(DiscoveredSeries::default()));
+        let skipped = |index_range: Option<FileTimeRange>| {
+            discovered
+                .clone()
+                .filter(|_| index_labels || index_range.is_none())
+        };
         while let Some((reader, index_range)) = series.pop_front() {
             if index_range.is_some() {
                 preparation_metrics.prepare_index_readers += 1;
@@ -616,40 +660,16 @@ impl PreparedData {
             let started = Instant::now();
             candidates.finish_run(&reservation)?;
             preparation_metrics.columnar_prepare_merge += started.elapsed();
-            if index_range.is_none()
-                && std::mem::take(&mut first_memtable_reader)
-                && !candidates.is_empty()
-            {
-                // Snapshot the selected keys when the index readers have finished. The
-                // snapshot contains only numeric IDs. Merge first so the merge
-                // buffer is released before the optional snapshot is charged.
-                candidates.collapse(&reservation)?;
-                let bytes = candidates
-                    .len()
-                    .saturating_mul(2 * std::mem::size_of::<MetricSeriesId>());
-                if discovered_id_reservation
-                    .try_grow(bytes.saturating_add(64))
-                    .is_ok()
-                {
-                    discovered_ids = Some(candidates.keys());
-                }
-            }
             let (columns, mut batches, elapsed, mut head) = match read_ahead.pop_front() {
                 Some(prefetched) => prefetched,
                 None => {
-                    let (columns, stream, elapsed) = prepare_reader(
-                        reader.as_ref(),
-                        index_range,
-                        discovered_ids
-                            .as_ref()
-                            .filter(|_| index_range.is_none())
-                            .cloned(),
-                    )?;
+                    let (columns, stream, elapsed) =
+                        prepare_reader(reader.as_ref(), index_range, skipped(index_range))?;
                     (columns, Some(stream), elapsed, None)
                 }
             };
             preparation_metrics.columnar_prepare_compile += elapsed;
-            // Index readers precede the memtable readers, which wait for the discovered IDs.
+            // Index readers precede the memtable readers, which skip the series found before them.
             for (next, next_range) in series
                 .iter()
                 .take(INDEX_READ_AHEAD)
@@ -660,7 +680,7 @@ impl PreparedData {
                     break;
                 };
                 let (next_columns, mut next_batches, elapsed) =
-                    prepare_reader(next.as_ref(), *next_range, None)?;
+                    prepare_reader(next.as_ref(), *next_range, skipped(*next_range))?;
                 // Read the first batch ahead while consuming the current index.
                 let task = common_runtime::spawn_query(async move {
                     let batch = next_batches.try_next().await;
@@ -740,6 +760,14 @@ impl PreparedData {
                     preparation_metrics.columnar_prepare_candidates += started.elapsed();
                     continue;
                 }
+                // The set only saves work, so a scan that cannot afford it goes on without it.
+                if let Some(discovered) = &discovered
+                    && discovered_reservation
+                        .try_grow(fresh.len() * DiscoveredSeries::SERIES_BYTES)
+                        .is_ok()
+                {
+                    discovered.extend(fresh.iter().map(|(id, _)| *id));
+                }
                 let value_arrays = columns
                     .value_tags
                     .iter()
@@ -765,10 +793,14 @@ impl PreparedData {
                     let owner = Arc::new(
                         MemoryConsumer::new("ColumnarSeriesLabelBatch").register(&scan_pool),
                     );
+                    let mut labels = label_columns(&batch, &columns.labels, &fresh)?;
+                    if let Some(unread) = &columns.digest {
+                        labels.extend(unread.digest(&batch, &fresh)?);
+                    }
                     let label_batch = SeriesLabelBatch::try_new(
                         names.clone(),
                         fresh.len(),
-                        label_columns(&batch, &columns.labels, &fresh)?,
+                        labels,
                         owner.clone(),
                     )
                     .map_err(|e| invalid(e.to_string()))?;
@@ -824,9 +856,9 @@ impl PreparedData {
                 preparation_metrics.columnar_prepare_candidates += started.elapsed();
             }
         }
-        // Every reader is done, so release the snapshot before the last merges are charged.
-        drop(discovered_ids);
-        drop(discovered_id_reservation);
+        // Every reader is done, so release the set before the last merges are charged.
+        drop(discovered);
+        drop(discovered_reservation);
         let started = Instant::now();
         candidates.finish_run(&reservation)?;
         preparation_metrics.prepare_unsorted_runs = candidates.unsorted_runs();
@@ -1842,8 +1874,9 @@ struct DiscoveryColumns {
     count: usize,
     /// Tags that samples need per series, by column ID.
     value_tags: Vec<(u32, usize)>,
-    /// The column of each bound label name.
-    labels: Vec<usize>,
+    /// The bound label names, by position, and their columns.
+    labels: Vec<(usize, usize)>,
+    digest: Option<UnreadLabels>,
     residual: Option<ResidualFilter>,
 }
 
@@ -1937,17 +1970,86 @@ impl ResidualFilter {
     }
 }
 
-/// Returns the label columns of the `fresh` rows, each with its position in `labels`. Columns
+/// Labels that only tell whether two series have equal label sets. Their digest is kept in place
+/// of their values.
+struct UnreadLabels {
+    /// The position of the digest in the bound label names.
+    name: usize,
+    /// The labels and their columns.
+    columns: Vec<(String, usize)>,
+}
+
+impl UnreadLabels {
+    /// Returns the digest of each of the `fresh` rows, or `None` when no row has such a label.
+    fn digest(
+        &self,
+        batch: &RecordBatch,
+        fresh: &[(MetricSeriesId, usize)],
+    ) -> Result<Option<(usize, ArrayRef)>> {
+        let mut digests: Vec<Option<u128>> = vec![None; fresh.len()];
+        let mut add = |index: usize, digest: u128| {
+            let sum = digests[index].get_or_insert(0);
+            *sum = sum.wrapping_add(digest);
+        };
+        for (label, index) in &self.columns {
+            let array = batch.column(*index);
+            if array.null_count() == array.len() {
+                continue;
+            }
+            // An empty value is an absent label.
+            let digest = |value: &str| (!value.is_empty()).then(|| label_digest(label, value));
+            if let Some(dict) = array.as_any().downcast_ref::<DictionaryArray<UInt32Type>>()
+                && let Some(values) = dict.values().as_any().downcast_ref::<StringArray>()
+            {
+                let mut slots: Vec<Option<Option<u128>>> = vec![None; values.len()];
+                for (index, (_, row)) in fresh.iter().enumerate() {
+                    if dict.keys().is_null(*row) {
+                        continue;
+                    }
+                    let slot = dict.keys().value(*row) as usize;
+                    if values.is_null(slot) {
+                        continue;
+                    }
+                    if let Some(digest) =
+                        *slots[slot].get_or_insert_with(|| digest(values.value(slot)))
+                    {
+                        add(index, digest);
+                    }
+                }
+            } else if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
+                for (index, (_, row)) in fresh.iter().enumerate() {
+                    if !values.is_null(*row)
+                        && let Some(digest) = digest(values.value(*row))
+                    {
+                        add(index, digest);
+                    }
+                }
+            } else {
+                return Err(invalid("invalid series tag array"));
+            }
+        }
+        if digests.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+        let values: StringArray = digests
+            .into_iter()
+            .map(|digest| digest.map(unread_labels_value))
+            .collect();
+        Ok(Some((self.name, Arc::new(values))))
+    }
+}
+
+/// Returns the label columns of the `fresh` rows, each with the position of its name. Columns
 /// without a value are left out.
 fn label_columns(
     batch: &RecordBatch,
-    labels: &[usize],
+    labels: &[(usize, usize)],
     fresh: &[(MetricSeriesId, usize)],
 ) -> Result<Vec<(usize, ArrayRef)>> {
     let rows = (fresh.len() < batch.num_rows())
         .then(|| UInt32Array::from_iter_values(fresh.iter().map(|(_, row)| *row as u32)));
     let mut columns = Vec::new();
-    for (name, index) in labels.iter().enumerate() {
+    for (name, index) in labels {
         let array = batch.column(*index);
         if array.null_count() == array.len() {
             continue;
@@ -1963,7 +2065,7 @@ fn label_columns(
             array
         };
         if array.null_count() < array.len() {
-            columns.push((name, compact_label_dictionary(array)?));
+            columns.push((*name, compact_label_dictionary(array)?));
         }
     }
     Ok(columns)

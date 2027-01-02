@@ -36,7 +36,8 @@ use datatypes::series::{Label, SeriesLabels};
 
 use crate::functions::{NativeHistogramAdd, NativeHistogramSub};
 use crate::grid_series::{
-    GridSample, GridSeriesBuilder, METADATA_LABELS, external, owned, render_label_set,
+    GridSample, GridSeriesBuilder, LabelSetKey, METADATA_LABELS, external, label_set,
+    label_set_key, owned, render_label_set,
 };
 use crate::histogram_eval::float_histogram::FloatHistogram;
 use crate::map::{ArithmeticOp, ComparisonOp};
@@ -305,20 +306,17 @@ pub(crate) fn binary_vectors_with_reservation(
 /// one-to-one `HashSet` whose growth this approximates.
 const VEC_MIN_CAPACITY: usize = 4;
 
-/// One label of a match key, doubled for `Vec` growth slack.
-const KEY_LABEL_BYTES: usize = 2 * std::mem::size_of::<(Arc<str>, Arc<str>)>();
-
 /// One name of [`MatchingLabels`] in the exact-size reference vector `result_metric` collects.
 const MATCHING_NAME_BYTES: usize = std::mem::size_of::<&str>();
 
 /// One entry of a match-group table, doubled for control bytes and spare capacity.
-const GROUP_SLOT_BYTES: usize = 2 * std::mem::size_of::<(GroupKey, Vec<usize>)>();
+const GROUP_SLOT_BYTES: usize = 2 * std::mem::size_of::<(LabelSetKey, Vec<usize>)>();
 
 /// One entry of the one-to-one match set, doubled likewise.
 const MATCH_SLOT_BYTES: usize = 2 * std::mem::size_of::<(usize, usize)>();
 
 /// One entry of a field's result table, doubled likewise.
-const RESULT_SLOT_BYTES: usize = 2 * std::mem::size_of::<(GroupKey, ResultRows)>();
+const RESULT_SLOT_BYTES: usize = 2 * std::mem::size_of::<(LabelSetKey, ResultRows)>();
 
 /// One row of a field's results: one slot each of the point, group and value vectors, which grow
 /// together.
@@ -332,7 +330,7 @@ const SORT_ROW_BYTES: usize =
 
 /// One row of the merge's table, doubled for spare capacity.
 const MERGE_SLOT_BYTES: usize =
-    2 * std::mem::size_of::<(GroupKey, (SeriesLabels, Vec<(usize, usize, GridSample)>))>();
+    2 * std::mem::size_of::<(LabelSetKey, (SeriesLabels, Vec<(usize, usize, GridSample)>))>();
 
 /// One row of the builder's histogram table: the scalar columns and the seven list offsets.
 pub(crate) const HISTOGRAM_ROW_BYTES: usize = 4 * std::mem::size_of::<f64>()
@@ -410,8 +408,6 @@ struct FieldMetadata {
     tables: usize,
     /// An allowance for the at most three messages the field can report.
     errors: usize,
-    /// The largest key a row of the field is filed under.
-    largest_key: usize,
     /// The widest pairing's label set and one row's histogram workspace.
     pairing: usize,
 }
@@ -427,21 +423,11 @@ fn field_metadata_bytes(
     one: &Operand<'_>,
 ) -> FieldMetadata {
     let mut bytes = points.saturating_mul(3);
-    let mut largest_key = 0usize;
-    for series in one.series {
-        bytes = bytes
-            .saturating_add(match_key_bytes(&series.metric, &matching.labels))
-            .saturating_add(2 * std::mem::size_of::<usize>())
-            .saturating_add(GROUP_SLOT_BYTES)
-            .saturating_add(2 * std::mem::size_of::<&GroupKey>())
-            .saturating_add(2 * std::mem::size_of::<(&GroupKey, usize)>());
-        largest_key = largest_key.max(result_key_bytes(&series.metric));
-    }
-    let mut lookup = 0usize;
-    for series in many.series {
-        lookup = lookup.max(match_key_bytes(&series.metric, &matching.labels));
-        largest_key = largest_key.max(result_key_bytes(&series.metric));
-    }
+    bytes = bytes.saturating_add(
+        one.series
+            .len()
+            .saturating_mul(2 * std::mem::size_of::<usize>() + GROUP_SLOT_BYTES),
+    );
     // The widest rendering over both operands, plus the `group_*` labels, bounds an error's text.
     let include_text = include.iter().fold(0usize, |bytes, name| {
         bytes.saturating_add(name.len()).saturating_add(6)
@@ -457,9 +443,8 @@ fn field_metadata_bytes(
         .zip(widest_metric(one))
         .map_or(0, |(many, one)| pair_bytes(many, one, matching, include));
     FieldMetadata {
-        tables: bytes.saturating_add(lookup),
+        tables: bytes,
         errors: 3usize.saturating_mul(ERROR_TEXT_BYTES.saturating_add(text)),
-        largest_key: largest_key.saturating_add(include.len().saturating_mul(KEY_LABEL_BYTES)),
         pairing: pairing.saturating_add(histogram_phase_bytes(many, one)),
     }
 }
@@ -474,8 +459,8 @@ fn widest_metric<'a>(operand: &'a Operand<'_>) -> Option<&'a SeriesLabels> {
 }
 
 /// The scratch one pairing allocates before it files a row: the result label set `result_metric`
-/// builds (the old list alive beside two copies of the new one), the copied `group_*` labels, the
-/// matching-name vector, and the row key. Paid even when the axes share no position, because the
+/// builds (the old list alive beside two copies of the new one), the copied `group_*` labels and the
+/// matching-name vector. Paid even when the axes share no position, because the
 /// label set is built before the axes are intersected.
 fn pair_bytes(
     many: &SeriesLabels,
@@ -486,13 +471,6 @@ fn pair_bytes(
     let labels = 3usize
         .saturating_mul(many.tags().len().saturating_add(include.len()))
         .saturating_mul(std::mem::size_of::<Label>());
-    let key = many
-        .tags()
-        .len()
-        .saturating_add(include.len())
-        .saturating_add(1)
-        .saturating_mul(KEY_LABEL_BYTES)
-        .saturating_add(many.name().map_or(0, str::len));
     // Only one-to-one collects the matching names; `group_*` copies the included labels instead.
     let names = match (&matching.cardinality, &matching.labels) {
         (Cardinality::OneToOne, MatchingLabels::On(names))
@@ -503,7 +481,6 @@ fn pair_bytes(
     };
     labels
         .saturating_add(copied_bytes(one, include))
-        .saturating_add(key)
         .saturating_add(names)
 }
 
@@ -519,25 +496,14 @@ fn copied_bytes(one: &SeriesLabels, include: &[Arc<str>]) -> usize {
         })
 }
 
-/// The key `key_of` files a result label set under, including the copied name string.
-fn result_key_bytes(metric: &SeriesLabels) -> usize {
-    metric
-        .tags()
-        .len()
-        .saturating_add(1)
-        .saturating_mul(KEY_LABEL_BYTES)
-        .saturating_add(metric.name().map_or(0, str::len))
-}
-
-/// The bytes one result label set keeps once a row is filed under it: labels, copied strings, key
-/// and result-table entry.
+/// The bytes one result label set keeps once a row is filed under it: labels, copied strings and
+/// result-table entry.
 fn result_set_bytes(metric: &SeriesLabels, one: &SeriesLabels, include: &[Arc<str>]) -> usize {
     metric
         .tags()
         .len()
         .saturating_mul(std::mem::size_of::<Label>())
         .saturating_add(copied_bytes(one, include))
-        .saturating_add(result_key_bytes(metric))
         .saturating_add(RESULT_SLOT_BYTES)
 }
 
@@ -564,29 +530,6 @@ fn merge_bytes(
         .saturating_add(fields.saturating_mul(std::mem::size_of::<HistogramBatchBuilder>()))
         .saturating_add(histograms.saturating_mul(2 * HISTOGRAM_ROW_BYTES))
         .saturating_add(2 * histogram_heap)
-}
-
-/// The bytes one match key holds: its label pairs and, for `on(...)`, a copy of each value;
-/// `ignoring(...)` keys share the label's `Arc`.
-fn match_key_bytes(metric: &SeriesLabels, labels: &MatchingLabels) -> usize {
-    match labels {
-        MatchingLabels::On(names) => {
-            names
-                .iter()
-                .fold(0usize, |bytes, name| match metric.get(name) {
-                    Some(value) if !value.is_empty() => bytes
-                        .saturating_add(KEY_LABEL_BYTES)
-                        .saturating_add(value.len()),
-                    _ => bytes,
-                })
-        }
-        MatchingLabels::Ignoring(names) => metric
-            .tags()
-            .iter()
-            .filter(|tag| !tag.value.is_empty() && !names.contains(&tag.name))
-            .count()
-            .saturating_mul(KEY_LABEL_BYTES),
-    }
 }
 
 /// The bytes `render` writes for a label set built from `metric`.
@@ -731,10 +674,11 @@ fn binary_field(
 
     let one_groups = group(one, &matching.labels);
     let side = if one_is_left { "left" } else { "right" };
-    let mut one_duplicate: Option<(usize, &GroupKey)> = None;
-    for (key, members) in &one_groups {
+    let mut one_duplicate: Option<(usize, usize)> = None;
+    for members in one_groups.values() {
+        let first_member = &one.series[members[0]].metric;
         let mut duplicate_at: Option<usize> = None;
-        let mut group_key: Option<Arc<GroupKey>> = None;
+        let mut evidence_key: Option<Arc<GroupKey>> = None;
         overlap(
             one,
             members,
@@ -751,7 +695,9 @@ fn binary_field(
                         evidence.node,
                         evidence.field,
                         point,
-                        Arc::clone(group_key.get_or_insert_with(|| Arc::new(key.clone()))),
+                        Arc::clone(evidence_key.get_or_insert_with(|| {
+                            Arc::new(group_key(first_member, &matching.labels))
+                        })),
                         side,
                         timestamp_at(point),
                     )?;
@@ -768,12 +714,12 @@ fn binary_field(
             if point == 0 {
                 budget.phase(metadata.tables.saturating_add(metadata.errors))?;
                 return Err(DataFusionError::Execution(duplicate_message(
-                    key,
+                    &group_key(first_member, &matching.labels),
                     side,
                     timestamp_at(point),
                 )));
             }
-            one_duplicate = Some((point, key));
+            one_duplicate = Some((point, members[0]));
         }
     }
 
@@ -794,12 +740,12 @@ fn binary_field(
         _ => None,
     };
     for (many_index, many_series) in many.series.iter().enumerate() {
-        let key = group_key(&many_series.metric, &matching.labels);
+        let key = match_key(&many_series.metric, &matching.labels);
         let candidates = one_groups.get(&key).map_or(&[][..], Vec::as_slice);
         if candidates.is_empty() && fill.rhs.is_none() {
             continue;
         }
-        let group = pairs.group_id(candidates, &key);
+        let group = pairs.group_id(candidates, key, many_index);
         for &one_index in candidates {
             #[cfg(test)]
             VISITED_PAIRS.with(|visited| visited.set(visited.get() + 1));
@@ -872,7 +818,7 @@ fn binary_field(
         if let Some(value) = fill.rhs {
             let metric = result_metric(
                 &many_series.metric,
-                &metric_of(&key)?,
+                &metric_of(&group_key(&many_series.metric, &matching.labels))?,
                 matching,
                 include,
                 drop_name,
@@ -909,10 +855,10 @@ fn binary_field(
     // after every match of the step.
     if let Some(value) = fill.lhs {
         for (one_index, one_series) in one.series.iter().enumerate() {
-            let key = group_key(&one_series.metric, &matching.labels);
-            let group = pairs.group_id(&one_groups[&key], &key);
+            // The group's id is its first one-side series.
+            let group = one_groups[&match_key(&one_series.metric, &matching.labels)][0];
             let metric = result_metric(
-                &metric_of(&key)?,
+                &metric_of(&group_key(&one_series.metric, &matching.labels))?,
                 &one_series.metric,
                 matching,
                 include,
@@ -955,22 +901,23 @@ fn binary_field(
         metadata
             .tables
             .saturating_add(metadata.errors)
-            .saturating_add(metadata.largest_key)
             .saturating_add(results.totals.rows.saturating_mul(SORT_ROW_BYTES)),
     )?;
     // Prometheus fails at the first failing step. Within a step it checks the one side, then
     // matches, and only after the operator checks that result label sets are unique.
-    if let Some((point, key)) = one_duplicate {
-        errors.push((point, 0, duplicate_message(key, side, timestamp_at(point))));
+    if let Some((point, member)) = one_duplicate {
+        let key = group_key(&one.series[member].metric, &matching.labels);
+        errors.push((point, 0, duplicate_message(&key, side, timestamp_at(point))));
     }
     if let Some((point, group)) = implicit_many_to_one {
-        let key = match one.series.get(group) {
-            Some(series) => group_key(&series.metric, &matching.labels),
+        let member = match one.series.get(group) {
+            Some(series) => series,
             None => unmatched_ids
-                .into_iter()
-                .find_map(|(key, id)| (id == group).then_some(key))
+                .into_values()
+                .find_map(|(id, member)| (id == group).then(|| &many.series[member]))
                 .expect("a group without a one-side series is recorded"),
         };
+        let key = group_key(&member.metric, &matching.labels);
         errors.push((
             point,
             1,
@@ -991,7 +938,7 @@ fn binary_field(
                 format!(
                     "multiple matches for labels {} at {} ms: grouping labels must ensure \
                      unique matches",
-                    render_label_set(&duplicate.key),
+                    render_label_set(&label_set(&duplicate.metric)),
                     timestamp_at(duplicate.point)
                 ),
             )
@@ -999,7 +946,7 @@ fn binary_field(
             (
                 duplicate.point,
                 2,
-                same_labelset(&duplicate.key, timestamp_at(duplicate.point)),
+                same_labelset(&duplicate.metric, timestamp_at(duplicate.point)),
             )
         });
     }
@@ -1022,8 +969,9 @@ struct Pairs<'a> {
     one_is_left: bool,
     annotations: Option<&'a PromqlAnnotationCollector>,
     one_series: usize,
-    /// Match groups without a one-side series, met only when a fill value stands in for it.
-    unmatched_ids: LabelSetMap<usize>,
+    /// The id and first many-side series of each match group without a one-side series, met only
+    /// when a fill value stands in for it.
+    unmatched_ids: LabelSetMap<(usize, usize)>,
     /// `(group, point)` pairs matched so far, kept for one-to-one matching and for filling the
     /// many side. As in Prometheus, a filtered comparison counts as a match; a failed operation does
     /// not.
@@ -1032,18 +980,14 @@ struct Pairs<'a> {
 }
 
 impl Pairs<'_> {
-    /// The id of the match group `key`: its first one-side series, or past them all for a group
-    /// without one.
-    fn group_id(&mut self, candidates: &[usize], key: &GroupKey) -> usize {
+    /// The id of the match group `key` of the many-side series `member`: its first one-side series,
+    /// or past them all for a group without one.
+    fn group_id(&mut self, candidates: &[usize], key: LabelSetKey, member: usize) -> usize {
         if let Some(&first) = candidates.first() {
             return first;
         }
-        if let Some(&id) = self.unmatched_ids.get(key) {
-            return id;
-        }
         let id = self.one_series + self.unmatched_ids.len();
-        self.unmatched_ids.insert(key.clone(), id);
-        id
+        self.unmatched_ids.entry(key).or_insert((id, member)).0
     }
 
     /// Applies the operator to a sample of each side at `point`; a missing sample is no pair.
@@ -1215,34 +1159,21 @@ pub(crate) fn set_vectors_with_reservation(
 struct SetFieldMetadata {
     /// The filter side's match-group table, without its presence bitmaps.
     tables: usize,
-    /// The widest match or result key one row builds.
-    scratch: usize,
     /// The one message the field can report.
     error: usize,
 }
 
-fn set_field_metadata(
-    labels: &MatchingLabels,
-    kept: &Operand<'_>,
-    filter: &Operand<'_>,
-) -> SetFieldMetadata {
-    let mut tables = 0usize;
-    for series in filter.series {
-        tables = tables
-            .saturating_add(match_key_bytes(&series.metric, labels))
-            .saturating_add(GROUP_SLOT_BYTES);
-    }
-    // `or` files the filter side's rows too, so both sides bound the keys and the message.
-    let (mut scratch, mut text) = (0usize, 0usize);
-    for series in kept.series.iter().chain(filter.series) {
-        scratch = scratch
-            .max(match_key_bytes(&series.metric, labels))
-            .max(result_key_bytes(&series.metric));
-        text = text.max(label_text_bytes(&series.metric));
-    }
+fn set_field_metadata(kept: &Operand<'_>, filter: &Operand<'_>) -> SetFieldMetadata {
+    // `or` files the filter side's rows too, so both sides bound the message.
+    let text = kept
+        .series
+        .iter()
+        .chain(filter.series)
+        .map(|series| label_text_bytes(&series.metric))
+        .max()
+        .unwrap_or(0);
     SetFieldMetadata {
-        tables,
-        scratch,
+        tables: filter.series.len().saturating_mul(GROUP_SLOT_BYTES),
         error: ERROR_TEXT_BYTES.saturating_add(text),
     }
 }
@@ -1264,8 +1195,8 @@ fn set_field(
         SetOp::Or => (rhs, lhs, false),
     };
     // Each group's bitmap grows this phase as the group is first met.
-    let metadata = set_field_metadata(labels, kept, filter);
-    budget.phase(metadata.tables.saturating_add(metadata.scratch))?;
+    let metadata = set_field_metadata(kept, filter);
+    budget.phase(metadata.tables)?;
     let presence = group_presence(filter, labels, grid.spec().len as usize, budget)?;
     let label_set = |metric: &SeriesLabels| result_set_bytes(metric, metric, &[]);
     let mut results = Results::default();
@@ -1292,7 +1223,7 @@ fn set_field(
     }
     for (index, series) in kept.series.iter().enumerate() {
         let label_set = label_set(&series.metric);
-        let bits = presence.get(&group_key(&series.metric, labels));
+        let bits = presence.get(&match_key(&series.metric, labels));
         let mut cursor = kept.cursor(index);
         let mut slot = RowSlot::Unfiled(&mut results.series);
         for (point, row) in kept.positions(index) {
@@ -1320,13 +1251,12 @@ fn set_field(
     budget.phase(
         metadata
             .error
-            .saturating_add(metadata.scratch)
             .saturating_add(results.totals.rows.saturating_mul(SORT_ROW_BYTES)),
     )?;
     if let Some(duplicate) = results.sort_rows() {
         let timestamp = (grid.spec().start_ms as i128
             + duplicate.point as i128 * grid.spec().step_ms as i128) as i64;
-        let message = same_labelset(&duplicate.key, timestamp);
+        let message = same_labelset(&duplicate.metric, timestamp);
         // The message stays live until the earliest one is reported.
         budget.hold(std::mem::size_of::<String>().saturating_add(message.capacity()))?;
         errors.push((duplicate.point, 0, message));
@@ -1341,11 +1271,11 @@ fn group_presence(
     labels: &MatchingLabels,
     points: usize,
     budget: &mut Budget<'_>,
-) -> Result<HashMap<GroupKey, Vec<u64>>> {
+) -> Result<LabelSetMap<Vec<u64>>> {
     let words = points.div_ceil(64);
-    let mut presence: HashMap<GroupKey, Vec<u64>> = HashMap::new();
+    let mut presence: LabelSetMap<Vec<u64>> = HashMap::default();
     for (index, series) in operand.series.iter().enumerate() {
-        let bits = match presence.entry(group_key(&series.metric, labels)) {
+        let bits = match presence.entry(match_key(&series.metric, labels)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 budget.grow(words.saturating_mul(std::mem::size_of::<u64>()))?;
@@ -1395,7 +1325,7 @@ fn merge_multi_field(
 ) -> Result<Vec<Series>> {
     let width = schema.fields.len();
     type Merged = (SeriesLabels, Vec<(usize, usize, GridSample)>);
-    let mut merged: HashMap<GroupKey, Merged> = HashMap::new();
+    let mut merged: LabelSetMap<Merged> = HashMap::default();
     for (field, results) in fields.into_iter().enumerate() {
         for (key, rows) in results.series {
             let (_, samples) = merged
@@ -1504,12 +1434,12 @@ fn duplicate_message(key: &GroupKey, side: &str, timestamp: i64) -> String {
     )
 }
 
-/// Label pairs identifying a match group or a result; empty values are absent, as in
-/// Prometheus.
+/// The label pairs of a match group, for errors and fill values; empty values are absent, as in
+/// Prometheus. [`match_key`] identifies the group.
 pub type GroupKey = Vec<(Arc<str>, Arc<str>)>;
 
-/// A table keyed by label sets. Every key hashes all its label text, so the hasher matters.
-type LabelSetMap<V> = HashMap<GroupKey, V, ahash::RandomState>;
+/// A table keyed by label sets.
+type LabelSetMap<V> = HashMap<LabelSetKey, V, ahash::RandomState>;
 
 /// A per-node, per-field reduction of duplicate evidence across output partitions.
 pub struct DuplicateEvidence {
@@ -1790,7 +1720,18 @@ impl DuplicateEvidence {
     }
 }
 
-pub(crate) fn group_key(metric: &SeriesLabels, labels: &MatchingLabels) -> GroupKey {
+/// The key of the match group of a series: two series have one [`group_key`] when this is equal.
+pub(crate) fn match_key(metric: &SeriesLabels, labels: &MatchingLabels) -> LabelSetKey {
+    let listed = |names: &[Arc<str>], label: &str| names.iter().any(|name| name.as_ref() == label);
+    match labels {
+        MatchingLabels::On(names) => metric.digest(|label| listed(names, label)),
+        MatchingLabels::Ignoring(names) => {
+            metric.digest(|label| label != "__name__" && !listed(names, label))
+        }
+    }
+}
+
+fn group_key(metric: &SeriesLabels, labels: &MatchingLabels) -> GroupKey {
     let mut key: GroupKey = match labels {
         MatchingLabels::On(names) => names
             .iter()
@@ -1811,14 +1752,6 @@ pub(crate) fn group_key(metric: &SeriesLabels, labels: &MatchingLabels) -> Group
     key
 }
 
-fn key_of(metric: &SeriesLabels) -> GroupKey {
-    let mut key = group_key(metric, &MatchingLabels::Ignoring(Vec::new()));
-    if let Some(name) = metric.name() {
-        key.insert(0, (Arc::from("__name__"), Arc::from(name)));
-    }
-    key
-}
-
 /// Groups the series of `operand` by their match group.
 fn group(operand: &Operand<'_>, labels: &MatchingLabels) -> LabelSetMap<Vec<usize>> {
     // Sized as `field_metadata_bytes` charges it; growing would rehash every key.
@@ -1826,7 +1759,7 @@ fn group(operand: &Operand<'_>, labels: &MatchingLabels) -> LabelSetMap<Vec<usiz
         HashMap::with_capacity_and_hasher(operand.series.len(), Default::default());
     for (index, series) in operand.series.iter().enumerate() {
         groups
-            .entry(group_key(&series.metric, labels))
+            .entry(match_key(&series.metric, labels))
             .or_default()
             .push(index);
     }
@@ -2180,15 +2113,15 @@ struct ResultRows {
 /// Two rows of one result label set at one point.
 struct Duplicate {
     point: usize,
-    key: GroupKey,
+    metric: SeriesLabels,
     /// Whether two of the rows came from the same match group.
     within_group: bool,
 }
 
-fn same_labelset(key: &GroupKey, timestamp: i64) -> String {
+fn same_labelset(metric: &SeriesLabels, timestamp: i64) -> String {
     format!(
         "vector cannot contain metrics with the same labelset {} at {timestamp} ms",
-        render_label_set(key)
+        render_label_set(&label_set(metric))
     )
 }
 
@@ -2210,7 +2143,7 @@ impl<'a> RowSlot<'a> {
     ) -> Result<&'a mut ResultRows> {
         Ok(match self {
             Self::Row(rows) => rows,
-            Self::Unfiled(series) => match series.entry(key_of(metric)) {
+            Self::Unfiled(series) => match series.entry(label_set_key(metric)) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
                     budget.hold(label_set)?;
@@ -2313,8 +2246,8 @@ impl Results {
     /// set has two rows, preferring one within a match group at that point. Prometheus
     /// evaluates step by step and fails at the first such step.
     fn sort_rows(&mut self) -> Option<Duplicate> {
-        let mut first: Option<(usize, bool, &GroupKey)> = None;
-        for (key, rows) in &mut self.series {
+        let mut first: Option<(usize, bool, &SeriesLabels)> = None;
+        for rows in self.series.values_mut() {
             if !rows.points.is_sorted() {
                 let mut order: Vec<usize> = (0..rows.points.len()).collect();
                 order.sort_by_key(|&row| rows.points[row]);
@@ -2334,12 +2267,12 @@ impl Results {
             if first.is_none_or(|(first_point, first_within, _)| {
                 (point, !within_group) < (first_point, !first_within)
             }) {
-                first = Some((point, within_group, key));
+                first = Some((point, within_group, &rows.metric));
             }
         }
-        first.map(|(point, within_group, key)| Duplicate {
+        first.map(|(point, within_group, metric)| Duplicate {
             point,
-            key: key.clone(),
+            metric: metric.clone(),
             within_group,
         })
     }

@@ -725,6 +725,19 @@ impl ScanRegion {
             };
 
         let keys_only = keys_only || metadata_tag_scan.is_some();
+        // A Narthex scan takes the tags of a series from its key, never from its rows. Tags left
+        // in the projection would be decoded for every row and then dropped.
+        let memtable_col_ids: Vec<_> = if keys_only {
+            vec![metadata.time_index_column().column_id]
+        } else if self.version.options.sst_format == Some(crate::sst::FormatType::Narthex) {
+            read_col_ids
+                .iter()
+                .copied()
+                .filter(|id| metadata.primary_key_index(*id).is_none())
+                .collect()
+        } else {
+            read_col_ids
+        };
         for (m, partition_range) in memtables {
             // check if memtable is empty by reading stats.
             let Some((start, end)) = m.stats().time_range() else {
@@ -742,10 +755,10 @@ impl ScanRegion {
                     self.request.memtable_max_sequence,
                 ));
             let ranges_in_memtable = if keys_only {
-                m.ranges(None, options.with_keys_only(true))?
+                m.ranges(Some(&memtable_col_ids), options.with_keys_only(true))?
             } else {
                 m.ranges(
-                    Some(&read_col_ids),
+                    Some(&memtable_col_ids),
                     options
                         .with_predicate(predicate.clone())
                         .with_pre_filter_mode(filter_mode),

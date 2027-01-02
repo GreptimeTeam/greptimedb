@@ -159,7 +159,7 @@ use crate::extension_plan::series_execution::{
     HandedSeriesChunk, SendableSeriesStream, SeriesCharge, SeriesChunk, SeriesExecutionPlan,
     checked_series_stream, series_execution_plan,
 };
-use crate::grid_series::{LabelSet, label_set, merge_same_labelset};
+use crate::grid_series::{LabelSetKey, label_set_key, merge_same_labelset};
 use crate::native::execute::{field_segments, merge_workspace_bytes, operand_chunk_bytes};
 use crate::native::state::{StateChunk, state_bytes, state_row_of};
 use crate::source::{merge_raw_identity_charging, merge_raw_label_set_charging};
@@ -2598,7 +2598,7 @@ enum OwnerKey {
     Raw(SeriesIdentity),
     /// The Prometheus label set every stored series of one [`SeriesRouting::RawLabelSet`] owner
     /// shares.
-    RawLabelSet(LabelSet),
+    RawLabelSet(LabelSetKey),
 }
 
 impl OwnerKey {
@@ -2614,7 +2614,7 @@ fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<
         let labels = chunk.metric.as_ref().ok_or_else(|| {
             DataFusionError::Execution("a label-routed raw chain carries no labels".into())
         })?;
-        return Ok(OwnerKey::RawLabelSet(label_set(labels)));
+        return Ok(OwnerKey::RawLabelSet(label_set_key(labels)));
     }
     // A frame slice can pin every other key for the lifetime of the owner.
     Ok(OwnerKey::Raw(match &chunk.identity {
@@ -3317,15 +3317,7 @@ impl Stream for RepartitionStream {
                                         )
                                 }
                                 OwnerKey::Raw(key) => key.retained_bytes(),
-                                OwnerKey::RawLabelSet(labels) => labels
-                                    .capacity()
-                                    .saturating_mul(std::mem::size_of::<(Arc<str>, Arc<str>)>())
-                                    .saturating_add(
-                                        labels
-                                            .iter()
-                                            .map(|(n, v)| n.len().saturating_add(v.len()))
-                                            .sum::<usize>(),
-                                    ),
+                                OwnerKey::RawLabelSet(_) => 0,
                             };
                             let bytes = std::mem::size_of::<PendingGroup>()
                                 .saturating_add(std::mem::size_of::<OwnerKey>())
@@ -3494,15 +3486,14 @@ impl Routing {
         let mut hasher = XxHash64::with_seed(self.seed);
         match &self.policy {
             SeriesRouting::CanonicalLabels | SeriesRouting::RawLabelSet => {
-                label_set(metric).hash(&mut hasher)
+                label_set_key(metric).hash(&mut hasher)
             }
             SeriesRouting::CanonicalLabelsExcept(excluded) => {
-                let mut labels = label_set(metric);
-                labels.retain(|(name, _)| !excluded.contains(name));
-                labels.hash(&mut hasher);
+                let included = |label: &str| !excluded.iter().any(|name| name.as_ref() == label);
+                metric.digest(included).hash(&mut hasher);
             }
             SeriesRouting::Matching(policy) => {
-                crate::vector_match::group_key(metric, policy).hash(&mut hasher)
+                crate::vector_match::match_key(metric, policy).hash(&mut hasher)
             }
             SeriesRouting::RawPrimaryKey => {
                 debug_assert!(

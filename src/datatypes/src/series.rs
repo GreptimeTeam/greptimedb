@@ -28,6 +28,7 @@ use std::sync::{Arc, OnceLock};
 use arrow::array::{Array, ArrayRef, DictionaryArray, StringArray, UInt32Array};
 use arrow::buffer::{Buffer, OffsetBuffer};
 use arrow::datatypes::UInt32Type;
+use twox_hash::XxHash3_128;
 
 use crate::error::{InvalidSeriesSnafu, Result};
 
@@ -64,6 +65,22 @@ pub struct Label {
     pub name: Arc<str>,
     /// Label value.
     pub value: Arc<str>,
+}
+
+/// The label that stands for the labels a scan read but did not keep. Its value is the sum of their
+/// [`label_digest`]s, as [`unread_labels_value`] writes it.
+pub const UNREAD_LABELS: &str = "__unread_labels";
+
+/// The digest of one label. The digest of a label set is the wrapping sum of those of its labels,
+/// so a set can be digested in parts and in any order.
+pub fn label_digest(name: &str, value: &str) -> u128 {
+    let seed = XxHash3_128::oneshot(name.as_bytes()) as u64;
+    XxHash3_128::oneshot_with_seed(seed, value.as_bytes())
+}
+
+/// The value of [`UNREAD_LABELS`] for labels that sum to `digest`.
+pub fn unread_labels_value(digest: u128) -> String {
+    format!("{digest:032x}")
 }
 
 /// The PromQL-visible labels of one series: an optional metric name (`__name__`)
@@ -377,7 +394,7 @@ fn label_rows(columns: &[LabelColumn], rows: usize) -> Option<BatchCells> {
     for column in columns {
         slots.clear();
         slots.resize(column.values.len(), None);
-        for row in 0..rows {
+        for (row, next) in ends.iter_mut().take(rows).enumerate() {
             let Some(slot) = column.slot(row) else {
                 continue;
             };
@@ -391,7 +408,6 @@ fn label_rows(columns: &[LabelColumn], rows: usize) -> Option<BatchCells> {
                     value
                 }
             };
-            let next = &mut ends[row];
             cells[*next as usize] = (column.name, value);
             *next += 1;
         }
@@ -537,23 +553,46 @@ impl SeriesLabels {
 
     /// Returns the bytes of the metric name and ordinary label strings.
     pub fn logical_byte_size(&self) -> usize {
-        let name_bytes = self.name().map_or(0, str::len);
+        let mut bytes = self.name().map_or(0, str::len);
+        self.for_each_tag(|name, value| {
+            bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
+        });
+        bytes
+    }
+
+    /// Visits the ordinary labels by name. Unlike [`Self::tags`], a view of a batch keeps no copy of
+    /// them.
+    pub fn for_each_tag<'a>(&'a self, mut f: impl FnMut(&'a str, &'a str)) {
         match &self.tags {
-            LabelStorage::Owned(tags) => tags.iter().fold(name_bytes, |bytes, tag| {
-                bytes
-                    .saturating_add(tag.name.len())
-                    .saturating_add(tag.value.len())
-            }),
-            LabelStorage::Batch { names, row } => {
-                let mut bytes = name_bytes;
-                row.batch.for_each(row.row, |name, value| {
-                    bytes = bytes
-                        .saturating_add(names.0[name].len())
-                        .saturating_add(value.len());
-                });
-                bytes
-            }
+            LabelStorage::Owned(tags) => tags.iter().for_each(|tag| f(&tag.name, &tag.value)),
+            LabelStorage::Batch { names, row } => row
+                .batch
+                .for_each(row.row, |name, value| f(&names.0[name], value)),
         }
+    }
+
+    /// The digest of the labels whose names pass `included`, `__name__` among them. Empty values are
+    /// absent labels, as in Prometheus.
+    ///
+    /// Two label sets are equal when their digests are. [`UNREAD_LABELS`] adds the digest of the
+    /// labels it stands for, so a series that keeps only some labels has the digest of them all.
+    pub fn digest(&self, included: impl Fn(&str) -> bool) -> u128 {
+        let mut digest = 0_u128;
+        let mut add = |name: &str, value: &str| {
+            if value.is_empty() || !included(name) {
+                return;
+            }
+            let label = match name {
+                UNREAD_LABELS => u128::from_str_radix(value, 16).ok(),
+                _ => None,
+            };
+            digest = digest.wrapping_add(label.unwrap_or_else(|| label_digest(name, value)));
+        };
+        if let Some(name) = self.name() {
+            add("__name__", name);
+        }
+        self.for_each_tag(add);
+        digest
     }
 
     /// Returns ordinary labels sorted by name.

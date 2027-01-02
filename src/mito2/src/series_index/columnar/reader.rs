@@ -39,7 +39,7 @@ use crate::cache::columnar::{
     self as metadata_cache, MetadataIdentity, NarthexCache, NarthexPartKey, ObjectReader, PartArea,
     SliceKind,
 };
-use crate::error::{JoinSnafu, NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
+use crate::error::{Error, JoinSnafu, NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
 use crate::metrics::columnar_timer;
 use crate::read::scan_util::{PartitionMetrics, SeriesReadMetrics, SourceIoRef};
 use crate::read::stream::AbortOnDrop;
@@ -390,67 +390,88 @@ impl FormatReader for ColumnarReader {
                 });
         let projection = Arc::new(projection);
         let request = Arc::new(request);
-        let mut pages = self.leaf_pages(LeafRead::Query(request.clone()));
+        let mut leaves = self.leaf_pages(LeafRead::Query(request.clone()));
         Ok(Box::pin(async_stream::try_stream! {
             let mut reporter = SeriesReadMetrics::for_scan(request.metrics.as_ref());
             let metrics = &mut reporter.data;
-            while let Some((area, page)) = pages.try_next().await? {
-                let mut selected = Vec::new();
-                for (i, block) in page.blocks()?.iter().enumerate() {
-                    if !matches_range(block.first_id(), block.last_id(), &request)
-                        || !matches_statistics(block, &request.filters)
-                    {
+            let (sender, mut pages) = tokio::sync::mpsc::channel(PAGE_READ_AHEAD);
+            let leaves = common_runtime::spawn_query(async move {
+                while let Some(page) = leaves.try_next().await? {
+                    if sender.send(page).await.is_err() {
+                        break;
+                    }
+                }
+                Ok::<_, Error>(())
+            });
+            let _abort_leaves = AbortOnDrop(leaves.abort_handle());
+            let mut selected = VecDeque::new();
+            // The read-ahead spans pages because a page may hold a single block: the descriptors of
+            // a block with thousands of tags fill it.
+            let mut blocks = VecDeque::new();
+            loop {
+                while blocks.len() < BLOCK_READ_AHEAD {
+                    if selected.is_empty() {
+                        // Wait for a page only if there is no block to consume meanwhile.
+                        let page = if blocks.is_empty() {
+                            pages.recv().await
+                        } else {
+                            pages.try_recv().ok()
+                        };
+                        let Some((area, page)) = page else { break; };
+                        for (i, block) in page.blocks()?.iter().enumerate() {
+                            if matches_range(block.first_id(), block.last_id(), &request)
+                                && matches_statistics(block, &request.filters)
+                            {
+                                selected.push_back((area.clone(), page.clone(), i));
+                            }
+                        }
                         continue;
                     }
-                    selected.push(i);
-                }
-                let mut selected = selected.into_iter();
-                let mut blocks = VecDeque::new();
-                loop {
-                    while blocks.len() < BLOCK_READ_AHEAD {
-                        // The next block is always read. Those after it need a permit.
-                        let permit = if blocks.is_empty() {
-                            None
-                        } else {
-                            match READ_AHEAD_PERMITS.try_acquire() {
-                                Ok(permit) => Some(permit),
-                                Err(_) => break,
-                            }
-                        };
-                        let Some(i) = selected.next() else { break; };
-                        let (area, page) = (area.clone(), page.clone());
-                        let (request, projected, projection, projected_names) = (
-                            request.clone(),
-                            projected.clone(),
-                            projection.clone(),
-                            projected_names.clone(),
-                        );
-                        // A block load can hold a cache initializer that other queries wait on.
-                        // It runs in a task so that a paused stream cannot stall them.
-                        let task = common_runtime::spawn_query(async move {
-                            let mut reporter = SeriesReadMetrics::for_scan(request.metrics.as_ref());
-                            let metrics = &mut reporter.data;
-                            let block = &page.blocks()?[i];
-                            metrics.series_blocks_read += 1;
-                            metrics.series_rows_examined += u64::from(block.rows);
-                            read_block(&area, block, &request, &projection, &projected_names, time_range, projected, metrics).await
-                        });
-                        let abort = AbortOnDrop(task.abort_handle());
-                        blocks.push_back((task, abort, permit));
-                    }
-                    let Some((task, _abort, _permit)) = blocks.pop_front() else { break; };
-                    if let Some(mut output) = task.await.context(JoinSnafu)?? {
-                        loop {
-                            let started = Instant::now();
-                            let batch = output.next_batch()?;
-                            metrics.columnar_series_materialize += started.elapsed();
-                            let Some(batch) = batch else { break; };
-                            metrics.series_rows_output += batch.num_rows() as u64;
-                            yield batch;
+                    // The next block is always read. Those after it need a permit.
+                    let permit = if blocks.is_empty() {
+                        None
+                    } else {
+                        match READ_AHEAD_PERMITS.try_acquire() {
+                            Ok(permit) => Some(permit),
+                            Err(_) => break,
                         }
+                    };
+                    let Some((area, page, i)) = selected.pop_front() else { break; };
+                    let (request, projected, projection, projected_names) = (
+                        request.clone(),
+                        projected.clone(),
+                        projection.clone(),
+                        projected_names.clone(),
+                    );
+                    // A block load can hold a cache initializer that other queries wait on.
+                    // It runs in a task so that a paused stream cannot stall them.
+                    let task = common_runtime::spawn_query(async move {
+                        let mut reporter = SeriesReadMetrics::for_scan(request.metrics.as_ref());
+                        let metrics = &mut reporter.data;
+                        let block = &page.blocks()?[i];
+                        metrics.series_blocks_read += 1;
+                        metrics.series_rows_examined += u64::from(block.rows);
+                        let Some(mut output) = read_block(&area, block, &request, &projection, &projected_names, time_range, projected, metrics).await? else {
+                            return Ok(None);
+                        };
+                        let first = output.next_measured(metrics)?;
+                        Ok::<_, Error>(first.map(|batch| (batch, output)))
+                    });
+                    let abort = AbortOnDrop(task.abort_handle());
+                    blocks.push_back((task, abort, permit));
+                }
+                let Some((task, _abort, _permit)) = blocks.pop_front() else { break; };
+                if let Some((batch, mut output)) = task.await.context(JoinSnafu)?? {
+                    let mut next = Some(batch);
+                    while let Some(batch) = next {
+                        metrics.series_rows_output += batch.num_rows() as u64;
+                        yield batch;
+                        next = output.next_measured(metrics)?;
                     }
                 }
             }
+            // The channel also closes when reading a page fails.
+            leaves.await.context(JoinSnafu)??;
         }))
     }
 }
@@ -1442,8 +1463,10 @@ async fn get_query_column(
         .await
 }
 
-/// Blocks of one leaf page whose columns are read before the query consumes them.
+/// Blocks whose columns are read before the query consumes them.
 const BLOCK_READ_AHEAD: usize = 4;
+/// Leaf pages that wait for the blocks before them.
+const PAGE_READ_AHEAD: usize = BLOCK_READ_AHEAD;
 /// Bounds the tasks and decoded blocks that all queries of the process hold ahead of consumption.
 /// A read that gets no permit waits until it is needed.
 pub(crate) static READ_AHEAD_PERMITS: LazyLock<Semaphore> =
@@ -1780,6 +1803,31 @@ async fn read_block(
             cache.put_prefilter_result(key, Arc::new(mask.finish()));
         }
     }
+    // Like the time range below, applied after the predicate mask cache so cached masks cover the
+    // whole block.
+    if let Some(discovered) = &request.discovered
+        && !selected.is_empty()
+    {
+        let tsids = get_query_column(
+            area,
+            block,
+            TSID_COLUMN,
+            block.column_index(TSID_COLUMN),
+            &mut groups,
+            metrics,
+        )
+        .await?;
+        let Decoded::Integers(values) = tsids.as_ref() else {
+            return Err(invalid("missing series IDs"));
+        };
+        let before = selected.len();
+        discovered.skip(&mut selected, |row| MetricSeriesId {
+            table_id: block.table_id,
+            tsid: values[row],
+        });
+        metrics.series_discovered_skipped += (before - selected.len()) as u64;
+        decoded.insert(TSID_COLUMN.into(), tsids);
+    }
     // Applied after the predicate mask cache so cached masks stay range-independent.
     if let Some((bounds, start, end)) = time_range
         && !selected.is_empty()
@@ -1926,6 +1974,11 @@ struct ProjectedBlock {
     position: usize,
 }
 impl ProjectedBlock {
+    fn next_measured(&mut self, metrics: &mut SeriesReadMetrics) -> Result<Option<RecordBatch>> {
+        let _timer = columnar_timer(&mut metrics.columnar_series_materialize);
+        self.next_batch()
+    }
+
     fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
         const TARGET_BYTES: usize = 8 * 1024 * 1024;
         if self.position == self.selected.len() {
@@ -2135,7 +2188,7 @@ impl super::writer::EncodedSeries {
             if !matches_range(id(block.first), id(block.last), request) {
                 return None;
             }
-            Some((|| {
+            (|| {
                 let stored: HashMap<&str, _> = block
                     .columns
                     .iter()
@@ -2170,16 +2223,23 @@ impl super::writer::EncodedSeries {
                 };
                 let mut selected = (0..tsids.len())
                     .filter(|&i| {
-                        let key = id(tsids[i]);
-                        request.ids.as_ref().is_none_or(|ids| ids.contains(&key))
-                            && request
-                                .discovered_ids
-                                .as_ref()
-                                .is_none_or(|ids| ids.binary_search(&key).is_err())
+                        request
+                            .ids
+                            .as_ref()
+                            .is_none_or(|ids| ids.contains(&id(tsids[i])))
                     })
                     .collect::<Vec<_>>();
+                if let Some(discovered) = &request.discovered {
+                    discovered.skip(&mut selected, |row| id(tsids[row]));
+                }
                 for filter in &request.filters {
+                    if selected.is_empty() {
+                        break;
+                    }
                     load(filter.column_name())?.filter(filter, &mut selected)?;
+                }
+                if selected.is_empty() {
+                    return Ok(None);
                 }
                 let columns = request
                     .projection
@@ -2191,8 +2251,11 @@ impl super::writer::EncodedSeries {
                     .map(|(position, name)| Ok((position, load(name)?)))
                     .collect::<Result<Vec<_>>>()?;
                 let columns = project_arrays(&columns, schema, &selected)?;
-                RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
-            })())
+                RecordBatch::try_new(schema.clone(), columns)
+                    .map(Some)
+                    .context(NewRecordBatchSnafu)
+            })()
+            .transpose()
         })
     }
 

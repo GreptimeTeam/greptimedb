@@ -46,10 +46,10 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::Expr as DfExpr;
 use datafusion_expr::Expr;
 use datatypes::data_type::DataType as _;
-use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::FrameLabelMode;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use datatypes::series::time::EvalGrid;
+use datatypes::series::{SeriesOrdering, UNREAD_LABELS};
 use futures::future::BoxFuture;
 use promql::extension_plan::{
     FieldKind, FrameRedeclare, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec,
@@ -57,7 +57,8 @@ use promql::extension_plan::{
     matching_operands_drop_key,
 };
 use promql::native::label_demand::{
-    LabelDemand, SERIES_ID_LABEL, matching_label_demands, source_label_demands,
+    DroppedLabels, LabelDemand, SERIES_ID_LABEL, is_stand_in, matching_label_demands,
+    source_label_demands,
 };
 use promql::native::plan::{
     BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
@@ -97,7 +98,7 @@ use crate::promql::error::{
 use crate::promql::native_compile::{
     CompiledInput, CompiledInputOrigin, CompiledTree, InfoInput, bind_evaluated_binary,
     bind_evaluated_broadcast, compile_selectors_with_grid, compile_statement_with_grid, info_input,
-    statement_grid, subquery_child_grid, vector_matching_labels,
+    native_vector_matching, statement_grid, subquery_child_grid,
 };
 use crate::promql::planner::{
     DB_COLUMN_MATCHER, DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, FIELD_COLUMN_MATCHER,
@@ -1432,10 +1433,8 @@ impl PromPlanner {
         let demands = if left_scalar || right_scalar {
             [LabelDemand::All, LabelDemand::All]
         } else {
-            match vector_matching_labels(binary) {
-                Some((labels, cardinality)) => {
-                    matching_label_demands(&labels, &cardinality, &LabelDemand::All).into()
-                }
+            match native_vector_matching(binary) {
+                Some(matching) => matching_label_demands(&matching, &LabelDemand::All).into(),
                 None => [LabelDemand::All, LabelDemand::All],
             }
         };
@@ -2207,10 +2206,10 @@ impl PromPlanner {
             .collect::<Vec<_>>();
         if format == FusedOutputFormat::PlainRows
             && fused_output_tags(root, &source_tags)
-                .is_some_and(|tags| tags.iter().any(|tag| tag == SERIES_ID_LABEL))
+                .is_some_and(|tags| tags.iter().any(|tag| is_stand_in(tag)))
         {
             return Err(DataFusionError::Internal(format!(
-                "`{expression}` publishes the internal label {SERIES_ID_LABEL}"
+                "`{expression}` publishes the label that stands for its unread labels"
             )))
             .context(DataFusionPlanningSnafu);
         }
@@ -3855,9 +3854,10 @@ fn fused_output_schema(
 /// Drops the labels that `demands` does not name from the verified Narthex inputs, and from the
 /// bare scans they were built from.
 ///
-/// A narrowed input gains [`SERIES_ID_LABEL`], which keeps the series apart that only the dropped
-/// labels told apart. Inputs that are `shared` must keep one tag list, so each of them gets the
-/// labels any of them needs.
+/// A narrowed input gains a label that stands for the dropped ones: [`UNREAD_LABELS`] if the tree
+/// compares label sets, for which the scan still reads them, and [`SERIES_ID_LABEL`] otherwise.
+/// Inputs that are `shared` must keep one tag list, so each of them gets the labels any of them
+/// needs.
 fn read_only_needed_labels(
     inputs: &mut [PreparedInput],
     bare_scans: &mut [LogicalPlan],
@@ -3875,49 +3875,38 @@ fn read_only_needed_labels(
             .for_each(|demand| *demand = all.clone());
     }
     for (index, (input, bare_scan)) in inputs.iter_mut().zip(bare_scans).enumerate() {
-        let Some(LabelDemand::Only(labels)) = demands.get(&index) else {
+        if !input.verified_narthex {
+            continue;
+        }
+        let Some(dropped) = demands
+            .get(&index)
+            .and_then(|demand| demand.dropped(&input.tags))
+        else {
             continue;
         };
-        // A query that names the internal label itself must still find no such label.
-        if !input.verified_narthex || labels.contains(SERIES_ID_LABEL) {
-            continue;
-        }
-        let dropped = input
-            .tags
-            .iter()
-            .filter(|tag| *tag != METRIC_NAME && !labels.contains(tag.as_str()))
-            .cloned()
-            .collect::<HashSet<_>>();
-        if dropped.is_empty() {
-            continue;
-        }
         input.scan = drop_labels(&input.scan, &dropped)?;
         *bare_scan = drop_labels(bare_scan, &dropped)?;
-        input.tags = identified_tags(&input.tags, &dropped);
+        input.tags = dropped.kept(&input.tags);
     }
     Ok(())
 }
 
-/// `tags` without `dropped`, and with the label that tells their series apart instead.
-fn identified_tags(tags: &[String], dropped: &HashSet<String>) -> Vec<String> {
-    tags.iter()
-        .filter(|tag| !dropped.contains(*tag))
-        .cloned()
-        .chain(std::iter::once(SERIES_ID_LABEL.to_string()))
-        .collect()
-}
-
-/// Rebuilds a prepared Narthex input so that its scans do not read the `dropped` labels.
+/// Rebuilds a prepared Narthex input so that its series do not have the `dropped` labels, and its
+/// scans read them only to compare them. The region digests every label column that the scan
+/// projects and the series do not have, so the projection then stays complete.
 ///
 /// Filters stay: a region resolves a filter's columns without projecting them.
-fn drop_labels(plan: &LogicalPlan, dropped: &HashSet<String>) -> Result<LogicalPlan> {
+fn drop_labels(plan: &LogicalPlan, dropped: &DroppedLabels) -> Result<LogicalPlan> {
     if let LogicalPlan::TableScan(scan) = plan {
+        if dropped.compared {
+            return Ok(plan.clone());
+        }
         let schema = scan.source.schema();
         let mut projection = scan
             .projection
             .clone()
             .unwrap_or_else(|| (0..schema.fields().len()).collect());
-        projection.retain(|&index| !dropped.contains(schema.field(index).name()));
+        projection.retain(|&index| !dropped.labels.contains(schema.field(index).name()));
         let tsid = schema
             .index_of(SERIES_ID_LABEL)
             .map_err(DataFusionError::from)
@@ -3940,7 +3929,7 @@ fn drop_labels(plan: &LogicalPlan, dropped: &HashSet<String>) -> Result<LogicalP
         && let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>()
         && let [input] = inputs.as_slice()
     {
-        let source = source.with_tags(identified_tags(source.tags(), dropped), input.clone());
+        let source = source.with_tags(dropped.kept(source.tags()), input.clone());
         return Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(source),
         }));
@@ -3975,10 +3964,18 @@ fn narrow_partial_scan(
     let LogicalPlan::TableScan(scan) = rawinput else {
         return Ok(rawinput);
     };
+    // The region digests the labels that the scan projects and `tags` lacks.
+    if tags.iter().any(|tag| tag == UNREAD_LABELS) {
+        return Ok(LogicalPlan::TableScan(scan));
+    }
     let Some(needed) = FusedSeries::local_partial_reads(partial, tags) else {
         return Ok(LogicalPlan::TableScan(scan));
     };
-    let bound_labels: HashSet<&str> = tags.iter().map(String::as_str).collect();
+    let bound_labels: HashSet<&str> = tags
+        .iter()
+        .map(String::as_str)
+        .filter(|tag| *tag != SERIES_ID_LABEL)
+        .collect();
     let source_schema = scan.source.schema();
     let read_indices = scan
         .projection

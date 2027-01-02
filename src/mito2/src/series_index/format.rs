@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use api::v1::SemanticType;
 use async_trait::async_trait;
@@ -103,6 +103,34 @@ impl TableIdSelection {
     }
 }
 
+/// The series that a scan has found so far, shared with the readers it has open.
+///
+/// A series has the same labels in every source, and a long-lived one is in most of them. The set
+/// only saves work: a reader that misses a concurrent insert returns a series again.
+#[derive(Debug, Default)]
+pub(crate) struct DiscoveredSeries(RwLock<hashbrown::HashSet<MetricSeriesId>>);
+
+impl DiscoveredSeries {
+    /// Upper bound of the heap that the set holds per series.
+    pub(crate) const SERIES_BYTES: usize = 40;
+
+    pub(crate) fn extend(&self, ids: impl IntoIterator<Item = MetricSeriesId>) {
+        self.0.write().unwrap().extend(ids);
+    }
+
+    pub(crate) fn contains(&self, id: &MetricSeriesId) -> bool {
+        self.0.read().unwrap().contains(id)
+    }
+
+    /// Removes the rows of the series in the set from `rows`.
+    pub(crate) fn skip(&self, rows: &mut Vec<usize>, id: impl Fn(usize) -> MetricSeriesId) {
+        let discovered = self.0.read().unwrap();
+        if !discovered.is_empty() {
+            rows.retain(|&row| !discovered.contains(&id(row)));
+        }
+    }
+}
+
 /// A read has independent traversal state and pins its immutable artifact.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SeriesReadRequest {
@@ -112,8 +140,8 @@ pub(crate) struct SeriesReadRequest {
     pub(crate) dictionary_labels: bool,
     pub(crate) table_ids: TableIdSelection,
     pub(crate) ids: Option<BTreeSet<MetricSeriesId>>,
-    /// Already selected IDs in numeric order. Memtable discovery can skip their label decoding.
-    pub(crate) discovered_ids: Option<Arc<[MetricSeriesId]>>,
+    /// Series that the scan already has. A reader may skip them instead of decoding their labels.
+    pub(crate) discovered: Option<Arc<DiscoveredSeries>>,
     /// Predicates the reader applies to select rows, including when mask caching is disabled.
     pub(crate) filters: Vec<SimpleFilterEvaluator>,
     /// Original expressions in filter order, used for structural mask-cache identity.

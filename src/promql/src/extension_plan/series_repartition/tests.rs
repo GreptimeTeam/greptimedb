@@ -58,7 +58,7 @@ use store_api::region_engine::RawLabelSource;
 use super::*;
 use crate::extension_plan::series_execution::series_execution_plan;
 use crate::extension_plan::test_util::prepare_test_data;
-use crate::grid_series::render_label_set;
+use crate::grid_series::{label_set, render_label_set};
 use crate::native::execute::merge_workspace_bytes;
 use crate::vector_match::MatchingLabels;
 use common_query::series_frame::{pack_evaluated_series, pack_raw_series};
@@ -6275,6 +6275,7 @@ async fn raw_chain_pool_refusal_releases_partial_reservation() {
 
 #[tokio::test]
 async fn raw_matching_routing_groups_by_match_key() {
+    const OUTPUTS: usize = 16;
     let with_zone = |zone: &str| {
         SeriesLabels::try_new(
             Some(Arc::from("m")),
@@ -6310,17 +6311,17 @@ async fn raw_matching_routing_groups_by_match_key() {
     let plan = Arc::new(
         raw_node_with_routing(
             child,
-            3,
+            OUTPUTS,
             SeriesRouting::Matching(MatchingLabels::On(vec![Arc::from("host")])),
         )
         .expect("raw matching routing is accepted"),
     );
     let context = task_context(&Arc::new(GreedyMemoryPool::new(8 << 20)));
     let matching = Routing::with_policy(
-        3,
+        OUTPUTS,
         SeriesRouting::Matching(MatchingLabels::On(vec![Arc::from("host")])),
     );
-    let primary = Routing::with_policy(3, SeriesRouting::RawPrimaryKey);
+    let primary = Routing::with_policy(OUTPUTS, SeriesRouting::RawPrimaryKey);
     let expected_owner = matching.output_labels(&with_zone("a"));
     // Both match keys have host=h, while the primary keys ka/kb route separately. Comparing
     // to the positive match-key owner therefore fails if this accidentally routes by primary key.

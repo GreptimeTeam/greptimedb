@@ -33,7 +33,8 @@ use datatypes::series::{Label, SeriesLabels};
 use regex::Regex;
 
 use crate::grid_series::{
-    GridSample, GridSeriesBuilder, LabelSet, external, label_set, owned, render_label_set,
+    GridSample, GridSeriesBuilder, LabelSetKey, external, label_set, label_set_key, owned,
+    render_label_set,
 };
 use crate::select::MatchOp;
 use crate::vector_match::{Budget, HISTOGRAM_ROW_BYTES, owned_histogram_bytes};
@@ -197,7 +198,7 @@ pub(crate) fn info_with_reservation(
         }
     }
 
-    let mut result_index: HashMap<LabelSet, usize> = HashMap::new();
+    let mut result_index: HashMap<LabelSetKey, usize> = HashMap::new();
     let mut results: Vec<(SeriesLabels, Vec<Row>)> = Vec::new();
     let mut added: Vec<(Arc<str>, Arc<str>)> = Vec::new();
     let mut chosen: Vec<usize> = Vec::new();
@@ -255,7 +256,7 @@ pub(crate) fn info_with_reservation(
                     for (name, value) in &added {
                         metric.set(name, value.clone()).map_err(external)?;
                     }
-                    Some(match result_index.entry(label_set(&metric)) {
+                    Some(match result_index.entry(label_set_key(&metric)) {
                         std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                         std::collections::hash_map::Entry::Vacant(entry) => {
                             budget.hold(result_set_bytes(&metric))?;
@@ -354,15 +355,12 @@ fn row_bytes(width: usize) -> usize {
         .saturating_add(width.saturating_mul(std::mem::size_of::<Option<GridSample>>()))
 }
 
-/// The bytes a result label set keeps: its metric, rebuilt by each label it is given, the label set
-/// it is filed under with the copy of the name that set makes, and its entries in the result list
-/// and index.
+/// The bytes a result label set keeps: its metric, rebuilt by each label it is given, and its
+/// entries in the result list and index.
 fn result_set_bytes(metric: &SeriesLabels) -> usize {
     let labels = metric.tags().len().saturating_add(1);
     labels
-        .saturating_mul(
-            2 * std::mem::size_of::<Label>() + std::mem::size_of::<(Arc<str>, Arc<str>)>(),
-        )
+        .saturating_mul(2 * std::mem::size_of::<Label>())
         .saturating_add(metric.name().map_or(0, str::len))
         .saturating_add(
             metric
@@ -372,7 +370,7 @@ fn result_set_bytes(metric: &SeriesLabels) -> usize {
                 .sum::<usize>(),
         )
         .saturating_add(2 * std::mem::size_of::<(SeriesLabels, Vec<Row>)>())
-        .saturating_add(2 * std::mem::size_of::<(LabelSet, usize)>())
+        .saturating_add(2 * std::mem::size_of::<(LabelSetKey, usize)>())
 }
 
 /// The bytes one result series' columns take: per row, the grid index, the value and validity

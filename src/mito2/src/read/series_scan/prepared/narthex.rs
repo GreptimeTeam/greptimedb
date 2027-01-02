@@ -713,6 +713,8 @@ fn convert_batch(
     ))
 }
 
+const MAX_CONCURRENT_OPENS: usize = 16;
+
 /// Opens the sample and series sources of a scan. Memtable series sources expose only the tags in
 /// `columns` or read by `conjuncts`; series indexes keep their stored schema.
 pub(crate) async fn open_sources(
@@ -724,29 +726,18 @@ pub(crate) async fn open_sources(
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> Result<(Vec<PreparedSamplesSource>, SeriesDiscovery)> {
     let mut indices = file_indices(context, ranges)?;
-    let indexes = context
-        .input
-        .narthex_series_indexes
-        .iter()
-        .positions(|file| {
-            let index_range = file.time_range();
-            indices
-                .iter()
-                .any(|i| overlaps(&index_range, &context.input.files[*i].time_range()))
-        })
-        .collect::<Vec<_>>();
+    let mut indexes = covering_series_indexes(context, &indices);
+    // Discovery skips the series that it already has, so the index that covers the most goes first.
+    let files = &context.input.narthex_series_indexes;
+    indexes.sort_by_key(|i| std::cmp::Reverse(files[*i].num_rows()));
     // Only the index discovers persisted series. An empty partition rebuild
     // can leave sample files behind, even when the region ID was reused.
     if indexes.is_empty() {
         indices.clear();
     }
-    const MAX_CONCURRENT_OPENS: usize = 16;
     // Consume readers in input order to preserve source order during the merge.
     let (indexes, mut samples) = futures::try_join!(
-        stream::iter(indexes)
-            .map(|i| open_series_index(context, i, metrics))
-            .buffered(MAX_CONCURRENT_OPENS)
-            .try_collect::<Vec<_>>(),
+        open_series_indexes(context, indexes, metrics),
         stream::iter(indices)
             .map(|i| async move {
                 let file = &context.input.files[i];
@@ -765,6 +756,75 @@ pub(crate) async fn open_sources(
     for (reader, range) in indexes {
         series.push_back((Box::new(reader), Some(range)));
     }
+    for (discovery, time_range) in open_memtables(context, ranges, columns, conjuncts, pool) {
+        samples.push(PreparedSamplesSource {
+            reader: discovery.samples.clone(),
+            file_id: None,
+            time_range,
+        });
+        series.push_back((Box::new(discovery), None));
+    }
+    Ok((samples, series))
+}
+
+/// Opens the series sources of a scan to look up series by ID. A series has the same tags in every
+/// source, so the sources that hold the latest series come first and the memtables, which have no
+/// index, come last.
+pub(super) async fn open_series(
+    context: &StreamContext,
+    ranges: &[PartitionRange],
+    columns: &HashSet<String>,
+    metrics: Option<&PartitionMetrics>,
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<Vec<Box<dyn FormatReader>>> {
+    let indexes = covering_series_indexes(context, &file_indices(context, ranges)?);
+    let mut indexes = open_series_indexes(context, indexes, metrics).await?;
+    indexes.sort_by_key(|(_, (_, end))| std::cmp::Reverse(*end));
+    let mut series: Vec<Box<dyn FormatReader>> = Vec::new();
+    for (reader, _) in indexes {
+        series.push(Box::new(reader));
+    }
+    for (reader, _) in open_memtables(context, ranges, columns, &[], pool) {
+        series.push(Box::new(reader));
+    }
+    Ok(series)
+}
+
+/// Returns the series indexes that overlap any of the sample files in `files`.
+fn covering_series_indexes(context: &StreamContext, files: &BTreeSet<usize>) -> Vec<usize> {
+    context
+        .input
+        .narthex_series_indexes
+        .iter()
+        .positions(|index| {
+            let index_range = index.time_range();
+            files
+                .iter()
+                .any(|i| overlaps(&index_range, &context.input.files[*i].time_range()))
+        })
+        .collect()
+}
+
+async fn open_series_indexes(
+    context: &StreamContext,
+    indexes: Vec<usize>,
+    metrics: Option<&PartitionMetrics>,
+) -> Result<Vec<(ColumnarReader, FileTimeRange)>> {
+    stream::iter(indexes)
+        .map(|i| open_series_index(context, i, metrics))
+        .buffered(MAX_CONCURRENT_OPENS)
+        .try_collect()
+        .await
+}
+
+fn open_memtables(
+    context: &StreamContext,
+    ranges: &[PartitionRange],
+    columns: &HashSet<String>,
+    conjuncts: &[&Expr],
+    pool: &Arc<dyn MemoryPool>,
+) -> Vec<(MemtableSeriesReader, Option<FileTimeRange>)> {
+    let mut readers = Vec::new();
     let mut seen = BTreeSet::new();
     let mut series_schema = None;
     for range in ranges {
@@ -778,14 +838,9 @@ pub(crate) async fn open_sources(
                         memtable_series_schema(context.input.region_metadata(), columns, conjuncts)
                     })
                     .clone();
-                let discovery =
+                let reader =
                     MemtableSeriesReader::new(&context.input, source, schema, pool.clone());
-                samples.push(PreparedSamplesSource {
-                    reader: discovery.samples.clone(),
-                    file_id: None,
-                    time_range,
-                });
-                series.push_back((Box::new(discovery), None));
+                readers.push((reader, time_range));
             };
             #[cfg(feature = "enterprise")]
             if let Some(ExtensionRange::Narthex(reader)) =
@@ -800,7 +855,7 @@ pub(crate) async fn open_sources(
             }
         }
     }
-    Ok((samples, series))
+    readers
 }
 
 async fn open_series_index(
@@ -900,30 +955,37 @@ fn selected_ranges(
     use crate::read::flat_merge::FlatMergeIterator;
 
     let schema = input.mapper.input_arrow_schema(false);
-    let projection: Arc<Vec<_>> = Arc::new(
+    let projection: Vec<_> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| {
+            input
+                .region_metadata()
+                .column_by_name(field.name())
+                .is_none_or(|c| c.semantic_type != SemanticType::Tag)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let schema = Arc::new(schema.project(&projection).context(ComputeArrowSnafu)?);
+    let columns: Arc<Vec<_>> = Arc::new(
         schema
             .fields()
             .iter()
-            .enumerate()
-            .filter(|(_, field)| {
-                input
-                    .region_metadata()
-                    .column_by_name(field.name())
-                    .is_none_or(|c| c.semantic_type != SemanticType::Tag)
-            })
-            .map(|(index, _)| index)
+            .map(|field| field.name().clone())
             .collect(),
     );
     let ids: Arc<[_]> = ids.into();
     let mut iters = Vec::<BoxedRecordBatchIterator>::with_capacity(ranges.len());
     for range in ranges {
         let iter = range.build_selected_iter(ids.clone())?;
-        let columns = projection.clone();
+        let columns = columns.clone();
         let selection = crate::series_index::format::SampleSelection::SelectedIds(ids.clone());
         iters.push(Box::new(iter.filter_map(move |batch| {
             batch
                 .and_then(|batch| {
-                    let batch = batch.project(&columns).context(ComputeArrowSnafu)?;
+                    let projection = projection_indices(batch.schema_ref(), &columns)?;
+                    let batch = batch.project(&projection).context(ComputeArrowSnafu)?;
                     select_samples(batch, &selection)
                 })
                 .transpose()
@@ -932,7 +994,6 @@ fn selected_ranges(
     if iters.len() == 1 {
         return Ok(iters.remove(0));
     }
-    let schema = Arc::new(schema.project(&projection).context(ComputeArrowSnafu)?);
     Ok(Box::new(FlatMergeIterator::new(
         schema,
         iters,
@@ -1187,7 +1248,7 @@ impl FormatReader for MemtableSeriesReader {
                 if previous == Some(key.id()) { continue; }
                 previous = Some(key.id());
                 if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
-                if request.discovered_ids.as_ref().is_some_and(|keys| keys.binary_search(&key.id()).is_ok()) {
+                if request.discovered.as_ref().is_some_and(|ids| ids.contains(&key.id())) {
                     duplicates += 1;
                     continue;
                 }

@@ -27,6 +27,7 @@ enum ReservedColumnType {
     OpType,
     Tsid,
     TableId,
+    UnreadLabels,
 }
 
 /// Column id reserved by the engine.
@@ -69,6 +70,12 @@ impl ReservedColumnId {
     /// Used by: metric engine
     pub const fn table_id() -> ColumnId {
         Self::BASE | ReservedColumnType::TableId as ColumnId
+    }
+
+    /// Id that binds the digest of the labels a series scan reads but does not return. No column is
+    /// stored under it.
+    pub const fn unread_labels() -> ColumnId {
+        Self::BASE | ReservedColumnType::UnreadLabels as ColumnId
     }
 
     /// Test if the column id is reserved.

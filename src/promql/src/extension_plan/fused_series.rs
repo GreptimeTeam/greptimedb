@@ -45,7 +45,7 @@
 //! was not compiled against, or an output schema the conversion cannot classify.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Formatter};
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
@@ -63,8 +63,11 @@ use common_query::series_frame::{
     unpack_aggregate_state, unpack_evaluated_series, unpack_raw_series,
 };
 use common_recordbatch::adapter::{NATIVE_TREE_METRIC, NativeTreeMetric, NativeTreeMetrics};
-use datafusion::arrow::array::{ArrayRef, Float64Array, StringArray, TimestampMillisecondArray};
+use datafusion::arrow::array::{
+    ArrayBuilder, ArrayRef, Float64Array, StringArray, StringBuilder, TimestampMillisecondArray,
+};
 use datafusion::arrow::buffer::ScalarBuffer;
+use datafusion::arrow::compute::concat;
 use datafusion::arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -82,7 +85,7 @@ use datafusion::physical_plan::metrics::{
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, InputDistributionRequirements,
-    Partitioning, PlanProperties, RecordBatchStream, SendableRecordBatchStream,
+    Partitioning, PlanProperties, SendableRecordBatchStream,
 };
 use datatypes::data_type::DataType as _;
 use datatypes::series::SeriesOrdering;
@@ -94,12 +97,13 @@ use datatypes::series::histogram::{BucketSideView, HistogramView};
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::{DenseSamplesRef, FieldSpec, SampleRef, Samples, SeriesSchema};
 use datatypes::series::time::{EvalGrid, GridSpec};
-use futures::stream::SelectAll;
+use futures::stream::{BoxStream, SelectAll};
 use futures::{Stream, StreamExt, TryStreamExt};
 use store_api::region_engine::RawLabelSource;
 use table::table::scan::SeriesScanExec;
 
 use crate::evaluated::EvaluatedChunk;
+use crate::extension_plan::late_labels::{late_label_scan, with_late_labels};
 use crate::extension_plan::series_execution::{
     HandedSeriesChunk, SendableSeriesStream, SeriesCharge, SeriesChunk, SeriesExecutionPlan,
     checked_series_stream, series_execution_plan,
@@ -2469,7 +2473,8 @@ enum InputProof {
 /// The proof `plan` states about the series below it, through the wrappers that pass rows on.
 fn complete_series_input(plan: &dyn ExecutionPlan) -> Option<InputProof> {
     if let Some(scan) = plan.downcast_ref::<SeriesScanExec>() {
-        let binding = scan.scan_binding();
+        // Late labels are those of the series that leave the node above.
+        let binding = scan.late_labels().unwrap_or_else(|| scan.scan_binding());
         return bound_tags_cover_primary_key(binding, scan.is_logical_region())
             .then(|| InputProof::Scan(StoredSeriesLabels::of(binding)));
     }
@@ -2899,17 +2904,20 @@ impl ExecutionPlan for FusedSeriesExec {
     ) -> DataFusionResult<SendableRecordBatchStream> {
         match self.output_kind()? {
             // A row table is the query's answer, not a publication another native operator reads.
-            FusedOutputKind::Rows => Ok(Box::pin(FusedSeriesStream {
-                execution: self.output_stream(partition, context)?,
-                classification: Arc::clone(&self.classification),
-                tags: Arc::clone(&self.tags),
-                output_schema: self.output_schema.clone(),
-            })),
+            FusedOutputKind::Rows => Ok(Box::pin(RecordBatchStreamAdapter::new(
+                self.output_schema.clone(),
+                row_batches(
+                    self.evaluated_stream(partition, context)?,
+                    Arc::clone(&self.classification),
+                    Arc::clone(&self.tags),
+                    self.output_schema.clone(),
+                ),
+            ))),
             FusedOutputKind::Evaluated(schema) => {
                 let source: SendableEvaluatedSeriesStream = Box::pin(
-                    self.output_stream(partition, context)?
-                        .evaluated()
-                        .map_ok(|chunk| (chunk.series, chunk.is_last)),
+                    self.evaluated_stream(partition, context)?
+                        .map_ok(|chunk| (chunk.series, chunk.is_last))
+                        .map_err(boxed),
                 );
                 Ok(pack_evaluated_series(source, schema)?)
             }
@@ -2941,9 +2949,9 @@ impl SeriesExecutionPlan for FusedSeriesExec {
                 "FusedSeries partition {partition} answers a row table, which is read as rows"
             ))),
             FusedOutputKind::Evaluated(_) => Ok(Box::pin(
-                self.output_stream(partition, context)?
-                    .evaluated()
-                    .map_ok(|chunk| HandedSeriesChunk::uncharged(SeriesChunk::Evaluated(chunk))),
+                self.evaluated_stream(partition, context)?
+                    .map_ok(|chunk| HandedSeriesChunk::uncharged(SeriesChunk::Evaluated(chunk)))
+                    .map_err(boxed),
             )),
             FusedOutputKind::State(state) => Ok(Box::pin(FusedStateChunks {
                 execution: self.output_stream(partition, context)?,
@@ -2955,6 +2963,25 @@ impl SeriesExecutionPlan for FusedSeriesExec {
 }
 
 impl FusedSeriesExec {
+    /// One partition's evaluated chunks with their complete labels.
+    fn evaluated_stream(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DataFusionResult<BoxStream<'static, DataFusionResult<EvaluatedChunk>>> {
+        let chunks = self
+            .output_stream(partition, Arc::clone(&context))?
+            .evaluated();
+        let scan = self
+            .inputs
+            .iter()
+            .find_map(|(input, _, _)| late_label_scan(input));
+        Ok(match scan {
+            Some(scan) => with_late_labels(chunks, scan.series_label_reader(partition, &context)?),
+            None => chunks.boxed(),
+        })
+    }
+
     /// Whether this node's output is a publication another native operator can read in process.
     ///
     /// A `SeriesFrame` - of values or of exported state - is one. The plain row table this node
@@ -3165,71 +3192,177 @@ impl FusedSeriesExec {
     }
 }
 
-/// Converts one evaluated chunk into one output batch.
+/// The rows of one batch of a query's answer.
+const ROW_BATCH_ROWS: usize = 8192;
+/// The string offsets of one batch. Each row has one in every tag column, of which a physical table
+/// can have thousands.
+const ROW_BATCH_OFFSET_BYTES: usize = 8 << 20;
+
+/// Converts the evaluated series that have rows to batches.
 ///
-/// The time column is the absolute grid positions the chunk carries, missing samples are nulls and
-/// ordinary NaN stays a value.
+/// A batch has an array per tag column, so a batch per series would take far more memory than its
+/// labels. The first answer still leaves without waiting for a series behind it: each batch holds
+/// up to twice the rows of the one before.
+fn row_batches(
+    chunks: BoxStream<'static, DataFusionResult<EvaluatedChunk>>,
+    classification: Arc<[OutputColumn]>,
+    tags: Arc<[String]>,
+    schema: SchemaRef,
+) -> impl Stream<Item = DataFusionResult<RecordBatch>> + Send {
+    let max_rows = ROW_BATCH_OFFSET_BYTES / (size_of::<i32>() * tags.len().max(1));
+    let max_rows = max_rows.clamp(1, ROW_BATCH_ROWS);
+    futures::stream::try_unfold((chunks, 1), move |(mut chunks, target)| {
+        let (classification, tags, schema) = (classification.clone(), tags.clone(), schema.clone());
+        async move {
+            let mut batch = Vec::new();
+            let mut rows = 0;
+            while rows < target
+                && let Some(chunk) = chunks.try_next().await?
+            {
+                if !chunk.series.time.is_empty() {
+                    rows += chunk.series.time.len();
+                    batch.push(chunk);
+                }
+            }
+            if batch.is_empty() {
+                return Ok(None);
+            }
+            let batch = series_to_record_batch(&classification, &tags, &schema, &batch)?;
+            Ok(Some((batch, (chunks, (2 * target).min(max_rows)))))
+        }
+    })
+}
+
+/// The rows that `chunks` carry, in their order, each at its absolute grid time. Missing samples are
+/// nulls and ordinary NaN stays a value.
 pub(crate) fn series_to_record_batch(
     classification: &[OutputColumn],
     tags: &[String],
     output_schema: &SchemaRef,
-    chunk: &EvaluatedChunk,
+    chunks: &[EvaluatedChunk],
 ) -> DataFusionResult<RecordBatch> {
-    let series = &chunk.series;
-    // A chunk that forms one run is read from its range, which lends the grid's buffers and so
-    // allocates nothing. A chunk whose rows form several runs has no single range to read
-    // ([`EvaluatedChunk::range`] answers `None` for it), and the positions between its runs are
-    // holes rather than rows: the axis is walked for its carried rows instead, which is the one
-    // traversal that visits exactly those.
-    let timestamps = match chunk.range() {
+    let timestamps = chunks
+        .iter()
+        .map(chunk_timestamps)
+        .collect::<DataFusionResult<Vec<_>>>()?;
+    let rows = timestamps.iter().map(|times| times.len()).sum::<usize>();
+    let tag_columns = tag_columns(tags, chunks, &timestamps, rows)?;
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(classification.len());
+    for (position, column) in classification.iter().enumerate() {
+        columns.push(match column {
+            OutputColumn::Time => {
+                let timestamps = match timestamps.as_slice() {
+                    [timestamps] => timestamps.clone(),
+                    _ => timestamps
+                        .iter()
+                        .flat_map(|times| times.iter().copied())
+                        .collect(),
+                };
+                Arc::new(TimestampMillisecondArray::new(timestamps, None))
+            }
+            OutputColumn::Field { index, kind } => {
+                let fields = chunks
+                    .iter()
+                    .zip(&timestamps)
+                    .map(|(chunk, times)| chunk_field(chunk, *index, *kind, times.len()))
+                    .collect::<DataFusionResult<Vec<_>>>()?;
+                match fields.as_slice() {
+                    [field] => Arc::clone(field),
+                    _ => concat(&fields.iter().map(AsRef::as_ref).collect::<Vec<_>>())?,
+                }
+            }
+            OutputColumn::Tag(index) => tag_columns.get(*index).cloned().ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "output column {position} declares unavailable tag {index}"
+                ))
+            })?,
+        });
+    }
+    Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
+}
+
+/// The grid timestamps of the rows of `chunk`.
+///
+/// A chunk that forms one run is read from its range, which lends the grid's buffers and so
+/// allocates nothing. A chunk whose rows form several runs has no single range to read
+/// ([`EvaluatedChunk::range`] answers `None` for it), and the positions between its runs are
+/// holes rather than rows: the axis is walked for its carried rows instead, which is the one
+/// traversal that visits exactly those.
+fn chunk_timestamps(chunk: &EvaluatedChunk) -> DataFusionResult<ScalarBuffer<i64>> {
+    match chunk.range() {
         Some(range) => range.timestamps(),
-        None => series
+        None => chunk
+            .series
             .time
             .timestamps()
             .map(|timestamps| ScalarBuffer::from(timestamps.into_owned())),
     }
-    .map_err(|error| DataFusionError::Execution(error.to_string()))?;
-    let rows = timestamps.len();
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(classification.len());
-    // A wide `or` can leave many tags absent from the same series.
-    let mut absent_tag: Option<ArrayRef> = None;
-    for (position, column) in classification.iter().enumerate() {
-        match column {
-            OutputColumn::Time => columns.push(Arc::new(TimestampMillisecondArray::new(
-                timestamps.clone(),
-                None,
-            ))),
-            OutputColumn::Field { index, kind } => {
-                let samples = series.fields.get(*index).ok_or_else(|| {
-                    DataFusionError::Execution(format!(
-                        "evaluated series has no field at index {index}"
-                    ))
-                })?;
-                if samples.len() != rows {
-                    return Err(DataFusionError::Execution(format!(
-                        "evaluated series field {index} has {} rows, time axis has {rows}",
-                        samples.len()
-                    )));
-                }
-                columns.push(field_column(samples, *kind)?);
-            }
-            OutputColumn::Tag(index) => {
-                // `__name__` resolves to the metric name, every other tag through the label set.
-                let name = tags.get(*index).ok_or_else(|| {
-                    DataFusionError::Execution(format!(
-                        "output column {position} declares unavailable tag {index}"
-                    ))
-                })?;
-                columns.push(match series.metric.get(name) {
-                    Some(value) => Arc::new(StringArray::from(vec![value; rows])),
-                    None => Arc::clone(
-                        absent_tag.get_or_insert_with(|| Arc::new(StringArray::new_null(rows))),
-                    ),
-                });
-            }
-        }
+    .map_err(|error| DataFusionError::Execution(error.to_string()))
+}
+
+fn chunk_field(
+    chunk: &EvaluatedChunk,
+    index: usize,
+    kind: FieldKind,
+    rows: usize,
+) -> DataFusionResult<ArrayRef> {
+    let samples = chunk.series.fields.get(index).ok_or_else(|| {
+        DataFusionError::Execution(format!("evaluated series has no field at index {index}"))
+    })?;
+    if samples.len() != rows {
+        return Err(DataFusionError::Execution(format!(
+            "evaluated series field {index} has {} rows, time axis has {rows}",
+            samples.len()
+        )));
     }
-    Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
+    field_column(samples, kind)
+}
+
+/// One column per tag of `tags`. It visits the labels that the series have, and the tags that none
+/// of them has share one null array.
+fn tag_columns(
+    tags: &[String],
+    chunks: &[EvaluatedChunk],
+    timestamps: &[ScalarBuffer<i64>],
+    rows: usize,
+) -> DataFusionResult<Vec<ArrayRef>> {
+    let positions = tags
+        .iter()
+        .enumerate()
+        .map(|(position, tag)| (tag.as_str(), position))
+        .collect::<HashMap<_, _>>();
+    let mut builders: Vec<Option<StringBuilder>> = tags.iter().map(|_| None).collect();
+    let mut start = 0;
+    for (chunk, times) in chunks.iter().zip(timestamps) {
+        let mut append = |name: &str, value: &str| {
+            let Some(position) = positions.get(name) else {
+                return;
+            };
+            let builder =
+                builders[*position].get_or_insert_with(|| StringBuilder::with_capacity(rows, 0));
+            builder.append_nulls(start - builder.len());
+            for _ in 0..times.len() {
+                builder.append_value(value);
+            }
+        };
+        // `__name__` is the metric name, every other tag an ordinary label.
+        if let Some(name) = chunk.series.metric.name() {
+            append(METRIC_NAME, name);
+        }
+        chunk.series.metric.for_each_tag(append);
+        start += times.len();
+    }
+    let absent: ArrayRef = Arc::new(StringArray::new_null(rows));
+    Ok(builders
+        .into_iter()
+        .map(|builder| match builder {
+            Some(mut builder) => {
+                builder.append_nulls(rows - builder.len());
+                Arc::new(builder.finish()) as ArrayRef
+            }
+            None => Arc::clone(&absent),
+        })
+        .collect())
 }
 
 /// Converts one evaluated series field into the column `kind` names.
@@ -3592,11 +3725,8 @@ impl FusedExecution {
     }
 
     /// The evaluated chunks the tree settles.
-    fn evaluated(mut self) -> impl Stream<Item = Result<EvaluatedChunk, BoxedError>> + Send {
-        futures::stream::poll_fn(move |cx| {
-            self.poll_settled(cx, NativeExecutor::next_chunk)
-                .map_err(boxed)
-        })
+    fn evaluated(mut self) -> impl Stream<Item = DataFusionResult<EvaluatedChunk>> + Send {
+        futures::stream::poll_fn(move |cx| self.poll_settled(cx, NativeExecutor::next_chunk))
     }
 
     /// Hands one input chunk to the tree.
@@ -3666,42 +3796,6 @@ impl FusedExecution {
         self.executor = None;
         self.inputs = None;
         error
-    }
-}
-
-/// The row batches one execution of [`FusedSeriesExec`] yields.
-pub struct FusedSeriesStream {
-    execution: FusedExecution,
-    /// Where each output column comes from.
-    classification: Arc<[OutputColumn]>,
-    /// The tag column names, indexed by `OutputColumn::Tag`.
-    tags: Arc<[String]>,
-    /// The schema of every batch this stream yields.
-    output_schema: SchemaRef,
-}
-
-impl RecordBatchStream for FusedSeriesStream {
-    fn schema(&self) -> SchemaRef {
-        self.output_schema.clone()
-    }
-}
-
-impl Stream for FusedSeriesStream {
-    type Item = DataFusionResult<RecordBatch>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let Self {
-            execution,
-            classification,
-            tags,
-            output_schema,
-        } = &mut *self;
-        execution.poll_settled(cx, |executor| {
-            executor
-                .next_chunk()?
-                .map(|chunk| series_to_record_batch(classification, tags, output_schema, &chunk))
-                .transpose()
-        })
     }
 }
 

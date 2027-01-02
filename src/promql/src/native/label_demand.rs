@@ -12,26 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Which labels of each input a tree needs, so that a scan reads only their columns.
+//! Which labels of each input a tree needs, so that a scan reads or keeps only those.
 //!
 //! A physical metric table can have thousands of tag columns, and a logical table of it a thousand.
-//! `a and on (pod) b` needs one label of `b`. Dropping the others must not change which series
-//! exist: a duplicate match is an error, and frames between regions and the frontend identify a
-//! series by its labels. A narrowed input therefore also carries [`SERIES_ID_LABEL`]. Every path
-//! from such an input to the root drops that label, as it drops the labels that were not read.
+//! `a and on (pod) b` needs one label of `b`, and `a and b` needs only to know which series of `b`
+//! have the label set of a series of `a`. A narrowed input has one more label, which stands for the
+//! labels that it dropped:
+//!
+//! - [`SERIES_ID_LABEL`] keeps its series apart. A duplicate match is an error, and frames between
+//!   regions and the frontend identify a series by its labels. The scan does not read the dropped
+//!   labels.
+//! - [`UNREAD_LABELS`] also compares them with those of other inputs, narrowed or not. The scan
+//!   reads the dropped labels and keeps a digest of them per series.
+//!
+//! Every path from such an input to the root drops that label, as it drops the labels it stands for.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use common_query::prelude::OTLP_AGGREGATION_TEMPORALITY_LABEL;
+use datatypes::series::UNREAD_LABELS;
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 
+use crate::grid_series::METADATA_LABELS;
+use crate::histogram_eval::BUCKET_LABEL;
 use crate::native::plan::{
     BoundVectorOp, Grouping, MapOp, NativeExpr, NativeNode, NativeTree, fused_output_tags,
-    metadata_labels_keep_series_apart,
+    metadata_labels_keep_series_apart, unifies_its_own_contributions,
 };
-
-use crate::vector_match::{Cardinality, MatchingLabels, SetOp};
+use crate::vector_match::{BinaryMatching, Cardinality, FillValues, MatchingLabels, SetOp};
 
 /// Tells the series of one metric apart when the scan does not read all their labels. The metric
 /// engine hashes the labels of a series into it.
@@ -41,12 +50,21 @@ pub const SERIES_ID_LABEL: &str = DATA_SCHEMA_TSID_COLUMN_NAME;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LabelDemand {
     All,
-    Only(BTreeSet<Arc<str>>),
+    Only {
+        labels: BTreeSet<Arc<str>>,
+        /// Whether the consumer compares the label sets of series. Otherwise the series only have
+        /// to stay apart.
+        compared: bool,
+    },
 }
 
 impl LabelDemand {
-    fn none() -> Self {
-        Self::Only(BTreeSet::new())
+    /// The demand of a consumer that reads no label.
+    pub fn none() -> Self {
+        Self::Only {
+            labels: BTreeSet::new(),
+            compared: false,
+        }
     }
 
     fn only(labels: &[Arc<str>]) -> Self {
@@ -57,25 +75,99 @@ impl LabelDemand {
         self.with_names(labels.iter().map(AsRef::as_ref))
     }
 
-    fn with_names<'a>(&self, labels: impl Iterator<Item = &'a str>) -> Self {
+    fn with_names<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Self {
         match self {
             Self::All => Self::All,
-            Self::Only(demand) => Self::Only(
-                demand
+            Self::Only { labels, compared } => Self::Only {
+                labels: labels
                     .iter()
                     .cloned()
-                    .chain(labels.map(Arc::from))
+                    .chain(names.into_iter().map(Arc::from))
                     .collect(),
-            ),
+                compared: *compared,
+            },
         }
+    }
+
+    /// This demand of a consumer that also compares label sets without the `excluded` labels. A
+    /// digest cannot leave a label out, so those are read, as are the labels that go with the
+    /// metric name.
+    fn comparing(&self, excluded: &[Arc<str>]) -> Self {
+        let mut demand = self.with(excluded).with_names(METADATA_LABELS);
+        if let Self::Only { compared, .. } = &mut demand {
+            *compared = true;
+        }
+        demand
+    }
+
+    /// The labels of `tags` that the consumer does not read, or `None` when it reads all of them.
+    pub fn dropped(&self, tags: &[String]) -> Option<DroppedLabels> {
+        let Self::Only { labels, compared } = self else {
+            return None;
+        };
+        // A query that names a stand-in label must still find its own labels.
+        if labels.iter().any(|label| is_stand_in(label)) || tags.iter().any(|tag| is_stand_in(tag))
+        {
+            return None;
+        }
+        let dropped = tags
+            .iter()
+            .filter(|tag| tag.as_str() != "__name__" && !labels.contains(tag.as_str()))
+            .cloned()
+            .collect::<HashSet<_>>();
+        (!dropped.is_empty()).then_some(DroppedLabels {
+            labels: dropped,
+            compared: *compared,
+        })
+    }
+
+    fn compares(&self) -> bool {
+        matches!(self, Self::Only { compared: true, .. })
     }
 
     /// The labels that either consumer reads.
     pub fn union(&self, other: &Self) -> Self {
         match (self, other) {
-            (Self::Only(left), Self::Only(right)) => Self::Only(left | right),
+            (
+                Self::Only { labels, compared },
+                Self::Only {
+                    labels: other,
+                    compared: other_compared,
+                },
+            ) => Self::Only {
+                labels: labels | other,
+                compared: *compared || *other_compared,
+            },
             _ => Self::All,
         }
+    }
+}
+
+/// Whether `label` stands for labels that an input dropped.
+pub fn is_stand_in(label: &str) -> bool {
+    label == SERIES_ID_LABEL || label == UNREAD_LABELS
+}
+
+/// The labels that an input loses.
+#[derive(Debug)]
+pub struct DroppedLabels {
+    pub labels: HashSet<String>,
+    /// Whether the consumer compares them, so that the scan must still read them.
+    pub compared: bool,
+}
+
+impl DroppedLabels {
+    /// `tags` without these labels, and with the label that stands for them.
+    pub fn kept(&self, tags: &[String]) -> Vec<String> {
+        let stand_in = match self.compared {
+            true => UNREAD_LABELS,
+            false => SERIES_ID_LABEL,
+        };
+        tags.iter()
+            .filter(|tag| !self.labels.contains(*tag))
+            .cloned()
+            .chain(std::iter::once(stand_in.to_string()))
+            .collect()
     }
 }
 
@@ -99,38 +191,110 @@ pub fn source_label_demands(
     demands.sources
 }
 
+/// The source whose series `tree` answers with, labels unchanged except for the metric name, and
+/// whether the tree can drop some of them. `None` when a result can have other labels.
+pub fn result_series_source(tree: &NativeTree) -> Option<(usize, bool)> {
+    let mut node = tree.root();
+    let mut drops_series = false;
+    loop {
+        node = match &node.expr {
+            NativeExpr::Input(input) => return Some((input.source_index, drops_series)),
+            NativeExpr::Instant { input, .. }
+            | NativeExpr::Timestamp { input }
+            | NativeExpr::ParameterizedMap { input, .. }
+            | NativeExpr::Window { input, .. }
+            | NativeExpr::ParameterizedWindow { input, .. } => input,
+            NativeExpr::Map { input, op }
+                if !op.ops.iter().any(|op| matches!(op, MapOp::Label(_))) =>
+            {
+                input
+            }
+            NativeExpr::Set { left, op, .. } if op.op != SetOp::Or => {
+                drops_series = true;
+                left
+            }
+            NativeExpr::Binary {
+                left,
+                right,
+                matching,
+            } => {
+                let scalars = (
+                    left.output.samples().is_none(),
+                    right.output.samples().is_none(),
+                );
+                let fills = matching.fill != FillValues::default();
+                match (scalars, &matching.cardinality) {
+                    ((true, true), _) => return None,
+                    ((true, false), _) => {
+                        drops_series |= !matching.drops_metric_name();
+                        right
+                    }
+                    ((false, true), _) => {
+                        drops_series |= !matching.drops_metric_name();
+                        left
+                    }
+                    // A grouped match without copied labels answers with the "many" series.
+                    (_, Cardinality::ManyToOne(include)) if include.is_empty() && !fills => {
+                        drops_series = true;
+                        left
+                    }
+                    (_, Cardinality::OneToMany(include)) if include.is_empty() && !fills => {
+                        drops_series = true;
+                        right
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+    }
+}
+
 /// The labels a vector operation reads from its left and right operands, when it must answer
 /// `output` and the "many" side may hold any labels.
 pub fn matching_label_demands(
-    labels: &MatchingLabels,
-    cardinality: &Cardinality,
-    many: &LabelDemand,
+    matching: &BinaryMatching,
+    output: &LabelDemand,
 ) -> (LabelDemand, LabelDemand) {
-    let MatchingLabels::On(on) = labels else {
-        return (LabelDemand::All, LabelDemand::All);
-    };
-    let one = LabelDemand::only(on);
-    match cardinality {
-        Cardinality::OneToOne => (one.clone(), one),
-        Cardinality::ManyToOne(include) => (many.with(on), one.with(include)),
-        Cardinality::OneToMany(include) => (one.with(include), many.with(on)),
+    let none = LabelDemand::none();
+    // A fill value takes the place of the missing series, so the result has the labels of either.
+    let fills = matching.fill != FillValues::default();
+    match &matching.labels {
+        MatchingLabels::On(on) => {
+            let one = none.with(on);
+            match &matching.cardinality {
+                Cardinality::OneToOne => (one.clone(), one),
+                Cardinality::ManyToOne(include) => (output.with(on), one.with(include)),
+                Cardinality::OneToMany(include) => (one.with(include), output.with(on)),
+            }
+        }
+        MatchingLabels::Ignoring(ignored) => {
+            let many = output.comparing(ignored);
+            let one = if fills { output } else { &none }.comparing(ignored);
+            match &matching.cardinality {
+                Cardinality::OneToOne => (many, one),
+                Cardinality::ManyToOne(include) => (many.with(include), one.with(include)),
+                Cardinality::OneToMany(include) => (one.with(include), many.with(include)),
+            }
+        }
     }
 }
 
 /// The labels a set operation reads from its left and right operands to answer `output`.
-pub fn set_label_demands(
+fn set_label_demands(
     op: SetOp,
     labels: &MatchingLabels,
     output: &LabelDemand,
 ) -> (LabelDemand, LabelDemand) {
-    let MatchingLabels::On(on) = labels else {
-        return (LabelDemand::All, LabelDemand::All);
+    let matched = |demand: &LabelDemand| match labels {
+        MatchingLabels::On(on) => demand.with(on),
+        MatchingLabels::Ignoring(ignored) => demand.comparing(ignored),
     };
-    let kept = output.with(on);
-    match op {
-        SetOp::And | SetOp::Unless => (kept, LabelDemand::only(on)),
-        SetOp::Or => (kept.clone(), kept),
-    }
+    let right = match op {
+        SetOp::And | SetOp::Unless => &LabelDemand::none(),
+        SetOp::Or => output,
+    };
+    (matched(output), matched(right))
 }
 
 struct Demands<'a> {
@@ -163,13 +327,19 @@ impl Demands<'_> {
             NativeExpr::Instant { .. }
             | NativeExpr::ParameterizedMap { .. }
             | NativeExpr::Timestamp { .. } => demand.clone(),
-            NativeExpr::Window { op, .. } | NativeExpr::ParameterizedWindow { op, .. } => {
+            NativeExpr::Window { input, op }
+            | NativeExpr::ParameterizedWindow { input, op, .. } => {
                 // `rate` and `increase` choose their kernel by this label.
                 let temporality = op
                     .function
                     .delta_temporality_kernel(op.window.range_ms)
                     .map(|_| OTLP_AGGREGATION_TEMPORALITY_LABEL);
-                demand.with_names(temporality.into_iter())
+                let demand = demand.with_names(temporality);
+                // The window merges the series that share a label set itself.
+                match unifies_its_own_contributions(input, self.source_tags, self.source_metrics) {
+                    Some(false) => demand.comparing(&[]),
+                    _ => demand,
+                }
             }
             NativeExpr::Map { op, .. } => {
                 let mut demand = demand.clone();
@@ -177,31 +347,35 @@ impl Demands<'_> {
                     if let MapOp::Label(rewrite) = op {
                         // `label_replace` keeps the destination when its expression does not match.
                         demand = demand.with_names(rewrite.source_labels());
-                        if rewrite.destination() == SERIES_ID_LABEL {
+                        let destination = rewrite.destination();
+                        if is_stand_in(destination) {
                             demand = LabelDemand::All;
+                        } else if demand.compares() {
+                            demand = demand.with_names([destination]);
                         }
                     }
                 }
                 demand
             }
             NativeExpr::Aggregate { op, .. } | NativeExpr::ParameterizedAggregate { op, .. } => {
-                grouping_demand(&op.group)
+                grouping_demand(&op.group, demand)
             }
             NativeExpr::Vector { op, .. } => match op {
                 // `absent` takes its labels from the matchers.
                 BoundVectorOp::Absent { .. } => LabelDemand::none(),
-                BoundVectorOp::CountValues { group, .. } => grouping_demand(group),
+                BoundVectorOp::CountValues { label, group } => {
+                    grouping_demand(group, &demand.with(std::slice::from_ref(label)))
+                }
                 BoundVectorOp::Sort(_) => demand.clone(),
-                // These select or group series by all their labels.
+                BoundVectorOp::Histogram(_) => bucket_demand(demand),
+                // These order series by their labels.
                 BoundVectorOp::TopK { .. }
                 | BoundVectorOp::LimitK { .. }
-                | BoundVectorOp::LimitRatio { .. }
-                | BoundVectorOp::Histogram(_) => LabelDemand::All,
+                | BoundVectorOp::LimitRatio { .. } => LabelDemand::All,
             },
-            // A merge compares whole label sets.
-            NativeExpr::Merge { .. }
-            | NativeExpr::ParameterizedTopK { .. }
-            | NativeExpr::ParameterizedHistogram { .. } => LabelDemand::All,
+            NativeExpr::ParameterizedTopK { .. } => LabelDemand::All,
+            NativeExpr::ParameterizedHistogram { .. } => bucket_demand(demand),
+            NativeExpr::Merge { .. } => demand.comparing(&[]),
             NativeExpr::Info { base, info, .. } => {
                 self.visit(base, &LabelDemand::All);
                 self.visit(info, &LabelDemand::All);
@@ -231,11 +405,11 @@ impl Demands<'_> {
                                 self.many_side_stays_apart(right, matching, include)
                             }
                         };
-                        let many = match keeps_apart {
-                            true => demand,
-                            false => &LabelDemand::All,
-                        };
-                        matching_label_demands(&matching.labels, &matching.cardinality, many)
+                        // Two results with one label set are an error.
+                        match keeps_apart {
+                            true => matching_label_demands(matching, demand),
+                            false => matching_label_demands(matching, &demand.comparing(&[])),
+                        }
                     };
                 self.visit(left, &left_demand);
                 self.visit(right, &right_demand);
@@ -262,16 +436,24 @@ impl Demands<'_> {
         let Some(tags) = fused_output_tags(many, self.source_tags) else {
             return false;
         };
-        !include.iter().any(|label| {
-            label.as_ref() == SERIES_ID_LABEL || tags.iter().any(|tag| tag == label.as_ref())
-        }) && (!matching.drops_metric_name()
-            || metadata_labels_keep_series_apart(many, self.source_tags, self.source_metrics))
+        !include
+            .iter()
+            .any(|label| tags.iter().any(|tag| tag == label.as_ref()))
+            && (!matching.drops_metric_name()
+                || metadata_labels_keep_series_apart(many, self.source_tags, self.source_metrics))
     }
 }
 
-fn grouping_demand(group: &Grouping) -> LabelDemand {
+/// The labels an aggregate reads to answer `output`.
+fn grouping_demand(group: &Grouping, output: &LabelDemand) -> LabelDemand {
     match group {
         Grouping::By(labels) => LabelDemand::only(labels),
-        Grouping::Without(_) => LabelDemand::All,
+        Grouping::Without(labels) => output.comparing(labels),
     }
+}
+
+/// The labels a classic histogram function reads to answer `output`. It groups the buckets by all
+/// their labels but one.
+fn bucket_demand(output: &LabelDemand) -> LabelDemand {
+    output.comparing(&[]).with_names([BUCKET_LABEL])
 }

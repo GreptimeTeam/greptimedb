@@ -6809,6 +6809,83 @@ async fn native_scans_read_only_the_labels_a_statement_needs() {
     }
 }
 
+/// A selector whose labels are only compared binds a digest of the labels that nothing names. Its
+/// scan still reads them all.
+#[tokio::test]
+async fn native_sources_bind_a_digest_of_the_labels_they_only_compare() {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
+    const ALL: &[&str] = &["tag_0", "tag_1", "tag_2"];
+    const DIGEST: &[&str] = &["__unread_labels"];
+    let state = build_query_engine_state();
+    for (query, expected) in [
+        ("m_a and m_b", &[ALL, DIGEST][..]),
+        ("m_a unless m_b", &[ALL, DIGEST]),
+        ("m_a or m_b", &[ALL, ALL]),
+        ("m_a / m_b", &[ALL, DIGEST]),
+        ("quantile(0.5, m_a and m_b)", &[DIGEST, DIGEST]),
+        ("quantile(0.5, m_a or m_b)", &[DIGEST, DIGEST]),
+        ("quantile(0.5, m_a / m_b)", &[DIGEST, DIGEST]),
+        (
+            "quantile by (tag_1) (0.5, m_a / ignoring(tag_0) m_b)",
+            &[
+                &["__unread_labels", "tag_0", "tag_1"],
+                &["__unread_labels", "tag_0"],
+            ],
+        ),
+        (
+            "quantile(0.5, sum without (tag_0) (m_a))",
+            &[&["__unread_labels", "tag_0"]],
+        ),
+        (
+            "quantile(0.5, label_replace(m_a, \"tag_2\", \"$1\", \"tag_1\", \"(.*)\") and m_b)",
+            &[&["__unread_labels", "tag_1", "tag_2"], DIGEST],
+        ),
+    ] {
+        let specs =
+            ["m_a", "m_b"].map(|name| ((DEFAULT_SCHEMA_NAME.to_string(), name.to_string()), 3, 1));
+        let tag_names = vec![ALL.iter().map(|tag| tag.to_string()).collect::<Vec<_>>(); 2];
+        let provider = build_test_table_provider_with_tsid_tag_fields_and_ctx(
+            &specs,
+            &tag_names,
+            None,
+            &["timestamp".to_string(), "timestamp".to_string()],
+            vec![],
+            QueryContext::arc(),
+            true,
+        )
+        .await
+        .0;
+        let plan = build_dist_count_projection_plan(query, provider, &state).await;
+        let display = plan.display_indent_schema().to_string();
+        let mut bound = Vec::new();
+        plan.apply(|plan| {
+            if let LogicalPlan::Extension(Extension { node }) = plan
+                && let [LogicalPlan::TableScan(_)] = plan.inputs()[..]
+            {
+                let node = node.as_any();
+                let mut tags = match node.downcast_ref::<RawSeriesSource>() {
+                    Some(source) => source.tags().to_vec(),
+                    None => node
+                        .downcast_ref::<FusedSeries>()
+                        .unwrap()
+                        .binding()
+                        .tags
+                        .clone(),
+                };
+                tags.sort();
+                bound.push(tags);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert_eq!(expected, bound, "{query}: {display}");
+        for scan in table_scans(&plan) {
+            assert_eq!(ALL, projected_tags(&scan, ALL), "{query}: {display}");
+        }
+    }
+}
+
 /// `rate` and `increase` choose their kernel by the OTLP temporality label, so its column is read
 /// even when no consumer above them asks for it.
 #[tokio::test]
@@ -6929,7 +7006,10 @@ async fn native_partial_projection_keeps_dependencies_and_drops_unrelated_tags()
             partial.binding().metric_name.as_deref(),
             "{display}"
         );
+        // `without` needs every label it does not name, so its binding stays complete and only the
+        // scan narrows.
         let mut bound = partial.binding().tags.clone();
+        bound.retain(|tag| !query.contains("without") || kept.contains(tag));
         bound.sort();
         assert_eq!(
             expected, bound,
@@ -7175,6 +7255,8 @@ async fn native_binary_aggregate_operands_project_and_preserve_filters() {
         assert_eq!(
             if many_is_aggregate {
                 vec!["job", "pod"]
+            } else if query.starts_with("count(") {
+                vec!["job"]
             } else {
                 tags.to_vec()
             },
@@ -7214,8 +7296,11 @@ async fn native_binary_aggregate_operands_project_and_preserve_filters() {
                 partial.binding().metric_name.as_deref(),
                 "{query}: {display}"
             );
+            let [LogicalPlan::TableScan(scan)] = partial.inputs()[..] else {
+                panic!("{query}: {display}");
+            };
             assert_eq!(
-                tags.to_vec(),
+                projected_tags(scan),
                 partial
                     .binding()
                     .tags

@@ -23898,6 +23898,22 @@ async fn assert_wide_label_queries_match_reference(instance: &Arc<Instance>) {
         "sum by (job) (rate(wide_a[2m]) and on(pod) wide_info)",
         "sum by (job) (wide_info{pod!=\"p7\"} * on(pod) group_right() rate(wide_a[2m]))",
         "wide_b / on(pod) wide_info{pod!=\"p7\"}",
+        "wide_a and wide_b",
+        "wide_a unless wide_b",
+        "wide_a or wide_b",
+        "wide_a / wide_b",
+        "wide_a == wide_a",
+        "wide_a and on(pod) (wide_info > 0)",
+        "wide_a / ignoring(label_00) wide_b",
+        "wide_a * ignoring(label_02) group_left() wide_b",
+        "count(wide_a and wide_b)",
+        "count(wide_a or wide_b)",
+        "quantile(0.5, wide_a / wide_b)",
+        "count by (job) (wide_a unless wide_b)",
+        "sum without (pod) (wide_a)",
+        "count(sum without (pod) (wide_a))",
+        "label_replace(wide_a, \"label_01\", \"\", \"pod\", \"p0\") and wide_b",
+        "rate(wide_a[2m]) > 0.1",
         "count(wide_b / on(pod) wide_info{pod!=\"p7\"})",
         "count(wide_a)",
         "quantile(0.5, wide_a)",
@@ -23912,7 +23928,9 @@ async fn assert_wide_label_queries_match_reference(instance: &Arc<Instance>) {
         "sum by (job) ({__name__=~\"wide_a|wide_b\"})",
         "count by (__name__) ({__name__=~\"wide_a|wide_b\"} and on(pod) wide_info)",
     ] {
-        let (expected, _) = time_split_rows(instance, "wide_ref", false, query).await;
+        // Only the native route selects several metrics by name.
+        let several_names = query.contains("__name__=~");
+        let (expected, _) = time_split_rows(instance, "wide_ref", several_names, query).await;
         assert!(
             !expected.is_empty(),
             "{query}: the reference answered nothing"
@@ -23976,6 +23994,28 @@ async fn native_promql_over_wide_labels_matches_reference() {
         .build()
         .await;
     assert_wide_label_queries_match_reference(standalone.fe_instance()).await;
+    // The region reads the labels after evaluation when it can drop series itself.
+    for (query, late) in [
+        ("wide_a > 20", true),
+        ("wide_a unless on(pod) wide_info", false),
+        ("wide_a", false),
+        ("wide_a and wide_b", false),
+        ("topk(3, wide_a)", false),
+    ] {
+        let mut ctx = QueryContext::with_db_name(Some("wide_narthex"));
+        ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+        let output = standalone
+            .fe_instance()
+            .do_query(
+                &format!("TQL ANALYZE (60, 600, '60s') {query}"),
+                Arc::new(ctx),
+            )
+            .await
+            .remove(0)
+            .unwrap();
+        let plan = native_output_text(output).await;
+        assert_eq!(plan.contains("labels=late"), late, "{query}: {plan}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

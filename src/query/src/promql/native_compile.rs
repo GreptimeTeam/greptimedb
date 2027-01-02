@@ -712,11 +712,9 @@ fn vector_matching(binary: &BinaryExpr, op: BinaryOp) -> Result<BinaryMatching> 
     })
 }
 
-/// The matching labels and cardinality of a binary operation between two vectors, or `None` when
-/// it has no kernel.
-pub(crate) fn vector_matching_labels(binary: &BinaryExpr) -> Option<(MatchingLabels, Cardinality)> {
-    let matching = vector_matching(binary, binary_op(&binary.op)?).ok()?;
-    Some((matching.labels, matching.cardinality))
+/// How a binary operation matches two vectors, or `None` when it has no kernel.
+pub(crate) fn native_vector_matching(binary: &BinaryExpr) -> Option<BinaryMatching> {
+    vector_matching(binary, binary_op(&binary.op)?).ok()
 }
 
 /// The set operator a PromQL token denotes, or `None` when it is not one.
