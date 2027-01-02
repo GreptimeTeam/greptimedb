@@ -233,13 +233,12 @@ impl ContextReq {
 
     /// Splits the requests of several documents into batches by option group and table,
     /// so that a table whose write fails does not fail the other tables, and merges the
-    /// rows of a batch, so a region receives them in one write that succeeds or fails as
-    /// a whole.
+    /// rows of a batch whose schemas are compatible into one insert request.
     ///
     /// `keeps_omission(table, column)` tells whether leaving out a column differs from
     /// writing null to it, as for an existing column with a default or `NOT NULL`. A
-    /// request joins the last batch of its table only when both leave out the same such
-    /// columns, otherwise it starts a new batch, so merging only fills nulls where a null
+    /// request joins the last batch of its table only when both have the same options and
+    /// leave out the same such columns, otherwise it starts a new batch, so merging only fills nulls where a null
     /// means the same as leaving the column out, and batches of one table keep the
     /// document order. Written in the returned order, they keep the rows a last-row table
     /// keeps.
@@ -253,8 +252,11 @@ impl ContextReq {
     ) -> (Vec<TableBatch>, Vec<Vec<usize>>) {
         let template = ctx.fork();
         let mut contexts: HashMap<ContextOpt, QueryContextRef> = HashMap::new();
-        let mut batches: Vec<(TableBatch, Vec<String>, Vec<RowInsertRequest>)> = Vec::new();
-        let mut last_batch: HashMap<(ContextOpt, String), usize> = HashMap::new();
+        let default_schema = template.current_schema();
+        let mut batches: Vec<(TableBatch, ContextOpt, Vec<String>, Vec<RowInsertRequest>)> =
+            Vec::new();
+        // The last batch of each target table, whatever its options.
+        let mut last_batch: HashMap<(String, String), usize> = HashMap::new();
         let mut doc_batches = Vec::with_capacity(docs.len());
         for doc in docs {
             let mut ids = Vec::new();
@@ -272,9 +274,10 @@ impl ContextReq {
                     .clone();
                 for req in reqs {
                     let sensitive = omission_sensitive_columns(&req, keeps_omission);
-                    let key = (opt.clone(), req.table_name.clone());
+                    let schema = opt.schema.clone().unwrap_or_else(|| default_schema.clone());
+                    let key = (schema, req.table_name.clone());
                     let id = match last_batch.get(&key) {
-                        Some(&id) if batches[id].1 == sensitive => id,
+                        Some(&id) if batches[id].1 == opt && batches[id].2 == sensitive => id,
                         _ => {
                             batches.push((
                                 TableBatch {
@@ -282,6 +285,7 @@ impl ContextReq {
                                     ctx: ctx.clone(),
                                     inserts: RowInsertRequests::default(),
                                 },
+                                opt.clone(),
                                 sensitive,
                                 Vec::new(),
                             ));
@@ -289,7 +293,7 @@ impl ContextReq {
                             batches.len() - 1
                         }
                     };
-                    batches[id].2.push(req);
+                    batches[id].3.push(req);
                     if ids.last() != Some(&id) {
                         ids.push(id);
                     }
@@ -299,7 +303,7 @@ impl ContextReq {
         }
         let batches = batches
             .into_iter()
-            .map(|(mut batch, _, reqs)| {
+            .map(|(mut batch, _, _, reqs)| {
                 batch.inserts.inserts = merge_table_inserts(reqs);
                 batch
             })

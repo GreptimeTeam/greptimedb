@@ -22307,6 +22307,62 @@ pub async fn test_elasticsearch_bulk_failures(store_type: StorageType) {
     )
     .await;
 
+    // A document with other options in between does not let a later one jump ahead.
+    let res = bulk(
+        "",
+        None,
+        r#"
+        {"index":{"_index":"es_bulk_order"}}
+        {"@timestamp":1704067202000,"msg":"a1"}
+        {"index":{"_index":"es_bulk_order"}}
+        {"@timestamp":1704067202000,"msg":"b","greptime_auto_create_table":"true"}
+        {"index":{"_index":"es_bulk_order"}}
+        {"@timestamp":1704067202000,"msg":"a2"}
+    "#,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(false), "{response}");
+    validate_data(
+        "test_elasticsearch_bulk_failures_order_options",
+        &client,
+        r#"select msg from es_bulk_order where "@timestamp" = 1704067202000;"#,
+        r#"[["a2"]]"#,
+    )
+    .await;
+
+    // Same-shaped documents around another batch get their own results: the first finds
+    // no table, the second creates it, the third writes to it.
+    let res = bulk(
+        "",
+        None,
+        r#"
+        {"create":{"_index":"es_bulk_split"}}
+        {"msg":"x","greptime_auto_create_table":"false"}
+        {"create":{"_index":"es_bulk_split"}}
+        {"msg":"y"}
+        {"create":{"_index":"es_bulk_split"}}
+        {"msg":"z","greptime_auto_create_table":"false"}
+    "#,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    let statuses: Vec<u64> = items(&response)
+        .iter()
+        .map(|(_, status, _)| *status)
+        .collect();
+    assert_eq!(statuses[1..], [201, 201], "{response}");
+    assert_ne!(statuses[0], 201, "{response}");
+    validate_data(
+        "test_elasticsearch_bulk_failures_split",
+        &client,
+        "select msg from es_bulk_split order by msg;",
+        r#"[["y"],["z"]]"#,
+    )
+    .await;
+
     // A request none of whose documents was written answers with the failure's status.
     let res = bulk(
         "",
