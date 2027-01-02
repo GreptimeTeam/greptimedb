@@ -25,6 +25,7 @@ use common_base::term_token::{
     extract_like_probes, extract_regex_probes, extract_term_probes, has_whole_edge_tokens,
     is_token_before_cjk_bigrams, tokenize,
 };
+use common_base::tokenizer::{Tokenizer, tokenizer as registered_tokenizer};
 use common_telemetry::{tracing, warn};
 use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::{FulltextBackend, FulltextOptions};
@@ -32,7 +33,7 @@ use index::bloom_filter::applier::{BloomFilterApplier, InListPredicate};
 use index::bloom_filter::reader::{BloomFilterReadMetrics, BloomFilterReaderImpl};
 use index::fulltext_index::Config;
 use index::fulltext_index::error::{Error as IndexError, Result as IndexResult};
-use index::fulltext_index::native::{NativeIndexReader, is_indexed_term};
+use index::fulltext_index::native::{NativeIndexReader, PhraseRows, is_indexed_term};
 use index::target::IndexTarget;
 use object_store::ObjectStore;
 use puffin::puffin_manager::cache::PuffinMetadataCacheRef;
@@ -56,10 +57,12 @@ use crate::error::{
 use crate::metrics::INDEX_APPLY_ELAPSED;
 use crate::sst::file::{FileMeta, IndexType, RegionIndexId};
 use crate::sst::index::column::fulltext_target_options;
-use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, OrBranchLeaf};
+use crate::sst::index::fulltext_index::applier::builder::{
+    FulltextRequest, OrBranchLeaf, TokenPhrase,
+};
 use crate::sst::index::fulltext_index::{
     FULLTEXT_NATIVE_VERSION, INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_BLOOM_V2,
-    INDEX_BLOB_TYPE_NATIVE,
+    INDEX_BLOB_TYPE_NATIVE, native_tokenizer_blob_type,
 };
 use crate::sst::index::puffin_manager::{
     PuffinManagerFactory, SstPuffinBlob, SstPuffinManager, SstPuffinReader,
@@ -332,15 +335,27 @@ impl FulltextIndexApplier {
                 && request.likes.is_empty()
                 && request.regexes.is_empty()
                 && request.or_groups.is_empty()
+                && request.phrases.is_empty()
             {
                 continue;
             }
 
-            let native = self
-                .expected_options
-                .get(target)
-                .is_some_and(|options| options.backend == FulltextBackend::Tantivy);
-            applied |= if native {
+            let options = self.expected_options.get(target);
+            let native = options.is_some_and(|options| options.backend == FulltextBackend::Tantivy);
+            let tokenizer = options.and_then(|options| options.tokenizer.as_deref());
+            applied |= if let Some(tokenizer) = tokenizer {
+                self.apply_tokenizer_one_column(
+                    file_id,
+                    file_size_hint,
+                    file_rows,
+                    target,
+                    tokenizer,
+                    &request.phrases,
+                    &mut output,
+                    metrics.as_deref_mut(),
+                )
+                .await?
+            } else if native {
                 self.apply_native_one_column(
                     file_id,
                     file_size_hint,
@@ -464,7 +479,13 @@ impl FulltextIndexApplier {
         // Files written before the native index, or whose data did not fit it,
         // have no such blob; they are scanned without pruning.
         let Some(source) = self
-            .native_source(file_id, file_size_hint, target, metrics)
+            .native_source_of(
+                INDEX_BLOB_TYPE_NATIVE,
+                file_id,
+                file_size_hint,
+                target,
+                metrics,
+            )
             .await?
         else {
             return Ok(false);
@@ -485,27 +506,129 @@ impl FulltextIndexApplier {
         Ok(true)
     }
 
+    /// Narrows `output` by the target's postings of `tokenizer`, to rows that
+    /// may hold a phrase of every disjunction. A phrase the postings can't
+    /// check by position prunes to the rows with all its tokens, and a
+    /// disjunction with a phrase they can't look up is left out. Returns
+    /// `false` without pruning when the tokenizer is not registered, the SST
+    /// has no blob of it for the target, or no disjunction is left.
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_tokenizer_one_column(
+        &self,
+        file_id: RegionIndexId,
+        file_size_hint: Option<u64>,
+        file_rows: usize,
+        target: &IndexTarget,
+        tokenizer: &str,
+        phrases: &[Vec<TokenPhrase>],
+        output: &mut [(usize, Vec<Range<usize>>)],
+        metrics: Option<&mut FulltextIndexApplyMetrics>,
+    ) -> Result<bool> {
+        if phrases.is_empty() {
+            return Ok(false);
+        }
+        let Some(tokens_of) = registered_tokenizer(tokenizer) else {
+            return Ok(false);
+        };
+        let Some(source) = self
+            .native_source_of(
+                &native_tokenizer_blob_type(tokenizer),
+                file_id,
+                file_size_hint,
+                target,
+                metrics,
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        let rows = Self::tokenizer_phrase_rows(&source, file_rows, &*tokens_of, phrases).await;
+        let rows = match rows {
+            Ok(Some(rows)) => rows,
+            Ok(None) => return Ok(false),
+            Err(err) if is_invalid_native_index(&err) => {
+                warn!(err; "Ignore the invalid fulltext index of tokenizer '{tokenizer}' of {target:?} in {file_id}");
+                return Ok(false);
+            }
+            Err(err) => return Err(err).context(ApplyFulltextIndexSnafu),
+        };
+        intersect_rows(&rows, output);
+        Ok(true)
+    }
+
+    /// Returns the rows holding a phrase of every disjunction of `phrases`,
+    /// or `None` if none of them can be decided. A disjunction with a phrase
+    /// the postings can't decide is left out, since rows outside a decided
+    /// disjunction can't match.
+    async fn tokenizer_phrase_rows(
+        source: &impl RangeReader,
+        file_rows: usize,
+        tokenizer: &dyn Tokenizer,
+        phrases: &[Vec<TokenPhrase>],
+    ) -> IndexResult<Option<RoaringBitmap>> {
+        let reader = NativeIndexReader::open(source, file_rows).await?;
+        let mut rows: Option<RoaringBitmap> = None;
+        'disjunctions: for disjunction in phrases {
+            let mut found = RoaringBitmap::new();
+            for phrase in disjunction {
+                let tokens = tokenizer.tokens(&phrase.phrase);
+                let terms: Vec<&str> = tokens.iter().map(AsRef::as_ref).collect();
+                // The phrase function is still evaluated on the selected
+                // rows, so a superset only prunes less.
+                let Some(phrase_rows) = reader.token_phrase(&terms, phrase.slop).await? else {
+                    continue 'disjunctions;
+                };
+                found |= phrase_rows.into_rows();
+            }
+            let found = match rows.take() {
+                Some(rows) => rows & found,
+                None => found,
+            };
+            let empty = found.is_empty();
+            rows = Some(found);
+            if empty {
+                break;
+            }
+        }
+        Ok(rows)
+    }
+
     /// Returns the rows of the file whose lowered text holds a term of every
     /// clause and no negative term. Each term is a lowercase native token or
     /// a phrase. Returns `None` when the file's postings can't prove
-    /// them, including a phrase in a file without positions.
+    /// them, including a phrase in a file without positions. With a
+    /// `tokenizer`, each term is a phrase of a phrase function, decided by the
+    /// postings of that tokenizer.
+    #[allow(clippy::too_many_arguments)]
     pub async fn exact_term_rows(
         &self,
         file_id: RegionIndexId,
         file_size_hint: Option<u64>,
         file_rows: usize,
         column_id: ColumnId,
+        tokenizer: Option<&str>,
         clauses: &[Vec<String>],
         negatives: &[String],
     ) -> Result<Option<RoaringBitmap>> {
         let target = IndexTarget::ColumnId(column_id);
+        let (blob_type, tokens_of) = match tokenizer {
+            Some(name) => {
+                let Some(tokens_of) = registered_tokenizer(name) else {
+                    return Ok(None);
+                };
+                (native_tokenizer_blob_type(name), Some(tokens_of))
+            }
+            None => (INDEX_BLOB_TYPE_NATIVE.to_string(), None),
+        };
         let Some(source) = self
-            .native_source(file_id, file_size_hint, &target, None)
+            .native_source_of(&blob_type, file_id, file_size_hint, &target, None)
             .await?
         else {
             return Ok(None);
         };
-        match Self::native_term_rows(&source, file_rows, clauses, negatives).await {
+        match Self::native_term_rows(&source, file_rows, tokens_of.as_deref(), clauses, negatives)
+            .await
+        {
             Ok(rows) => Ok(rows),
             Err(err) if is_invalid_native_index(&err) => {
                 warn!(err; "Ignore the invalid native fulltext index of {target:?} in {file_id}");
@@ -518,10 +641,15 @@ impl FulltextIndexApplier {
     async fn native_term_rows(
         source: &impl RangeReader,
         file_rows: usize,
+        tokenizer: Option<&dyn Tokenizer>,
         clauses: &[Vec<String>],
         negatives: &[String],
     ) -> IndexResult<Option<RoaringBitmap>> {
         let reader = NativeIndexReader::open(source, file_rows).await?;
+        let term_rows = async |term: &str| match tokenizer {
+            Some(tokenizer) => Self::exact_phrase_rows(&reader, tokenizer, term).await,
+            None => Self::term_rows(&reader, term).await,
+        };
         // A case-sensitive file holds the original tokens; `lower(column)`
         // would need every case variant of each term.
         if reader.case_sensitive() {
@@ -529,11 +657,12 @@ impl FulltextIndexApplier {
         }
         // An unindexed term may be in rows its lookup misses. `phrase` checks
         // the words of a phrase.
-        if clauses
-            .iter()
-            .flatten()
-            .chain(negatives)
-            .any(|term| is_native_token(term) && !is_indexed_term(term))
+        if tokenizer.is_none()
+            && clauses
+                .iter()
+                .flatten()
+                .chain(negatives)
+                .any(|term| is_native_token(term) && !is_indexed_term(term))
         {
             return Ok(None);
         }
@@ -541,7 +670,7 @@ impl FulltextIndexApplier {
         for clause in clauses {
             let mut hits = RoaringBitmap::new();
             for term in clause {
-                let Some(term_rows) = Self::term_rows(&reader, term).await? else {
+                let Some(term_rows) = term_rows(term).await? else {
                     return Ok(None);
                 };
                 hits |= term_rows;
@@ -560,7 +689,7 @@ impl FulltextIndexApplier {
             return Ok(None);
         };
         for term in negatives {
-            let Some(term_rows) = Self::term_rows(&reader, term).await? else {
+            let Some(term_rows) = term_rows(term).await? else {
                 return Ok(None);
             };
             rows -= term_rows;
@@ -584,15 +713,32 @@ impl FulltextIndexApplier {
         }
     }
 
-    /// Opens the target's native blob, through the page cache when one is set.
-    async fn native_source(
+    /// Returns exactly the rows holding the tokens of `phrase`, or `None` if
+    /// the postings only bound them.
+    async fn exact_phrase_rows<R: RangeReader>(
+        reader: &NativeIndexReader<'_, R>,
+        tokenizer: &dyn Tokenizer,
+        phrase: &str,
+    ) -> IndexResult<Option<RoaringBitmap>> {
+        let tokens = tokenizer.tokens(phrase);
+        let terms: Vec<&str> = tokens.iter().map(AsRef::as_ref).collect();
+        Ok(match reader.token_phrase(&terms, 0).await? {
+            Some(PhraseRows::Exact(rows)) => Some(rows),
+            Some(PhraseRows::Superset(_)) | None => None,
+        })
+    }
+
+    /// Opens the target's blob of `blob_type`, through the page cache when one
+    /// is set.
+    async fn native_source_of(
         &self,
+        blob_type: &str,
         file_id: RegionIndexId,
         file_size_hint: Option<u64>,
         target: &IndexTarget,
         metrics: Option<&mut FulltextIndexApplyMetrics>,
     ) -> Result<Option<NativeSource<impl RangeReader + use<>>>> {
-        let blob_key = format!("{INDEX_BLOB_TYPE_NATIVE}-{}", target.encode());
+        let blob_key = format!("{blob_type}-{}", target.encode());
         let Some((_, file_key, blob)) = self
             .index_source
             .blob(file_id, &[blob_key], file_size_hint, metrics)
@@ -1080,6 +1226,7 @@ pub(crate) fn is_native_token(term: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use api::v1::SemanticType;
+    use common_base::tokenizer::testing::LowercaseAlnum;
     use common_function::scalars::matches_term::MatchesTermFinder;
     use datatypes::arrow::array::{Scalar, StringArray};
     use datatypes::arrow::compute::kernels::comparison::like;
@@ -1175,7 +1322,7 @@ mod tests {
                 .map(|clause| clause.iter().map(|term| term.to_string()).collect())
                 .collect();
             let negatives: Vec<String> = negatives.iter().map(|term| term.to_string()).collect();
-            FulltextIndexApplier::native_term_rows(blob, rows.len(), &clauses, &negatives)
+            FulltextIndexApplier::native_term_rows(blob, rows.len(), None, &clauses, &negatives)
                 .await
                 .unwrap()
                 .map(|rows| rows.iter().collect::<Vec<_>>())
@@ -1232,6 +1379,7 @@ mod tests {
             FulltextIndexApplier::native_term_rows(
                 &sensitive,
                 rows.len(),
+                None,
                 &[vec!["error".to_string()]],
                 &[]
             )
@@ -1265,10 +1413,16 @@ mod tests {
             writer.finish().unwrap()
         };
         let term_rows = async |blob: &Vec<u8>, term: &str| {
-            FulltextIndexApplier::native_term_rows(blob, rows.len(), &[vec![term.to_string()]], &[])
-                .await
-                .unwrap()
-                .map(|rows| rows.iter().collect::<Vec<_>>())
+            FulltextIndexApplier::native_term_rows(
+                blob,
+                rows.len(),
+                None,
+                &[vec![term.to_string()]],
+                &[],
+            )
+            .await
+            .unwrap()
+            .map(|rows| rows.iter().collect::<Vec<_>>())
         };
         let matching = |term: &str| {
             let finder = MatchesTermFinder::new(term);
@@ -2368,5 +2522,37 @@ mod tests {
         RegionMetadataBuilder::from_existing(metadata)
             .build()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_tokenizer_term_rows_only_prove_exact_phrases() {
+        let phrase_rows = async |texts: &[String], phrase: &str| {
+            let mut writer =
+                NativeIndexWriter::with_tokenizer(Arc::new(LowercaseAlnum), MAX_TERM_BUDGET);
+            for text in texts {
+                writer.push(text).unwrap();
+            }
+            let blob = writer.finish().unwrap();
+            FulltextIndexApplier::native_term_rows(
+                &blob,
+                texts.len(),
+                Some(&LowercaseAlnum),
+                &[vec![phrase.to_string()]],
+                &[],
+            )
+            .await
+            .unwrap()
+            .map(|rows| rows.iter().collect::<Vec<_>>())
+        };
+        let mut texts = vec![
+            "Connection, RESET!".to_string(),
+            "reset connection".to_string(),
+        ];
+        assert_eq!(phrase_rows(&texts, "connection reset").await, Some(vec![0]));
+        // Past the position walk budget the postings only bound the rows,
+        // which must not be counted as matches.
+        texts.extend((0..300).map(|i| format!("connection x{i}")));
+        texts.extend((0..300).map(|i| format!("reset y{i}")));
+        assert_eq!(phrase_rows(&texts, "connection reset").await, None);
     }
 }

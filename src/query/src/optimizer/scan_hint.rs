@@ -128,8 +128,11 @@ fn term_filter(input: &LogicalPlan) -> Option<TermFilter<'_>> {
     let LogicalPlan::TableScan(scan) = input else {
         return None;
     };
-    let is_term =
-        |expr: &Expr| matches!(expr, Expr::ScalarFunction(f) if f.name() == "matches_term");
+    let is_term = |expr: &Expr| {
+        matches!(expr, Expr::ScalarFunction(f)
+            if f.name() == "matches_term"
+                || common_base::tokenizer::phrase_function_tokenizer(f.name()).is_some())
+    };
     let column_names = |expr: &Expr| -> Result<HashSet<String>> {
         let mut columns = HashSet::default();
         utils::expr_to_columns(expr, &mut columns)?;
@@ -413,8 +416,8 @@ impl ScanHintRule {
             .downcast_ref::<DummyTableProvider>()
     }
 
-    /// Whether one of `columns` has native postings of lowered terms, the only
-    /// postings that select rows.
+    /// Whether one of `columns` has native postings, the only postings that
+    /// select rows.
     fn has_native_postings(metadata: &RegionMetadata, columns: &HashSet<String>) -> bool {
         columns.iter().any(|name| {
             metadata

@@ -191,6 +191,10 @@ pub struct PartialStatAggrRule {
     classify_aggr: fn(&AggregateUDF) -> Option<StatAggrKind>,
 }
 
+fn is_phrase_function(name: &str) -> bool {
+    common_base::tokenizer::phrase_function_tokenizer(name).is_some()
+}
+
 impl PartialStatAggrRule {
     /// Creates a rule using the engine's classifier for builtin `COUNT`, `MIN`,
     /// `MAX`, and their distributed state wrappers.
@@ -296,7 +300,10 @@ impl PartialStatAggrRule {
                     datafusion_expr::utils::split_binary(expr, Operator::Or)
                         .into_iter()
                         .map(|expr| match expr {
-                            Expr::ScalarFunction(func) if func.name() == "matches_term" => {
+                            Expr::ScalarFunction(func)
+                                if func.name() == "matches_term"
+                                    || is_phrase_function(func.name()) =>
+                            {
                                 Some(func)
                             }
                             _ => None,
@@ -313,13 +320,17 @@ impl PartialStatAggrRule {
     }
 
     /// Whether the physical `predicate` is the logical `func`, which must be
-    /// `matches_term(lower(column), literal)` on a scan column.
+    /// `matches_term(lower(column), literal)` or a registered phrase function
+    /// `f(column, literal)` on a scan column.
     fn is_term_leaf(
         schema: &SchemaRef,
         chain: &[&dyn ExecutionPlan],
         func: &datafusion_expr::expr::ScalarFunction,
         predicate: &Arc<dyn PhysicalExpr>,
     ) -> bool {
+        if is_phrase_function(func.name()) {
+            return Self::is_phrase_leaf(schema, chain, func, predicate);
+        }
         let [Expr::ScalarFunction(lower), Expr::Literal(term, _)] = func.args.as_slice() else {
             return false;
         };
@@ -356,6 +367,36 @@ impl PartialStatAggrRule {
             && literal
                 .downcast_ref::<Literal>()
                 .is_some_and(|literal| !literal.value().is_null() && literal.value() == term)
+    }
+
+    /// Whether the physical `predicate` is `func`, a phrase function call
+    /// `f(column, literal)` on a scan column.
+    fn is_phrase_leaf(
+        schema: &SchemaRef,
+        chain: &[&dyn ExecutionPlan],
+        func: &datafusion_expr::expr::ScalarFunction,
+        predicate: &Arc<dyn PhysicalExpr>,
+    ) -> bool {
+        let [Expr::Column(column), Expr::Literal(phrase, _)] = func.args.as_slice() else {
+            return false;
+        };
+        let Some(physical) = predicate.downcast_ref::<ScalarFunctionExpr>() else {
+            return false;
+        };
+        let [field, literal] = physical.args() else {
+            return false;
+        };
+        let field = Self::source_expr(field, chain, 0)
+            .filter(|(_, level)| *level == chain.len())
+            .and_then(|(field, _)| field.downcast_ref::<Column>());
+        physical.fun() == func.func.as_ref()
+            && field.is_some_and(|field| {
+                field.name() == column.name
+                    && schema.index_of(&column.name).ok() == Some(field.index())
+            })
+            && literal
+                .downcast_ref::<Literal>()
+                .is_some_and(|literal| !literal.value().is_null() && literal.value() == phrase)
     }
 
     /// Follows `expr`, evaluated on the output of `chain[level]`, down the

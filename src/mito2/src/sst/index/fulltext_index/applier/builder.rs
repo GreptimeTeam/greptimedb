@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 
 use common_base::term_token::{extract_like_probes, extract_regex_probes};
+use common_query::token_phrase::phrase_slop;
 use common_telemetry::warn;
 use datafusion_common::ScalarValue;
 use datafusion_expr::expr::{Like, ScalarFunction};
@@ -45,6 +46,20 @@ pub struct FulltextRequest {
     /// every leaf probe of it must be present. Groups are conjoined with each other
     /// and with `terms`/`likes`.
     pub or_groups: Vec<Vec<OrBranch>>,
+    /// Conjuncts `phrase_function(column, phrase[, slop])`, or disjunctions
+    /// of them, of a registered phrase function whose tokenizer indexes the
+    /// column, decided from the column's postings of that tokenizer. Each
+    /// inner `Vec` holds the phrases of one disjunction.
+    pub phrases: Vec<Vec<TokenPhrase>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TokenPhrase {
+    /// Keeps cached results of one tokenizer from answering calls of another
+    /// after the column's tokenizer changes.
+    pub tokenizer: String,
+    pub phrase: String,
+    pub slop: u32,
 }
 
 /// A term to be matched in fulltext index.
@@ -214,6 +229,10 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         metadata: &RegionMetadata,
         requests: &mut BTreeMap<IndexTarget, FulltextRequest>,
     ) -> Result<()> {
+        if let Some((target, phrases)) = Self::phrase_disjunction(metadata, expr)? {
+            requests.entry(target).or_default().phrases.push(phrases);
+            return Ok(());
+        }
         let mut branches = Vec::new();
         if !Self::flatten_or_branches(metadata, expr, &mut branches)? {
             return Ok(());
@@ -234,6 +253,29 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             .or_groups
             .push(branches.into_iter().map(|(_, branch)| branch).collect());
         Ok(())
+    }
+
+    /// Returns the phrases of an `OR` chain whose operands are all phrase
+    /// function calls on one target (see [`Self::expr_to_phrase`]).
+    fn phrase_disjunction(
+        metadata: &RegionMetadata,
+        expr: &Expr,
+    ) -> Result<Option<(IndexTarget, Vec<TokenPhrase>)>> {
+        let mut target = None;
+        let mut phrases = Vec::new();
+        for operand in datafusion_expr::utils::split_binary(expr, Operator::Or) {
+            let Expr::ScalarFunction(func) = operand else {
+                return Ok(None);
+            };
+            let Some((operand_target, phrase)) = Self::expr_to_phrase(metadata, func)? else {
+                return Ok(None);
+            };
+            if *target.get_or_insert_with(|| operand_target.clone()) != operand_target {
+                return Ok(None);
+            }
+            phrases.push(phrase);
+        }
+        Ok(target.map(|target| (target, phrases)))
     }
 
     /// Collects the branches of an `OR` chain in order.
@@ -337,6 +379,12 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             Expr::ScalarFunction(func) => {
                 if let Some((target, term)) = Self::expr_to_term(metadata, func)? {
                     requests.entry(target).or_default().terms.push(term);
+                } else if let Some((target, phrase)) = Self::expr_to_phrase(metadata, func)? {
+                    requests
+                        .entry(target)
+                        .or_default()
+                        .phrases
+                        .push(vec![phrase]);
                 }
             }
             _ => {}
@@ -380,6 +428,48 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
                 term: term.clone(),
             },
         )))
+    }
+
+    fn expr_to_phrase(
+        metadata: &RegionMetadata,
+        f: &ScalarFunction,
+    ) -> Result<Option<(IndexTarget, TokenPhrase)>> {
+        let (column, phrase, slop) = match f.args.as_slice() {
+            [column, Expr::Literal(phrase, _)] => (column, phrase, 0),
+            [column, Expr::Literal(phrase, _), Expr::Literal(slop, _)] => {
+                // A NULL or invalid slop is left to the function.
+                let Ok(Some(slop)) = phrase_slop(slop) else {
+                    return Ok(None);
+                };
+                (column, phrase, slop)
+            }
+            _ => return Ok(None),
+        };
+        let Some(tokenizer) = common_base::tokenizer::phrase_function_tokenizer(f.name()) else {
+            return Ok(None);
+        };
+        let (ScalarValue::Utf8(Some(phrase))
+        | ScalarValue::LargeUtf8(Some(phrase))
+        | ScalarValue::Utf8View(Some(phrase))) = phrase
+        else {
+            return Ok(None);
+        };
+        let Some(target) = Self::index_target_from_expr(metadata, column)? else {
+            return Ok(None);
+        };
+        let indexed = fulltext_target_options(metadata, &target)?.is_some_and(|options| {
+            options.enable && options.tokenizer.as_deref() == Some(tokenizer.as_str())
+        });
+        Ok(indexed.then(|| {
+            (
+                target,
+                TokenPhrase {
+                    tokenizer,
+                    phrase: phrase.clone(),
+                    slop,
+                },
+            )
+        }))
     }
 
     fn expr_to_like(
@@ -616,6 +706,44 @@ mod tests {
                 assert!(requests.is_empty(), "{expr}");
             }
         }
+    }
+
+    #[test]
+    fn test_phrase_requests_differ_by_tokenizer() {
+        use common_base::tokenizer::register_tokenizer;
+        use common_base::tokenizer::testing::LowercaseAlnum;
+        use common_function::function_registry::FUNCTION_REGISTRY;
+        use common_function::scalars::token_phrase::register_phrase_function;
+
+        // Names of equal length, so the memory estimate in the result cache key
+        // cannot tell the requests apart.
+        let requests = ["builder_tk_a", "builder_tk_b"].map(|tokenizer| {
+            assert!(register_tokenizer(tokenizer, Arc::new(LowercaseAlnum)));
+            let function = format!("{tokenizer}_phrase");
+            assert!(register_phrase_function(&function, tokenizer));
+            let mut metadata = mock_metadata_without_fulltext();
+            metadata.column_metadatas[0]
+                .column_schema
+                .set_fulltext_options(&FulltextOptions {
+                    enable: true,
+                    backend: FulltextBackend::Tantivy,
+                    tokenizer: Some(tokenizer.to_string()),
+                    ..Default::default()
+                })
+                .unwrap();
+            let metadata = RegionMetadataBuilder::from_existing(metadata)
+                .build()
+                .unwrap();
+            let udf = FUNCTION_REGISTRY
+                .get_function(&function)
+                .unwrap()
+                .provide(Default::default());
+            let expr = Arc::new(udf).call(vec![datafusion_expr::col("text"), "conn".lit()]);
+            let mut requests = BTreeMap::new();
+            FulltextIndexApplierBuilder::extract_requests(&expr, &metadata, &mut requests);
+            requests.remove(&IndexTarget::ColumnId(1)).unwrap()
+        });
+        assert_ne!(requests[0], requests[1]);
     }
 
     fn json_expr(path: &str, ty: Option<ScalarValue>) -> Expr {

@@ -55,14 +55,19 @@ impl TermSelectionRule {
                 let Expr::ScalarFunction(func) = expr else {
                     continue;
                 };
-                if func.name() != "matches_term" {
-                    continue;
-                }
-                let Some(Expr::ScalarFunction(lower)) = func.args.first() else {
-                    return None;
-                };
-                let [Expr::Column(column)] = lower.args.as_slice() else {
-                    return None;
+                let phrase =
+                    common_base::tokenizer::phrase_function_tokenizer(func.name()).is_some();
+                let column = match (func.name(), func.args.first()) {
+                    (_, Some(Expr::Column(column))) if phrase => column,
+                    ("matches_term", Some(Expr::ScalarFunction(lower))) => {
+                        let [Expr::Column(column)] = lower.args.as_slice() else {
+                            return None;
+                        };
+                        column
+                    }
+                    ("matches_term", _) => return None,
+                    _ if phrase => return None,
+                    _ => continue,
                 };
                 if name.get_or_insert_with(|| column.name.clone()) != &column.name {
                     return None;
