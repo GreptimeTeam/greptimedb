@@ -431,6 +431,10 @@ pub(crate) fn build_reader_filter_plan(
                 }
                 continue;
             }
+            if !is_bound && !filter_ctx.bind_file_column(read_format) {
+                remaining_simple_filters.push(filter_ctx);
+                continue;
+            }
 
             // `Matched` and `Pruned` come from expected-metadata compatibility
             // and must stay in the main filter list so later phases keep that

@@ -426,6 +426,24 @@ impl FlatReadFormat {
         }
     }
 
+    /// Returns the name of the file column that holds `column_id`. A rewritten flat
+    /// SST keeps the names of its input batches, which can differ from the names
+    /// in its metadata after a column rename.
+    pub(crate) fn file_column_name(&self, column_id: ColumnId) -> Option<&str> {
+        match &self.parquet_adapter {
+            ParquetAdapter::Flat(p) => p
+                .column_id_to_sst_index
+                .get(&column_id)
+                .and_then(|index| p.arrow_schema.fields().get(*index))
+                .map(|field| field.name().as_str()),
+            ParquetAdapter::PrimaryKeyToFlat(p) => p
+                .format
+                .metadata()
+                .column_by_id(column_id)
+                .map(|column| column.column_schema.name.as_str()),
+        }
+    }
+
     /// Gets the metadata of the SST.
     pub(crate) fn metadata(&self) -> &RegionMetadataRef {
         match &self.parquet_adapter {

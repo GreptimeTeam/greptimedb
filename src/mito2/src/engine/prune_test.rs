@@ -476,20 +476,31 @@ async fn test_scan_filter_field_after_delete_with_format(flat_format: bool) {
     );
 }
 
-/// Renames fields through `SyncColumns` after a flush. The SST keeps the old
-/// names, so the prefilter must read each filter's column by id.
+/// Renames fields through `SyncColumns` after a flush, compacts, then restores
+/// the names. Each SST keeps the old names of its columns: a flushed SST in its
+/// metadata, a compacted flat SST in its file schema. The prefilter must read
+/// each filter's column by id.
 #[rstest::rstest]
-#[case::swap_names(true)]
-#[case::new_name(false)]
+#[case::swap_names(true, true)]
+#[case::new_name(false, true)]
+#[case::swap_names_legacy(true, false)]
+#[case::new_name_legacy(false, false)]
 #[tokio::test]
-async fn test_prefilter_reads_renamed_fields_by_id(#[case] swap: bool) {
+async fn test_prefilter_reads_renamed_fields_by_id(#[case] swap: bool, #[case] flat_format: bool) {
+    use api::v1::helper::row;
+    use api::v1::region::{StrictWindow, compact_request};
     use api::v1::value::ValueData;
     use datatypes::arrow::array::{Array, Int64Array};
     use datatypes::prelude::ConcreteDataType;
-    use store_api::region_request::{AlterKind, RegionAlterRequest};
+    use store_api::region_request::{AlterKind, RegionAlterRequest, RegionCompactRequest};
 
     let mut env = TestEnv::new().await;
-    let engine = env.create_engine(MitoConfig::default()).await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: flat_format,
+            ..Default::default()
+        })
+        .await;
     let region_id = RegionId::new(1, 1);
     let request = CreateRequestBuilder::new()
         .field_num(2)
@@ -501,81 +512,99 @@ async fn test_prefilter_reads_renamed_fields_by_id(#[case] swap: bool) {
         .handle_request(region_id, RegionRequest::Create(request))
         .await
         .unwrap();
-    // Even rows hold (11, 22), odd rows (33, 44).
     let rows = (0..12)
-        .map(|i| api::v1::Row {
-            values: vec![
-                api::v1::Value {
-                    value_data: Some(ValueData::StringValue("t".to_string())),
-                },
-                api::v1::Value {
-                    value_data: Some(ValueData::I64Value(if i % 2 == 0 { 11 } else { 33 })),
-                },
-                api::v1::Value {
-                    value_data: Some(ValueData::I64Value(if i % 2 == 0 { 22 } else { 44 })),
-                },
-                api::v1::Value {
-                    value_data: Some(ValueData::TimestampMillisecondValue(i * 1000)),
-                },
-            ],
+        .map(|i| {
+            row(vec![
+                ValueData::StringValue("t".to_string()),
+                ValueData::I64Value(if i % 2 == 0 { 11 } else { 33 }),
+                ValueData::I64Value(if i % 2 == 0 { 22 } else { 44 }),
+                ValueData::TimestampMillisecondValue(i * 1000),
+            ])
         })
         .collect();
     put_rows(&engine, region_id, Rows { schema, rows }).await;
     flush_region(&engine, region_id, None).await;
 
-    let metadata = engine.get_region(region_id).unwrap().metadata();
-    let mut columns = metadata.column_metadatas.clone();
+    let original = engine
+        .get_region(region_id)
+        .unwrap()
+        .metadata()
+        .column_metadatas
+        .clone();
     let [first, second] = [1, 2].map(|id| {
-        columns
+        original
             .iter()
             .position(|column| column.column_id == id)
             .unwrap()
     });
+    let original_name = original[first].column_schema.name.clone();
+    let mut renamed = original.clone();
     // Column 1 (11/33) gets a name the SST stores for column 2, or a new one.
     let name = if swap {
-        let name = columns[second].column_schema.name.clone();
-        columns[second].column_schema.name = columns[first].column_schema.name.clone();
-        name
+        renamed[second].column_schema.name = original_name.clone();
+        original[second].column_schema.name.clone()
     } else {
         "renamed".to_string()
     };
-    columns[first].column_schema.name = name.clone();
-    engine
-        .handle_request(
+    renamed[first].column_schema.name = name.clone();
+
+    let engine = &engine;
+    let sync_columns = |column_metadatas| {
+        engine.handle_request(
             region_id,
             RegionRequest::Alter(RegionAlterRequest {
                 kind: AlterKind::SyncColumns {
-                    column_metadatas: columns,
+                    column_metadatas,
                     primary_key: vec![],
                 },
             }),
         )
-        .await
-        .unwrap();
+    };
+    let scan_eq_11 = |name: String| async move {
+        let stream = engine
+            .scan_to_stream(
+                region_id,
+                ScanRequest {
+                    projection: Some(vec![first, second]),
+                    filters: vec![col(name.as_str()).eq(lit(11_i64))],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        let mut rows = Vec::new();
+        for batch in batches.iter() {
+            let [first, second] = [0, 1].map(|index| {
+                batch
+                    .column(index)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .clone()
+            });
+            rows.extend((0..first.len()).map(|row| (first.value(row), second.value(row))));
+        }
+        rows
+    };
 
-    let stream = engine
-        .scan_to_stream(
+    sync_columns(renamed).await.unwrap();
+    assert_eq!(scan_eq_11(name.clone()).await, vec![(11, 22); 6]);
+
+    engine
+        .handle_request(
             region_id,
-            ScanRequest {
-                projection: Some(vec![first, second]),
-                filters: vec![col(name.as_str()).eq(lit(11_i64))],
+            RegionRequest::Compact(RegionCompactRequest {
+                options: compact_request::Options::StrictWindow(StrictWindow { window_seconds: 6 }),
                 ..Default::default()
-            },
+            }),
         )
         .await
         .unwrap();
-    let batches = RecordBatches::try_collect(stream).await.unwrap();
-    let mut rows = Vec::new();
-    for batch in batches.iter() {
-        let [first, second] = [0, 1].map(|index| {
-            batch
-                .column(index)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .clone()
-        });
-        rows.extend((0..first.len()).map(|row| (first.value(row), second.value(row))));
-    }
-    assert_eq!(rows, vec![(11, 22); 6]);
+    let region = engine.get_region(region_id).unwrap();
+    assert_eq!(2, region.region_ctx.manifest().await.files.len());
+    assert_eq!(scan_eq_11(name).await, vec![(11, 22); 6]);
+
+    sync_columns(original).await.unwrap();
+    assert_eq!(scan_eq_11(original_name).await, vec![(11, 22); 6]);
 }
