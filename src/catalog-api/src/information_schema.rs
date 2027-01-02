@@ -160,6 +160,10 @@ pub mod columns {
 }
 
 /// Column names of `information_schema.flow_statistics`.
+///
+/// The first six columns keep their original order and meaning. The columns
+/// appended after them are runtime execution diagnostics read from the
+/// per-flow execution summary reported by flownodes.
 pub mod flow_statistics {
     pub const FLOW_ID: &str = "flow_id";
     pub const FLOW_NAME: &str = "flow_name";
@@ -167,6 +171,23 @@ pub mod flow_statistics {
     pub const LAST_EXECUTION_TIME: &str = "last_execution_time";
     pub const UPTIME_SECONDS: &str = "uptime_seconds";
     pub const STATE_SIZE: &str = "state_size";
+    pub const STATUS: &str = "status";
+    pub const TRIGGER_TYPE: &str = "trigger_type";
+    pub const LAST_SCHEDULED_TIME: &str = "last_scheduled_time";
+    pub const LAST_START_TIME: &str = "last_start_time";
+    pub const LAST_FINISH_TIME: &str = "last_finish_time";
+    pub const LAST_SUCCESS_TIME: &str = "last_success_time";
+    pub const LAST_ERROR_TIME: &str = "last_error_time";
+    pub const LAST_DURATION_MS: &str = "last_duration_ms";
+    pub const LAST_AFFECTED_ROWS: &str = "last_affected_rows";
+    pub const LAST_ERROR_CODE: &str = "last_error_code";
+    pub const LAST_ERROR_STAGE: &str = "last_error_stage";
+    pub const LAST_ERROR_MESSAGE: &str = "last_error_message";
+    pub const EXECUTION_COUNT: &str = "execution_count";
+    pub const SUCCESS_COUNT: &str = "success_count";
+    pub const FAILURE_COUNT: &str = "failure_count";
+    pub const SKIPPED_COUNT: &str = "skipped_count";
+    pub const FALLBACK_COUNT: &str = "fallback_count";
 }
 
 /// Column names of `information_schema.flows`.

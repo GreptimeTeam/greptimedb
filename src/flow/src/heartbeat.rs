@@ -24,7 +24,7 @@ use common_meta::heartbeat::handler::{
 };
 use common_meta::heartbeat::mailbox::{HeartbeatMailbox, MailboxRef, OutgoingMessage};
 use common_meta::heartbeat::utils::outgoing_message_to_mailbox_message;
-use common_meta::key::flow::flow_state::FlowStat;
+use common_meta::key::flow::flow_state::{FLOW_EXECUTION_KEY, FlowStat};
 use common_stat::ResourceStatRef;
 use common_telemetry::{debug, error, info, warn};
 use greptime_proto::v1::meta::NodeInfo;
@@ -178,6 +178,17 @@ impl HeartbeatTask {
             ..heartbeat_request.clone()
         };
 
+        if let Some(report) = latest_report.as_ref().filter(|r| !r.execution.is_empty()) {
+            match serde_json::to_vec(&report.execution) {
+                Ok(bytes) => {
+                    heartbeat_request
+                        .extensions
+                        .insert(FLOW_EXECUTION_KEY.to_string(), bytes);
+                }
+                Err(err) => warn!(err; "Failed to encode flow execution statistics"),
+            }
+        }
+
         if let Some(info) = heartbeat_request.info.as_mut() {
             info.cpu_usage_millicores = cpu_usage;
             info.memory_usage_bytes = memory_usage;
@@ -258,11 +269,11 @@ impl HeartbeatTask {
                 };
 
                 if let Some(req) = req {
-                    if let Err(e) = req_sender.send(req.clone()).await {
+                    if let Err(e) = req_sender.send(req).await {
                         error!(e; "Failed to send heartbeat to metasrv");
                         break;
                     } else {
-                        debug!("Send a heartbeat request to metasrv, content: {:?}", req);
+                        debug!("Sent flownode heartbeat to metasrv");
                     }
                 }
                 // after sending heartbeat, try to get the latest report
@@ -327,5 +338,40 @@ impl HeartbeatTask {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_meta::key::flow::flow_state::FlowExecutionStat;
+    use prost::Message;
+
+    use super::*;
+
+    #[test]
+    fn test_flow_execution_heartbeat_wire() {
+        let bytes =
+            include_bytes!("../../../tests/compatibility/wire/flow_execution/legacy_heartbeat.pb");
+        let legacy = HeartbeatRequest::decode(bytes.as_slice()).unwrap();
+        let mut report = FlowStat::default();
+        report.last_exec_time_map.insert(1, 100);
+        let build = |report| {
+            HeartbeatTask::new_heartbeat_request(&legacy, None, &Some(report), 0, 0).unwrap()
+        };
+        assert_eq!(build(report.clone()), legacy);
+
+        report.execution.insert(
+            1,
+            FlowExecutionStat {
+                status: "SUCCEEDED".into(),
+                last_affected_rows: Some(0),
+                ..Default::default()
+            },
+        );
+        let mut request = build(report);
+        let extension = request.extensions.remove(FLOW_EXECUTION_KEY).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&extension).unwrap();
+        assert_eq!(json["1"]["last_affected_rows"], 0);
+        assert_eq!(request, legacy);
     }
 }

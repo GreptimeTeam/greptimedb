@@ -18,6 +18,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
+use common_error::ext::ErrorExt;
+use common_meta::key::flow::flow_state::FlowExecutionStat;
 use common_telemetry::debug;
 use common_time::Timestamp;
 use datatypes::value::Value;
@@ -35,6 +37,80 @@ use crate::metrics::{
 };
 use crate::{Error, FlowId};
 
+/// Status labels stored in [`FlowExecutionStat::status`].
+pub(crate) const ROUND_STATUS_UNKNOWN: &str = "UNKNOWN";
+pub(crate) const ROUND_STATUS_RUNNING: &str = "RUNNING";
+const ROUND_STATUS_SUCCEEDED: &str = "SUCCEEDED";
+const ROUND_STATUS_FAILED: &str = "FAILED";
+const ROUND_STATUS_SKIPPED: &str = "SKIPPED";
+
+/// What made a task start a batching round, stored in
+/// [`FlowExecutionStat::trigger_type`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecutionTrigger {
+    /// The `EVAL INTERVAL` scheduled loop reached a due scheduled time.
+    Scheduled,
+    /// The adaptive loop woke up for dirty time windows.
+    DirtyWindow,
+    /// An explicit `FLUSH FLOW`.
+    Manual,
+}
+
+impl ExecutionTrigger {
+    fn as_label(self) -> &'static str {
+        match self {
+            Self::Scheduled => "SCHEDULED",
+            Self::DirtyWindow => "DIRTY_WINDOW",
+            Self::Manual => "MANUAL",
+        }
+    }
+}
+
+/// The stage a batching round failed in, stored in
+/// [`FlowExecutionStat::last_error_stage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecutionFailureStage {
+    /// The round produced no plan: planning, validation, or scheduling failed.
+    PlanGeneration,
+    /// The round produced a plan and failed while preparing or executing it.
+    PlanExecution,
+}
+
+impl ExecutionFailureStage {
+    fn as_label(self) -> &'static str {
+        match self {
+            Self::PlanGeneration => "PLAN_GENERATION",
+            Self::PlanExecution => "PLAN_EXECUTION",
+        }
+    }
+}
+
+/// A started batching round.
+///
+/// The value carries the round start and its round number. The round number is
+/// the task's `execution_count` at start: a collaborator may release the
+/// execution lock before it returns, so a newer round can start (and even
+/// finish) before an older result is recorded. A result whose round number is
+/// no longer the current one only bumps the counters and never overwrites the
+/// `last_*` fields of the newer round.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExecutionRound {
+    round_id: u64,
+    started: Instant,
+}
+
+impl ExecutionRound {
+    /// Whether this round is still the newest round of `stat`.
+    fn is_current(self, stat: &FlowExecutionStat) -> bool {
+        self.round_id == stat.execution_count
+    }
+
+    /// Monotonic duration of the round, in milliseconds.
+    fn duration_millis(self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
 /// The state of the [`BatchingTask`].
 #[derive(Debug)]
 pub struct TaskState {
@@ -48,6 +124,9 @@ pub struct TaskState {
     last_exec_time_millis: Option<i64>,
     /// First execution time in unix timestamp milliseconds, set once.
     start_time_millis: Option<i64>,
+    /// Fixed-size execution summary of this task, reported by the heartbeat and
+    /// by `SHOW FLOW STATUS`. It is in-memory only and never persisted.
+    execution_stat: FlowExecutionStat,
     /// Dirty Time windows need to be updated
     /// mapping of `start -> end` and non-overlapping
     pub(crate) dirty_time_windows: DirtyTimeWindows,
@@ -82,6 +161,7 @@ impl TaskState {
             last_query_duration: Duration::from_secs(0),
             last_exec_time_millis: None,
             start_time_millis: None,
+            execution_stat: FlowExecutionStat::default(),
             dirty_time_windows,
             checkpoint_mode: CheckpointMode::FullSnapshot,
             pending_fenced_repair: None,
@@ -123,6 +203,111 @@ impl TaskState {
         self.start_time_millis
     }
 
+    /// Fixed-size execution summary of this task. It stays empty until the task
+    /// runs its first round.
+    pub fn execution_stat(&self) -> &FlowExecutionStat {
+        &self.execution_stat
+    }
+
+    /// Starts a real execution round and marks the task running in its
+    /// execution summary.
+    ///
+    /// Callers must already own the task's execution lock, so a scheduler
+    /// wakeup that never runs a query is not counted as a round. A round whose
+    /// caller is cancelled before it reports a result leaves the summary
+    /// `RUNNING`; `execution_count` then stays ahead of the terminal counters
+    /// until the next round rewrites the status. Collection reports such a
+    /// stale status as `UNKNOWN`.
+    pub(crate) fn begin_execution_round(
+        &mut self,
+        trigger: ExecutionTrigger,
+        scheduled_time_ms: Option<i64>,
+    ) -> ExecutionRound {
+        let stat = &mut self.execution_stat;
+        stat.execution_count = stat.execution_count.saturating_add(1);
+        stat.status = ROUND_STATUS_RUNNING.to_string();
+        stat.trigger_type = Some(trigger.as_label().to_string());
+        stat.last_scheduled_time = scheduled_time_ms;
+        stat.last_start_time = Some(common_time::util::current_time_millis());
+        ExecutionRound {
+            round_id: stat.execution_count,
+            started: Instant::now(),
+        }
+    }
+
+    /// Records a round that ran a query, including one that wrote zero rows.
+    ///
+    /// The previous failure information is kept, so a later success does not
+    /// hide when the flow last failed.
+    pub(crate) fn finish_execution_round_succeeded(
+        &mut self,
+        round: ExecutionRound,
+        affected_rows: usize,
+    ) {
+        let stat = &mut self.execution_stat;
+        stat.success_count = stat.success_count.saturating_add(1);
+        if round.is_current(stat) {
+            Self::mark_round_finished(stat, round, ROUND_STATUS_SUCCEEDED);
+            stat.last_success_time = stat.last_finish_time;
+            stat.last_affected_rows = Some(affected_rows as u64);
+        }
+    }
+
+    /// Records a round that found no work and dispatched no query.
+    ///
+    /// The previous failure information is kept, so a skip does not hide when
+    /// the flow last failed.
+    pub(crate) fn finish_execution_round_skipped(&mut self, round: ExecutionRound) {
+        let stat = &mut self.execution_stat;
+        stat.skipped_count = stat.skipped_count.saturating_add(1);
+        if round.is_current(stat) {
+            Self::mark_round_finished(stat, round, ROUND_STATUS_SKIPPED);
+            // No query ran, so a previous row count no longer describes this flow.
+            stat.last_affected_rows = None;
+        }
+    }
+
+    /// Records a failed round, keeping only payload-free error classification:
+    /// the summary is reported and rendered by SQL, so it never carries the
+    /// flow's SQL text, credentials, or the raw error message.
+    pub(crate) fn finish_execution_round_failed(
+        &mut self,
+        round: ExecutionRound,
+        error: &Error,
+        stage: ExecutionFailureStage,
+    ) {
+        let code = error.status_code();
+        let stat = &mut self.execution_stat;
+        stat.failure_count = stat.failure_count.saturating_add(1);
+        if round.is_current(stat) {
+            Self::mark_round_finished(stat, round, ROUND_STATUS_FAILED);
+            stat.last_error_time = stat.last_finish_time;
+            stat.last_affected_rows = None;
+            stat.last_error_stage = Some(stage.as_label().to_string());
+            stat.last_error_code = Some(code as u32);
+            stat.last_error_message = Some(code.as_ref().to_string());
+        }
+    }
+
+    /// Counts one genuine checkpoint fallback back to plain full snapshot.
+    /// Ordinary full-snapshot rounds are not fallbacks and never reach here.
+    fn record_checkpoint_fallback(&mut self) {
+        let stat = &mut self.execution_stat;
+        stat.fallback_count = stat.fallback_count.saturating_add(1);
+    }
+
+    /// Shared tail of a terminal round outcome reported for `stat`: status,
+    /// finish time, and round duration.
+    fn mark_round_finished(
+        stat: &mut FlowExecutionStat,
+        round: ExecutionRound,
+        status: &'static str,
+    ) {
+        stat.status = status.to_string();
+        stat.last_finish_time = Some(common_time::util::current_time_millis());
+        stat.last_duration_ms = Some(round.duration_millis());
+    }
+
     pub fn checkpoint_mode(&self) -> CheckpointMode {
         self.checkpoint_mode
     }
@@ -156,7 +341,13 @@ impl TaskState {
     /// Move back to top-level FullSnapshot mode. If a fenced repair is active,
     /// restore its not-yet-in-flight pending windows to the live dirty queue so
     /// the moved backlog is not lost.
+    ///
+    /// Leaving incremental mode here is one genuine fallback back to plain full
+    /// snapshot; staying in full snapshot mode is not counted.
     pub fn mark_full_snapshot(&mut self) {
+        if self.checkpoint_mode == CheckpointMode::Incremental {
+            self.record_checkpoint_fallback();
+        }
         self.abandon_fenced_repair();
     }
 
@@ -997,6 +1188,7 @@ impl FilterExprInfo {
 
 #[cfg(test)]
 mod test {
+    use common_error::status_code::StatusCode;
     use pretty_assertions::assert_eq;
     use session::context::QueryContext;
 
@@ -1017,6 +1209,125 @@ mod test {
 
         state.after_query_exec(std::time::Duration::from_millis(1), true);
         assert!(state.last_execution_time_millis().is_some());
+    }
+
+    #[test]
+    fn test_execution_round_summary_tracks_round_outcomes() {
+        let query_ctx = QueryContext::arc();
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let mut state = TaskState::new(query_ctx, rx);
+
+        // A task that never ran has no round, trigger, or counts.
+        assert_eq!(0, state.execution_stat().execution_count);
+        assert_eq!(None, state.execution_stat().trigger_type);
+
+        let round = state.begin_execution_round(ExecutionTrigger::DirtyWindow, None);
+        let stat = state.execution_stat();
+        assert_eq!(ROUND_STATUS_RUNNING, stat.status);
+        assert_eq!(Some("DIRTY_WINDOW"), stat.trigger_type.as_deref());
+        assert_eq!(None, stat.last_scheduled_time);
+        assert_eq!(1, stat.execution_count);
+        assert!(stat.last_start_time.is_some());
+        assert_eq!(None, stat.last_finish_time);
+
+        // A query that wrote zero rows is a success.
+        state.finish_execution_round_succeeded(round, 0);
+        let stat = state.execution_stat();
+        assert_eq!(ROUND_STATUS_SUCCEEDED, stat.status);
+        assert_eq!(1, stat.success_count);
+        assert_eq!(Some(0), stat.last_affected_rows);
+        assert_eq!(stat.last_success_time, stat.last_finish_time);
+        assert!(stat.last_duration_ms.is_some());
+
+        let round = state.begin_execution_round(ExecutionTrigger::Manual, None);
+        let error = Error::InvalidQuery {
+            reason: "SELECT secret FROM t".to_string(),
+            location: snafu::location!(),
+        };
+        state.finish_execution_round_failed(round, &error, ExecutionFailureStage::PlanGeneration);
+        let stat = state.execution_stat();
+        assert_eq!(ROUND_STATUS_FAILED, stat.status);
+        assert_eq!(1, stat.failure_count);
+        assert_eq!(Some("PLAN_GENERATION"), stat.last_error_stage.as_deref());
+        assert_eq!(
+            Some(StatusCode::InvalidArguments as u32),
+            stat.last_error_code
+        );
+        // Only the payload-free status code text reaches the report.
+        assert_eq!(Some("InvalidArguments"), stat.last_error_message.as_deref());
+        assert_eq!(stat.last_error_time, stat.last_finish_time);
+        assert_eq!(None, stat.last_affected_rows);
+
+        // A skip keeps the previous failure information.
+        let round = state.begin_execution_round(ExecutionTrigger::Manual, None);
+        state.finish_execution_round_skipped(round);
+        let stat = state.execution_stat();
+        assert_eq!(ROUND_STATUS_SKIPPED, stat.status);
+        assert_eq!(1, stat.skipped_count);
+        assert_eq!(3, stat.execution_count);
+        assert_eq!(Some("PLAN_GENERATION"), stat.last_error_stage.as_deref());
+        assert_eq!(Some("InvalidArguments"), stat.last_error_message.as_deref());
+    }
+
+    #[test]
+    fn test_mark_full_snapshot_counts_only_real_incremental_fallbacks() {
+        let query_ctx = QueryContext::arc();
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let mut state = TaskState::new(query_ctx, rx);
+
+        // Full snapshot is the starting mode, so leaving it is not a fallback.
+        state.mark_full_snapshot();
+        assert_eq!(0, state.execution_stat().fallback_count);
+
+        state.advance_checkpoints(HashMap::from([(1_u64, 10_u64)]));
+        assert_eq!(CheckpointMode::Incremental, state.checkpoint_mode());
+        state.mark_full_snapshot();
+        assert_eq!(1, state.execution_stat().fallback_count);
+        assert_eq!(CheckpointMode::FullSnapshot, state.checkpoint_mode());
+
+        // Staying in full snapshot is an ordinary round, not a fallback.
+        state.mark_full_snapshot();
+        assert_eq!(1, state.execution_stat().fallback_count);
+
+        // Permanently disabling incremental from incremental mode is a fallback
+        // too, including when it comes from an unsupported plan shape.
+        state.advance_checkpoints(HashMap::from([(1_u64, 20_u64)]));
+        state.disable_incremental();
+        assert_eq!(2, state.execution_stat().fallback_count);
+    }
+
+    #[test]
+    fn test_stale_execution_round_keeps_newer_round_status() {
+        let query_ctx = QueryContext::arc();
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let mut state = TaskState::new(query_ctx, rx);
+
+        // A collaborator may release the execution lock before its result is
+        // recorded, so the next round starts first.
+        let stale = state.begin_execution_round(ExecutionTrigger::Manual, None);
+        let current =
+            state.begin_execution_round(ExecutionTrigger::Scheduled, Some(1_700_000_000_000));
+        state.finish_execution_round_succeeded(current, 3);
+        state.finish_execution_round_failed(
+            stale,
+            &Error::Unexpected {
+                reason: "late failure".to_string(),
+                location: snafu::location!(),
+            },
+            ExecutionFailureStage::PlanExecution,
+        );
+
+        let stat = state.execution_stat();
+        // Counters are facts and always advance; the `last_*` fields still
+        // describe the newest round.
+        assert_eq!(2, stat.execution_count);
+        assert_eq!(1, stat.success_count);
+        assert_eq!(1, stat.failure_count);
+        assert_eq!(ROUND_STATUS_SUCCEEDED, stat.status);
+        assert_eq!(Some("SCHEDULED"), stat.trigger_type.as_deref());
+        assert_eq!(Some(1_700_000_000_000), stat.last_scheduled_time);
+        assert_eq!(Some(3), stat.last_affected_rows);
+        assert_eq!(None, stat.last_error_time);
     }
 
     #[test]

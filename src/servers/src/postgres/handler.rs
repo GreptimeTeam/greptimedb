@@ -801,52 +801,25 @@ fn describe_fields(
                 format.format_for(1),
             ),
         ]),
-        // SHOW FLOW STATUS returns six columns; return their descriptions so
-        // prepared/extended-protocol clients receive the correct row description.
-        SqlPlan::Statement(Statement::ShowFlowStatus(_), _) => Ok(vec![
-            FieldInfo::new(
-                "flow_id".to_string(),
-                None,
-                None,
-                Type::INT8, // matches type_gt_to_pg(UInt32) — do not use INT4
-                format.format_for(0),
-            ),
-            FieldInfo::new(
-                "flow_name".to_string(),
-                None,
-                None,
-                Type::TEXT,
-                format.format_for(1),
-            ),
-            FieldInfo::new(
-                "start_time".to_string(),
-                None,
-                None,
-                Type::TIMESTAMP,
-                format.format_for(2),
-            ),
-            FieldInfo::new(
-                "last_execution_time".to_string(),
-                None,
-                None,
-                Type::TIMESTAMP,
-                format.format_for(3),
-            ),
-            FieldInfo::new(
-                "uptime_seconds".to_string(),
-                None,
-                None,
-                Type::INT8,
-                format.format_for(4),
-            ),
-            FieldInfo::new(
-                "state_size".to_string(),
-                None,
-                None,
-                Type::NUMERIC,
-                format.format_for(5),
-            ),
-        ]),
+        // Keep the extended-protocol row description in SHOW FLOW STATUS projection order.
+        SqlPlan::Statement(Statement::ShowFlowStatus(_), _) => Ok([
+            ("flow_id", Type::INT8),
+            ("flow_name", Type::TEXT),
+            ("start_time", Type::TIMESTAMP),
+            ("last_execution_time", Type::TIMESTAMP),
+            ("uptime_seconds", Type::INT8),
+            ("state_size", Type::NUMERIC),
+            ("status", Type::TEXT),
+            ("last_duration_ms", Type::NUMERIC),
+            ("last_affected_rows", Type::NUMERIC),
+            ("last_error_code", Type::INT8),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, ty))| {
+            FieldInfo::new(name.to_string(), None, None, ty, format.format_for(i))
+        })
+        .collect()),
         // we will not support other show statements for extended query protocol at least for now.
         // because the return columns is not predictable at this stage
         SqlPlan::Shortcut(query) => {

@@ -44,7 +44,7 @@ SELECT flow_name FROM information_schema.flow_statistics WHERE flow_name = 'test
 | test_flow_status |
 +------------------+
 
--- SHOW FLOW STATUS is exercised below via the empty-result form (six-column header).
+-- SHOW FLOW STATUS is exercised below via the empty-result form (stable column names).
 -- Full row values differ between standalone (populated) and distributed (heartbeat
 -- has not yet propagated start_time), so assert only the stable columns here.
 -- SQLNESS REPLACE (\|\s+[0-9]+\s+\|) | ID |
@@ -59,10 +59,10 @@ SELECT flow_id, flow_name FROM information_schema.flow_statistics WHERE flow_nam
 -- the like filter matches against flow_name; no matching flow returns empty.
 SHOW FLOW STATUS LIKE 'no_such_flow';
 
-+---------+-----------+------------+---------------------+----------------+------------+
-| flow_id | flow_name | start_time | last_execution_time | uptime_seconds | state_size |
-+---------+-----------+------------+---------------------+----------------+------------+
-+---------+-----------+------------+---------------------+----------------+------------+
++---------+-----------+------------+---------------------+----------------+------------+--------+------------------+--------------------+-----------------+
+| flow_id | flow_name | start_time | last_execution_time | uptime_seconds | state_size | status | last_duration_ms | last_affected_rows | last_error_code |
++---------+-----------+------------+---------------------+----------------+------------+--------+------------------+--------------------+-----------------+
++---------+-----------+------------+---------------------+----------------+------------+--------+------------------+--------------------+-----------------+
 
 DROP FLOW test_flow_status;
 
@@ -75,4 +75,12 @@ Affected Rows: 0
 DROP TABLE out_flow_status;
 
 Affected Rows: 0
+
+-- SQLNESS PROTOCOL POSTGRES_EXTENDED
+SHOW FLOW STATUS;
+
++---------+-----------+------------+---------------------+----------------+------------+--------+------------------+--------------------+-----------------+
+| flow_id | flow_name | start_time | last_execution_time | uptime_seconds | state_size | status | last_duration_ms | last_affected_rows | last_error_code |
++---------+-----------+------------+---------------------+----------------+------------+--------+------------------+--------------------+-----------------+
++---------+-----------+------------+---------------------+----------------+------------+--------+------------------+--------------------+-----------------+
 

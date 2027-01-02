@@ -15,13 +15,16 @@
 use std::sync::{Arc, Weak};
 
 pub use catalog_api::information_schema::flow_statistics::{
-    FLOW_ID, FLOW_NAME, LAST_EXECUTION_TIME, START_TIME, STATE_SIZE, UPTIME_SECONDS,
+    EXECUTION_COUNT, FAILURE_COUNT, FALLBACK_COUNT, FLOW_ID, FLOW_NAME, LAST_AFFECTED_ROWS,
+    LAST_DURATION_MS, LAST_ERROR_CODE, LAST_ERROR_MESSAGE, LAST_ERROR_STAGE, LAST_ERROR_TIME,
+    LAST_EXECUTION_TIME, LAST_FINISH_TIME, LAST_SCHEDULED_TIME, LAST_START_TIME, LAST_SUCCESS_TIME,
+    SKIPPED_COUNT, START_TIME, STATE_SIZE, STATUS, SUCCESS_COUNT, TRIGGER_TYPE, UPTIME_SECONDS,
 };
 use common_catalog::consts::INFORMATION_SCHEMA_FLOW_STATISTICS_TABLE_ID;
 use common_error::ext::BoxedError;
 use common_meta::key::FlowId;
 use common_meta::key::flow::FlowMetadataManager;
-use common_meta::key::flow::flow_state::FlowStat;
+use common_meta::key::flow::flow_state::{FlowExecutionStat, FlowStat};
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_recordbatch::{DfSendableRecordBatchStream, RecordBatch, SendableRecordBatchStream};
 use common_time::util::current_time_millis;
@@ -49,6 +52,10 @@ use crate::system_schema::information_schema::{InformationSchemaTableScope, Info
 use crate::system_schema::utils;
 
 const INIT_CAPACITY: usize = 42;
+
+/// The status reported for a flow that has not reported an execution summary
+/// yet.
+const UNKNOWN_STATUS: &str = "UNKNOWN";
 
 /// The `information_schema.flow_statistics` provides runtime statistics about flows.
 #[derive(Debug)]
@@ -86,6 +93,35 @@ impl InformationSchemaFlowStatistics {
                 ),
                 (UPTIME_SECONDS, CDT::int64_datatype(), true),
                 (STATE_SIZE, CDT::uint64_datatype(), true),
+                (STATUS, CDT::string_datatype(), false),
+                (TRIGGER_TYPE, CDT::string_datatype(), true),
+                (
+                    LAST_SCHEDULED_TIME,
+                    CDT::timestamp_millisecond_datatype(),
+                    true,
+                ),
+                (LAST_START_TIME, CDT::timestamp_millisecond_datatype(), true),
+                (
+                    LAST_FINISH_TIME,
+                    CDT::timestamp_millisecond_datatype(),
+                    true,
+                ),
+                (
+                    LAST_SUCCESS_TIME,
+                    CDT::timestamp_millisecond_datatype(),
+                    true,
+                ),
+                (LAST_ERROR_TIME, CDT::timestamp_millisecond_datatype(), true),
+                (LAST_DURATION_MS, CDT::uint64_datatype(), true),
+                (LAST_AFFECTED_ROWS, CDT::uint64_datatype(), true),
+                (LAST_ERROR_CODE, CDT::uint32_datatype(), true),
+                (LAST_ERROR_STAGE, CDT::string_datatype(), true),
+                (LAST_ERROR_MESSAGE, CDT::string_datatype(), true),
+                (EXECUTION_COUNT, CDT::uint64_datatype(), true),
+                (SUCCESS_COUNT, CDT::uint64_datatype(), true),
+                (FAILURE_COUNT, CDT::uint64_datatype(), true),
+                (SKIPPED_COUNT, CDT::uint64_datatype(), true),
+                (FALLBACK_COUNT, CDT::uint64_datatype(), true),
             ]
             .into_iter()
             .map(|(name, ty, nullable)| ColumnSchema::new(name, ty, nullable))
@@ -156,6 +192,23 @@ struct InformationSchemaFlowStatisticsBuilder {
     last_execution_times: TimestampMillisecondVectorBuilder,
     uptime_seconds: Int64VectorBuilder,
     state_sizes: UInt64VectorBuilder,
+    statuses: StringVectorBuilder,
+    trigger_types: StringVectorBuilder,
+    last_scheduled_times: TimestampMillisecondVectorBuilder,
+    last_start_times: TimestampMillisecondVectorBuilder,
+    last_finish_times: TimestampMillisecondVectorBuilder,
+    last_success_times: TimestampMillisecondVectorBuilder,
+    last_error_times: TimestampMillisecondVectorBuilder,
+    last_duration_ms: UInt64VectorBuilder,
+    last_affected_rows: UInt64VectorBuilder,
+    last_error_codes: UInt32VectorBuilder,
+    last_error_stages: StringVectorBuilder,
+    last_error_messages: StringVectorBuilder,
+    execution_counts: UInt64VectorBuilder,
+    success_counts: UInt64VectorBuilder,
+    failure_counts: UInt64VectorBuilder,
+    skipped_counts: UInt64VectorBuilder,
+    fallback_counts: UInt64VectorBuilder,
 }
 
 impl InformationSchemaFlowStatisticsBuilder {
@@ -177,6 +230,23 @@ impl InformationSchemaFlowStatisticsBuilder {
             last_execution_times: TimestampMillisecondVectorBuilder::with_capacity(INIT_CAPACITY),
             uptime_seconds: Int64VectorBuilder::with_capacity(INIT_CAPACITY),
             state_sizes: UInt64VectorBuilder::with_capacity(INIT_CAPACITY),
+            statuses: StringVectorBuilder::with_capacity(INIT_CAPACITY),
+            trigger_types: StringVectorBuilder::with_capacity(INIT_CAPACITY),
+            last_scheduled_times: TimestampMillisecondVectorBuilder::with_capacity(INIT_CAPACITY),
+            last_start_times: TimestampMillisecondVectorBuilder::with_capacity(INIT_CAPACITY),
+            last_finish_times: TimestampMillisecondVectorBuilder::with_capacity(INIT_CAPACITY),
+            last_success_times: TimestampMillisecondVectorBuilder::with_capacity(INIT_CAPACITY),
+            last_error_times: TimestampMillisecondVectorBuilder::with_capacity(INIT_CAPACITY),
+            last_duration_ms: UInt64VectorBuilder::with_capacity(INIT_CAPACITY),
+            last_affected_rows: UInt64VectorBuilder::with_capacity(INIT_CAPACITY),
+            last_error_codes: UInt32VectorBuilder::with_capacity(INIT_CAPACITY),
+            last_error_stages: StringVectorBuilder::with_capacity(INIT_CAPACITY),
+            last_error_messages: StringVectorBuilder::with_capacity(INIT_CAPACITY),
+            execution_counts: UInt64VectorBuilder::with_capacity(INIT_CAPACITY),
+            success_counts: UInt64VectorBuilder::with_capacity(INIT_CAPACITY),
+            failure_counts: UInt64VectorBuilder::with_capacity(INIT_CAPACITY),
+            skipped_counts: UInt64VectorBuilder::with_capacity(INIT_CAPACITY),
+            fallback_counts: UInt64VectorBuilder::with_capacity(INIT_CAPACITY),
         }
     }
 
@@ -250,6 +320,64 @@ impl InformationSchemaFlowStatisticsBuilder {
                 .as_ref()
                 .and_then(|stat| stat.state_size.get(&flow_id).map(|v| *v as u64)),
         );
+        self.push_execution(
+            flow_stat
+                .as_ref()
+                .and_then(|stat| stat.execution.get(&flow_id)),
+        );
+    }
+
+    /// Appends the runtime execution diagnostics of one flow.
+    ///
+    /// A flow that has not reported an execution summary reports `UNKNOWN` as
+    /// its status and `NULL` in every other diagnostic column, so a missing
+    /// summary stays distinguishable from zero counters.
+    fn push_execution(&mut self, execution: Option<&FlowExecutionStat>) {
+        self.statuses.push(Some(
+            execution.map_or(UNKNOWN_STATUS, |exec| exec.status.as_str()),
+        ));
+        self.trigger_types
+            .push(execution.and_then(|exec| exec.trigger_type.as_deref()));
+        push_timestamp_ms(
+            &mut self.last_scheduled_times,
+            execution.and_then(|exec| exec.last_scheduled_time),
+        );
+        push_timestamp_ms(
+            &mut self.last_start_times,
+            execution.and_then(|exec| exec.last_start_time),
+        );
+        push_timestamp_ms(
+            &mut self.last_finish_times,
+            execution.and_then(|exec| exec.last_finish_time),
+        );
+        push_timestamp_ms(
+            &mut self.last_success_times,
+            execution.and_then(|exec| exec.last_success_time),
+        );
+        push_timestamp_ms(
+            &mut self.last_error_times,
+            execution.and_then(|exec| exec.last_error_time),
+        );
+        self.last_duration_ms
+            .push(execution.and_then(|exec| exec.last_duration_ms));
+        self.last_affected_rows
+            .push(execution.and_then(|exec| exec.last_affected_rows));
+        self.last_error_codes
+            .push(execution.and_then(|exec| exec.last_error_code));
+        self.last_error_stages
+            .push(execution.and_then(|exec| exec.last_error_stage.as_deref()));
+        self.last_error_messages
+            .push(execution.and_then(|exec| exec.last_error_message.as_deref()));
+        self.execution_counts
+            .push(execution.map(|exec| exec.execution_count));
+        self.success_counts
+            .push(execution.map(|exec| exec.success_count));
+        self.failure_counts
+            .push(execution.map(|exec| exec.failure_count));
+        self.skipped_counts
+            .push(execution.map(|exec| exec.skipped_count));
+        self.fallback_counts
+            .push(execution.map(|exec| exec.fallback_count));
     }
 
     fn finish(&mut self) -> Result<RecordBatch> {
@@ -260,9 +388,31 @@ impl InformationSchemaFlowStatisticsBuilder {
             Arc::new(self.last_execution_times.finish()),
             Arc::new(self.uptime_seconds.finish()),
             Arc::new(self.state_sizes.finish()),
+            Arc::new(self.statuses.finish()),
+            Arc::new(self.trigger_types.finish()),
+            Arc::new(self.last_scheduled_times.finish()),
+            Arc::new(self.last_start_times.finish()),
+            Arc::new(self.last_finish_times.finish()),
+            Arc::new(self.last_success_times.finish()),
+            Arc::new(self.last_error_times.finish()),
+            Arc::new(self.last_duration_ms.finish()),
+            Arc::new(self.last_affected_rows.finish()),
+            Arc::new(self.last_error_codes.finish()),
+            Arc::new(self.last_error_stages.finish()),
+            Arc::new(self.last_error_messages.finish()),
+            Arc::new(self.execution_counts.finish()),
+            Arc::new(self.success_counts.finish()),
+            Arc::new(self.failure_counts.finish()),
+            Arc::new(self.skipped_counts.finish()),
+            Arc::new(self.fallback_counts.finish()),
         ];
         RecordBatch::new(self.schema.clone(), columns).context(CreateRecordBatchSnafu)
     }
+}
+
+/// Pushes a Unix millisecond timestamp into a timestamp vector builder.
+fn push_timestamp_ms(builder: &mut TimestampMillisecondVectorBuilder, millis: Option<i64>) {
+    builder.push(millis.map(TimestampMillisecond::new));
 }
 
 impl DfPartitionStream for InformationSchemaFlowStatistics {
@@ -283,5 +433,135 @@ impl DfPartitionStream for InformationSchemaFlowStatistics {
                     .map_err(utils::map_stream_error)
             }),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::{Array, ArrayRef};
+    use common_meta::kv_backend::{KvBackendRef, memory::MemoryKvBackend};
+    use datatypes::arrow_array::{
+        int_array_value_at_index, string_array_value_at_index, timestamp_array_value,
+    };
+
+    use super::*;
+    use crate::memory::MemoryCatalogManager;
+
+    const NOW: i64 = 1_700_000_100_000;
+
+    fn column_of<'a>(batch: &'a RecordBatch, name: &str) -> &'a ArrayRef {
+        let index = batch
+            .schema
+            .column_schemas()
+            .iter()
+            .position(|column| column.name == name)
+            .unwrap_or_else(|| panic!("column {name} not found"));
+        batch.column(index)
+    }
+
+    fn text<'a>(batch: &'a RecordBatch, row: usize, name: &str) -> Option<&'a str> {
+        string_array_value_at_index(column_of(batch, name), row)
+    }
+
+    fn number(batch: &RecordBatch, row: usize, name: &str) -> Option<i64> {
+        int_array_value_at_index(column_of(batch, name), row)
+    }
+
+    fn millis(batch: &RecordBatch, row: usize, name: &str) -> Option<i64> {
+        let array = column_of(batch, name);
+        (!array.is_null(row)).then(|| timestamp_array_value(array, row).value())
+    }
+
+    #[test]
+    fn test_rows_report_execution_summary_or_unknown() {
+        let mut flow_stat = FlowStat::default();
+        flow_stat.execution.insert(
+            1,
+            FlowExecutionStat {
+                status: "FAILED".to_string(),
+                running_until_ms: None,
+                trigger_type: Some("SCHEDULED".to_string()),
+                last_scheduled_time: Some(1_700_000_000_000),
+                last_start_time: Some(1_700_000_000_100),
+                last_finish_time: Some(1_700_000_001_300),
+                last_success_time: Some(1_699_999_999_000),
+                last_error_time: Some(1_700_000_001_300),
+                last_duration_ms: Some(1_200),
+                last_affected_rows: None,
+                last_error_code: Some(7),
+                last_error_stage: Some("execute".to_string()),
+                last_error_message: Some("boom".to_string()),
+                execution_count: 10,
+                success_count: 7,
+                failure_count: 1,
+                skipped_count: 2,
+                fallback_count: 3,
+            },
+        );
+
+        let kv_backend: KvBackendRef = Arc::new(MemoryKvBackend::default());
+        let catalog_manager: Arc<dyn CatalogManager> = MemoryCatalogManager::with_default_setup();
+        let mut builder = InformationSchemaFlowStatistics::new(
+            "greptime".to_string(),
+            Arc::downgrade(&catalog_manager),
+            Arc::new(FlowMetadataManager::new(kv_backend)),
+        )
+        .builder();
+        let predicates = Predicates::from_scan_request(&None);
+        builder.add_flow_statistic(&predicates, 1, "reported", &Some(flow_stat), NOW);
+        builder.add_flow_statistic(&predicates, 2, "silent", &None, NOW);
+        let batch = builder.finish().unwrap();
+
+        // A flow that reported an execution summary.
+        assert_eq!(Some("FAILED"), text(&batch, 0, STATUS));
+        assert_eq!(Some("SCHEDULED"), text(&batch, 0, TRIGGER_TYPE));
+        assert_eq!(
+            Some(1_700_000_000_000),
+            millis(&batch, 0, LAST_SCHEDULED_TIME)
+        );
+        assert_eq!(
+            Some(1_699_999_999_000),
+            millis(&batch, 0, LAST_SUCCESS_TIME)
+        );
+        assert_eq!(Some(1_700_000_001_300), millis(&batch, 0, LAST_ERROR_TIME));
+        assert_eq!(Some(1_200), number(&batch, 0, LAST_DURATION_MS));
+        assert_eq!(None, number(&batch, 0, LAST_AFFECTED_ROWS));
+        assert_eq!(Some(7), number(&batch, 0, LAST_ERROR_CODE));
+        assert_eq!(Some("execute"), text(&batch, 0, LAST_ERROR_STAGE));
+        assert_eq!(Some("boom"), text(&batch, 0, LAST_ERROR_MESSAGE));
+        assert_eq!(Some(10), number(&batch, 0, EXECUTION_COUNT));
+        assert_eq!(Some(1), number(&batch, 0, FAILURE_COUNT));
+        assert_eq!(Some(3), number(&batch, 0, FALLBACK_COUNT));
+
+        // A flow without a summary is `UNKNOWN` with NULL diagnostics, so an
+        // absent summary never looks like zero counters.
+        assert_eq!(Some(UNKNOWN_STATUS), text(&batch, 1, STATUS));
+        for name in [
+            LAST_SCHEDULED_TIME,
+            LAST_START_TIME,
+            LAST_FINISH_TIME,
+            LAST_SUCCESS_TIME,
+            LAST_ERROR_TIME,
+        ] {
+            assert_eq!(None, millis(&batch, 1, name), "column {name}");
+        }
+        for name in [
+            TRIGGER_TYPE,
+            LAST_DURATION_MS,
+            LAST_AFFECTED_ROWS,
+            LAST_ERROR_CODE,
+            LAST_ERROR_STAGE,
+            LAST_ERROR_MESSAGE,
+            EXECUTION_COUNT,
+            SUCCESS_COUNT,
+            FAILURE_COUNT,
+            SKIPPED_COUNT,
+            FALLBACK_COUNT,
+        ] {
+            assert!(
+                column_of(&batch, name).is_null(1),
+                "column {name} should be NULL"
+            );
+        }
     }
 }
