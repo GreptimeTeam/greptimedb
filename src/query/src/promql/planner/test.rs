@@ -24468,3 +24468,54 @@ async fn native_discovered_selector_aggregate_keeps_the_original_route_without_o
         );
     }
 }
+
+#[tokio::test]
+async fn native_guarded_ratio_shares_the_repeated_scan() {
+    for (query, scans) in [
+        ("avail / on(tag_0) size < 1 and size > 0", 3),
+        ("avail / rate(size[5m]) < 1 and increase(size[5m]) > 0", 3),
+        ("avail / size < 1 and size > bool 0", 3),
+        ("avail / size * 100 < 10 and size > 0", 2),
+        (
+            "rate(avail[5m]) / rate(size[5m]) > 0.05 and rate(size[5m]) > 0",
+            2,
+        ),
+        (r#"avail / size{tag_0="a"} < 1 and size{tag_0="b"} > 0"#, 3),
+        ("avail / size < 1 and size offset 1m > 0", 3),
+        ("avail / size @ 60 < 1 and size @ 120 > 0", 3),
+        ("avail / rate(size[5m]) < 1 and rate(size[10m]) > 0", 3),
+    ] {
+        let provider = build_test_table_provider_with_options(
+            &[
+                (DEFAULT_SCHEMA_NAME.to_string(), "avail".to_string()),
+                (DEFAULT_SCHEMA_NAME.to_string(), "size".to_string()),
+            ],
+            1,
+            1,
+            vec![],
+            ConcreteDataType::timestamp_millisecond_datatype(),
+            false,
+            ConcreteDataType::float64_datatype(),
+            NATIVE_ENGINE,
+        )
+        .await;
+        let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+        let display = plan.display_indent().to_string();
+        assert_eq!(
+            scans,
+            display.matches("TableScan:").count(),
+            "{query}: {display}"
+        );
+        if scans == 2 {
+            let fused = find_fused_series(&plan).unwrap();
+            let sources = fused
+                .tree()
+                .root()
+                .inputs()
+                .into_iter()
+                .map(|input| input.source_index)
+                .collect::<Vec<_>>();
+            assert_eq!(sources, [0, 1, 1], "{query}: {display}");
+        }
+    }
+}

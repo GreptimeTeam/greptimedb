@@ -1637,6 +1637,35 @@ pub fn input_locality(root: &NativeNode) -> InputLocality {
         }
         return InputLocality::MatchingLocal(MatchingLabels::Ignoring(Vec::new()));
     }
+    // Both matches must meet on the same owner. Arithmetic and range functions can
+    // drop metadata, so route by the ordinary labels common to both match keys.
+    if let NativeExpr::Set { left, right, op } = &root.expr
+        && op.op == crate::vector_match::SetOp::And
+        && op.labels == MatchingLabels::Ignoring(Vec::new())
+        && let Some((a, b, labels)) = matching_site(left)
+        && labels == &op.labels
+        && same_source(a) == Some(0)
+        && same_source(b) == Some(1)
+        && same_source(right) == Some(1)
+        && left.inputs().len() == 2
+        && right.inputs().len() == 1
+        && !root.any(&|n| {
+            !matches!(
+                n.expr,
+                NativeExpr::Set { .. }
+                    | NativeExpr::Binary { .. }
+                    | NativeExpr::Input(_)
+                    | NativeExpr::Scalar(_)
+                    | NativeExpr::Instant { .. }
+                    | NativeExpr::Window { .. }
+            )
+        })
+    {
+        return InputLocality::MatchingLocal(MatchingLabels::Ignoring(vec![
+            Arc::from("__type__"),
+            Arc::from("__unit__"),
+        ]));
+    }
     // A match between two different sources needs its match keys co-located, wherever the match
     // sits under the pointwise nodes above it.
     if let Some((left, right, labels)) = matching_site(root)

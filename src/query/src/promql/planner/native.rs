@@ -2357,6 +2357,7 @@ impl PromPlanner {
         // folded - a region's partitions, or the source that reconciles a series' fragments - and
         // the `Final` built here folds every contribution of a group before the statement's own
         // tree reads the operand.
+        let has_state_cuts = unplaced.is_some();
         let mut state_cuts_placed = true;
         if let Some(placement) = &placement {
             for cut in placement.state_cuts() {
@@ -2447,7 +2448,26 @@ impl PromPlanner {
                 grid,
             )));
         }
-        if !regional_pair_placed
+        // Cutting the guard into a separate segment would read its source twice.
+        let shared = if per_source_inputs
+            && !has_state_cuts
+            && !canonical_merge
+            && !regional_pair_placed
+            && statement_kind == Some(FieldKind::Float)
+        {
+            shared_guard_tree(&tree, &compiled.inputs, &children)
+        } else {
+            None
+        };
+        let shared_guard = shared.is_some();
+        let tree = if let Some(shared) = shared {
+            children.pop();
+            shared
+        } else {
+            tree
+        };
+        if !shared_guard
+            && !regional_pair_placed
             && (required_placement
                 || matches!(locality, InputLocality::SinglePartition)
                 || placed_operands)
@@ -3472,6 +3492,136 @@ fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Vec<String> {
         fields.push(DEFAULT_FIELD_COLUMN.to_string());
     }
     fields
+}
+
+/// Share the denominator only after placement. A region may have cut the comparison
+/// together with its input; keep the unfiltered producer and run the comparison here.
+fn shared_guard_tree(
+    tree: &NativeTree,
+    inputs: &[CompiledInput],
+    children: &[LogicalPlan],
+) -> Option<NativeTree> {
+    let [_, denominator, guard] = children else {
+        return None;
+    };
+    let [_, b, c] = inputs else {
+        return None;
+    };
+    let (
+        CompiledInputOrigin::Selector {
+            requirement: first, ..
+        },
+        CompiledInputOrigin::Selector {
+            requirement: second,
+            ..
+        },
+    ) = (&b.origin, &c.origin)
+    else {
+        return None;
+    };
+    if first.metric.is_none() || first != second {
+        return None;
+    }
+    let NativeExpr::Set { left, right, op } = &tree.root().expr else {
+        return None;
+    };
+    if op.op != promql::vector_match::SetOp::And
+        || op.labels != promql::vector_match::MatchingLabels::Ignoring(Vec::new())
+    {
+        return None;
+    }
+    let mut ratio = left.as_ref();
+    while let NativeExpr::Binary { left, right, .. } = &ratio.expr
+        && matches!(right.expr, NativeExpr::Scalar(_))
+    {
+        ratio = left;
+    }
+    let NativeExpr::Binary {
+        left: numerator,
+        right: divisor,
+        matching,
+    } = &ratio.expr
+    else {
+        return None;
+    };
+    if matching.op != promql::vector_match::BinaryOp::Div
+        || matching.labels != op.labels
+        || matching.cardinality != promql::vector_match::Cardinality::OneToOne
+        || matching.fill != Default::default()
+    {
+        return None;
+    }
+    let direct = |node: &NativeNode| match &node.expr {
+        NativeExpr::Instant { input, .. } | NativeExpr::Window { input, .. } => {
+            matches!(input.expr, NativeExpr::Input(_))
+        }
+        NativeExpr::Input(_) => true,
+        _ => false,
+    };
+    if !direct(numerator)
+        || !direct(divisor)
+        || !tree
+            .root()
+            .inputs()
+            .iter()
+            .map(|input| input.source_index)
+            .eq([0, 1, 2])
+    {
+        return None;
+    }
+    let comparison = match &right.expr {
+        NativeExpr::Binary { left, .. }
+            if denominator == guard
+                && direct(left)
+                && left.inputs().iter().all(|input| input.source_index == 2)
+                && segment::reindex_single_source(left, 2)
+                    == segment::reindex_single_source(divisor, 1) =>
+        {
+            &right.expr
+        }
+        NativeExpr::Input(_) if matches!(divisor.expr, NativeExpr::Input(_)) => {
+            let (LogicalPlan::Extension(a), LogicalPlan::Extension(b)) = (denominator, guard)
+            else {
+                return None;
+            };
+            let a = a.node.as_any().downcast_ref::<FusedSeries>()?;
+            let b = b.node.as_any().downcast_ref::<FusedSeries>()?;
+            let NativeExpr::Binary { left, .. } = &b.tree().root().expr else {
+                return None;
+            };
+            if a.binding() != b.binding()
+                || a.children() != b.children()
+                || a.tree().root() != left.as_ref()
+                || !direct(left)
+            {
+                return None;
+            }
+            &b.tree().root().expr
+        }
+        _ => return None,
+    };
+    let NativeExpr::Binary {
+        right: threshold,
+        matching,
+        ..
+    } = comparison
+    else {
+        return None;
+    };
+    if !matching.op.is_comparison()
+        || matching.return_bool
+        || !matches!(threshold.expr, NativeExpr::Scalar(_))
+    {
+        return None;
+    }
+    let mut root = tree.root().clone();
+    let NativeExpr::Set { right, .. } = &mut root.expr else {
+        return None;
+    };
+    right.expr =
+        comparison.with_children(vec![divisor.as_ref().clone(), threshold.as_ref().clone()]);
+    let tree = NativeTree::try_new(root).ok()?;
+    matches!(input_locality(tree.root()), InputLocality::MatchingLocal(_)).then_some(tree)
 }
 
 /// The children one statement's fused node reads: prepared scans, empty frames, or the raw series
