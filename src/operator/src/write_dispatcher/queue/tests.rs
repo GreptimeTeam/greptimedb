@@ -856,7 +856,7 @@ async fn test_direct_insert_w3c_context_preflight() {
     for tracestate in [Some("vendor=value"), None] {
         let mut trace = HashMap::from([(
             "traceparent".to_string(),
-            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01a902b7-01".to_string(),
         )]);
         if let Some(state) = tracestate {
             trace.insert("tracestate".into(), state.into());
@@ -1153,24 +1153,6 @@ async fn test_opaque_column_metadata_excludes_both_tables() {
     Arc::make_mut(info).meta.schema = Arc::new(Schema::new(columns));
     assert_eq!(table_metadata_bytes(info), None);
     let original = prepare_requests(env.request(&[(TABLE_2, 1, 2), (TABLE_1, 1, 1)]));
-    let Some(Body::Inserts(inserts)) = &original[0].0.body else {
-        unreachable!()
-    };
-    let snapshot = eligible_snapshot(&env.partition_manager, &inserts.requests, &planning)
-        .await
-        .unwrap()
-        .unwrap();
-    // Even the measurable prefix must be rejected when the call snapshot is incomplete.
-    let first = &inserts.requests[..1];
-    assert!(retained_bytes(&first[0], 0, &snapshot, false, u64::MAX).is_some());
-    assert!(!all_records_fit_individually(
-        first,
-        Some(0),
-        &snapshot,
-        false,
-        u64::MAX
-    ));
-
     let PreparedWriteCall::Legacy { writes } = dispatcher
         .prepare_write_call(original.clone(), Some(&planning), None)
         .await

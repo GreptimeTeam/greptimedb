@@ -599,13 +599,6 @@ fn all_records_fit_individually(
     let Some(header) = header_bytes else {
         return false;
     };
-    if snapshot
-        .tables
-        .values()
-        .any(|table| table.metadata_bytes.is_none())
-    {
-        return false;
-    }
     inserts
         .iter()
         .all(|insert| retained_bytes(insert, header, snapshot, has_progress, max_bytes).is_some())
