@@ -94,6 +94,18 @@ pub fn merge_narthex_keys<E>(
 where
     E: From<crate::error::Error> + Send + 'static,
 {
+    Box::pin(merge_narthex_keys_with_bounds(inputs).map_ok(|(key, _)| key))
+}
+
+/// Like [`merge_narthex_keys`], returning the inclusive extrema of all input rows
+/// with the same ID. Filter individual rows first when selecting a time window.
+/// Older indexes use the caller-supplied file bounds for each row.
+pub fn merge_narthex_keys_with_bounds<E>(
+    inputs: Vec<BoxStream<'static, Result<NarthexKeyRow, E>>>,
+) -> BoxStream<'static, Result<(Vec<u8>, FileTimeRange), E>>
+where
+    E: From<crate::error::Error> + Send + 'static,
+{
     Box::pin(async_stream::try_stream! {
         let mut cursors = Vec::with_capacity(inputs.len());
         for mut input in inputs {
@@ -106,6 +118,7 @@ where
             minimum_group(&cursors, &mut group, |(row, _)| row.id());
             let first = group[0];
             let id = cursors[first].0.id();
+            let (mut min, mut max) = cursors[first].0.time_range();
             let key = cursors[first].0.sparse_key().map_err(E::from)?;
             // Advance the representative last so its labels remain available
             // while checking all equal IDs, even across consecutive blocks.
@@ -114,6 +127,9 @@ where
                     Err(E::from(invalid("conflicting labels for the same series ID")))?;
                 }
                 loop {
+                    let (lo, hi) = cursors[index].0.time_range();
+                    min = min.min(lo);
+                    max = max.max(hi);
                     let Some(next) = cursors[index].1.try_next().await? else {
                         drop(cursors.swap_remove(index));
                         break;
@@ -132,7 +148,7 @@ where
                     }
                 }
             }
-            yield key;
+            yield (key, (min, max));
         }
     })
 }

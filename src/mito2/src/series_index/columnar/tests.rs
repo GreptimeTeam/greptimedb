@@ -3003,6 +3003,21 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
     .await;
     let bytes = store.read(&part_path(&v2, 0)).await.unwrap().to_vec();
     put_part(&store, &v2, &dir, bytes).await;
+    // The streaming merge keeps both extrema, even for disjoint lifetimes.
+    let bounded = crate::access_layer::merge_narthex_keys_with_bounds(vec![
+        reader.read_key_rows((ms(50), ms(70)), None),
+        reader.read_key_rows((ms(-10), ms(20)), None),
+    ])
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    assert_eq!(
+        bounded,
+        [
+            (k1.clone(), (ms(-10), ms(70))),
+            (k2.clone(), (ms(-10), ms(70)))
+        ]
+    );
     let merged = narthex::write_series(&layer, None, meta.clone(), &[v1, v2])
         .await
         .unwrap();
