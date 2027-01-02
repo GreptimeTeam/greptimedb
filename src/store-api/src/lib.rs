@@ -14,6 +14,7 @@
 
 //! Storage related APIs
 
+pub mod cache_inspect;
 pub mod codec;
 pub mod compaction_progress;
 pub mod compaction_task;
@@ -21,6 +22,7 @@ pub mod data_source;
 pub mod index_snapshot;
 mod inspect;
 pub mod logstore;
+pub mod memory_pool;
 pub mod metadata;
 pub mod metric_engine_consts;
 pub mod metrics;

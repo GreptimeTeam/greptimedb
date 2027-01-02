@@ -150,6 +150,55 @@ async fn test_engine_offline_cleanup_closed_region() {
 }
 
 #[tokio::test]
+async fn test_engine_offline_cleanup_noop_wal_region() {
+    let mut env = TestEnv::with_prefix("offline-cleanup-noop-wal").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+
+    let region_id = RegionId::new(1, 1);
+    let mut request = CreateRequestBuilder::new().build();
+    request.options.insert(
+        common_wal::options::WAL_OPTIONS_KEY.to_string(),
+        serde_json::to_string(&common_wal::options::WalOptions::Noop).unwrap(),
+    );
+    let region_dir = region_dir_from_table_dir(&request.table_dir, region_id, request.path_type);
+    let object_store = env.get_object_store().unwrap();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: rows_schema(&request),
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Close(RegionCloseRequest::default()),
+        )
+        .await
+        .unwrap();
+
+    let cleanup_request = RegionCleanUpRequest {
+        engine: String::new(),
+        table_dir: request.table_dir,
+        path_type: request.path_type,
+        options: request.options,
+    };
+    for _ in 0..2 {
+        engine
+            .handle_request(region_id, RegionRequest::CleanUp(cleanup_request.clone()))
+            .await
+            .unwrap();
+    }
+    assert!(!object_store.exists(&region_dir).await.unwrap());
+}
+
+#[tokio::test]
 async fn test_engine_offline_cleanup_rejects_opened_region() {
     let mut env = TestEnv::with_prefix("offline-cleanup-opened").await;
     let engine = env.create_engine(MitoConfig::default()).await;
@@ -1278,7 +1327,7 @@ async fn test_open_backfills_partition_expr_with_fetcher(#[case] staging: bool) 
     let manifest = engine
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(
@@ -1398,7 +1447,7 @@ async fn test_reopen_region_with_compressed_manifest_cache() {
     let mut env = TestEnv::new().await;
     let engine = env
         .create_engine(MitoConfig {
-            enable_write_cache: true,
+            enable_write_cache: Some(true),
             compress_manifest: true,
             manifest_checkpoint_distance: 1,
             ..Default::default()
@@ -1425,7 +1474,7 @@ async fn test_reopen_region_with_compressed_manifest_cache() {
         flush_region(&engine, region_id, None).await;
     }
     let region = engine.get_region(region_id).unwrap();
-    let mut manager = region.manifest_ctx.manifest_manager.write().await;
+    let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
     tokio::time::timeout(
         Duration::from_secs(10),
         manager.wait_for_pending_checkpoint(),

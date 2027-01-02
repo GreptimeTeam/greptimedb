@@ -232,11 +232,7 @@ impl RemoteUnitScheduler {
     /// include it; reloading the region from the manifest restores that state
     /// instead of trusting a failed callback.
     async fn fence_claimed_publication(&self) {
-        let mut manager = self.region.manifest_ctx.manifest_manager.write().await;
-        self.region
-            .manifest_ctx
-            .fence_for_reload(&mut manager, self.region.region_id)
-            .await;
+        self.region.region_ctx.fence_for_reload().await;
     }
 
     fn build_job(&self, unit: &CompactionUnit, permit: RemotePublication) -> RemoteJob {
@@ -309,7 +305,7 @@ mod tests {
     use crate::compaction::scheduler::state::{CompactingFiles, CompactionExecution};
     use crate::engine::region_hook::{RegionHook, RegionHookRef, SstFileInfo};
     use crate::error::Error;
-    use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+    use crate::manifest::action::RegionEdit;
     use crate::request::{
         BackgroundNotify, CompactionUnitNotification, WorkerRequest, WorkerRequestWithTime,
     };
@@ -396,13 +392,12 @@ mod tests {
         };
         // The proposed removal is otherwise valid: only revocation can reject it.
         region
-            .manifest_ctx
-            .update_manifest_for_compaction(RegionMetaActionList::with_action(
-                RegionMetaAction::Edit(RegionEdit {
-                    files_to_add: vec![meta.clone().into()],
-                    ..Default::default()
-                }),
-            ))
+            .region_ctx
+            .manifest_writer()
+            .compaction(RegionEdit {
+                files_to_add: vec![meta.clone().into()],
+                ..Default::default()
+            })
             .await
             .unwrap();
         let file = FileHandle::new(meta.clone(), new_noop_file_purger());
@@ -461,7 +456,7 @@ mod tests {
             "unexpected terminal notification"
         );
         assert!(
-            !late.manifest_ctx.is_reload_pending(),
+            !late.region_ctx.state_control_for_test().is_reload_pending(),
             "a submission without a claim must not fence"
         );
         let output = MergeOutput {
@@ -542,6 +537,7 @@ mod tests {
                 filter_deleted: false,
                 flushed_sequence: 0,
                 output_time_range: None,
+                unselected_ranges: None,
             }],
             time_window_size: 3600,
             ..Default::default()
@@ -581,13 +577,12 @@ mod tests {
             ..Default::default()
         };
         region
-            .manifest_ctx
-            .update_manifest_for_compaction(RegionMetaActionList::with_action(
-                RegionMetaAction::Edit(RegionEdit {
-                    files_to_add: vec![a.clone().into(), b.clone().into()],
-                    ..Default::default()
-                }),
-            ))
+            .region_ctx
+            .manifest_writer()
+            .compaction(RegionEdit {
+                files_to_add: vec![a.clone().into(), b.clone().into()],
+                ..Default::default()
+            })
             .await
             .unwrap();
         let hook = Arc::new(BlockingHook::default());
@@ -659,13 +654,18 @@ mod tests {
         assert!(
             matches!(err.as_ref(), Error::RemoteCompaction { reason, .. } if reason.contains("notifier dropped"))
         );
-        assert!(region.manifest_ctx.is_reload_pending());
+        assert!(
+            region
+                .region_ctx
+                .state_control_for_test()
+                .is_reload_pending()
+        );
 
         if blocked {
             hook.resume.notify_one();
             assert!(publish.take().unwrap().await.unwrap().is_err());
         }
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         assert_eq!(
             blocked,
             manifest.files.keys().all(|id| *id != output_meta.file_id)

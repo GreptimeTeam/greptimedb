@@ -47,6 +47,8 @@ use crate::metrics::{COMPACTION_STAGE_ELAPSED, FLUSH_ELAPSED, TAIL_REPLAY_ELAPSE
 use crate::read::FlatSource;
 use crate::region::options::IndexOptions;
 use crate::series_index::samples::bulk::NarthexBulkPart;
+#[cfg(feature = "enterprise")]
+use crate::series_index::samples::bulk::NarthexPartWriteThrough;
 use crate::sst::file::{FileHandle, FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -59,9 +61,12 @@ use crate::sst::parquet::writer::{ParquetWriter, SstWriteContext};
 use crate::sst::parquet::{SstInfo, WriteOptions};
 use crate::sst::{DEFAULT_WRITE_CONCURRENCY, FormatType};
 
+#[cfg(feature = "enterprise")]
+pub use crate::sst::narthex::write_narthex_pair_with_remote_cache;
 pub use crate::sst::narthex::{
     NarthexPairWriteOutput, NarthexSeriesCacheOptions, NarthexSeriesWriter, SamplesRowObserver,
-    write_narthex_pair, write_narthex_pair_with_cache, write_narthex_pair_with_observer,
+    read_narthex_keys, read_narthex_keys_with_bounds, read_narthex_samples, write_narthex_pair,
+    write_narthex_pair_with_cache, write_narthex_pair_with_observer,
     write_narthex_pair_with_observer_and_cache, write_narthex_samples,
 };
 
@@ -621,12 +626,16 @@ impl AccessLayer {
     }
 
     /// Uploads the complete sample parts before making their codec manifest available.
+    ///
+    /// `remote_write` only adds a best-effort copy of the uploaded parts to the shared
+    /// cache; the object store stays authoritative.
     pub(crate) async fn put_narthex_part(
         &self,
         region: RegionId,
         artifact: &NarthexBulkPart,
         cache_manager: &CacheManagerRef,
         preserve_existing: bool,
+        #[cfg(feature = "enterprise")] remote_write: Option<NarthexPartWriteThrough<'_>>,
     ) -> Result<()> {
         let prefix = crate::sst::location::narthex_samples_dir(
             &self.build_region_dir(region),
@@ -639,6 +648,8 @@ impl AccessLayer {
                 region,
                 cache_manager.write_cache().map(Arc::as_ref),
                 preserve_existing,
+                #[cfg(feature = "enterprise")]
+                remote_write,
             )
             .await
     }
@@ -658,15 +669,23 @@ impl AccessLayer {
         index_build_params: Option<EncodedSstIndexBuildParams>,
         preserve_existing: bool,
         metrics: &mut Metrics,
+        #[cfg(feature = "enterprise")] context: SstWriteContext,
     ) -> Result<()> {
         let region_file_id = RegionFileId::new(region_id, sst_info.file_id);
+        let path_provider = RegionFilePathFactory::new(self.table_dir.clone(), self.path_type);
+        #[cfg(feature = "enterprise")]
+        let bypass = context
+            .remote_write
+            .as_ref()
+            .filter(|ctx| ctx.matches_window(sst_info.time_range.1))
+            .map(|ctx| {
+                let path = path_provider.build_sst_file_path(region_file_id);
+                crate::cache::remote_write::RemoteSstBypass::open(ctx, path, region_id)
+            });
         if let Some(write_cache) = cache_manager.write_cache() {
             // Write to cache and upload to remote store
             let upload_request = SstUploadRequest {
-                dest_path_provider: RegionFilePathFactory::new(
-                    self.table_dir.clone(),
-                    self.path_type,
-                ),
+                dest_path_provider: path_provider,
                 remote_store: self.object_store.clone(),
             };
             write_cache
@@ -679,27 +698,29 @@ impl AccessLayer {
                     index_build_params,
                     preserve_existing,
                     metrics,
+                    #[cfg(feature = "enterprise")]
+                    bypass.as_deref(),
                 )
-                .await
+                .await?;
         } else {
             let start = Instant::now();
-            let cleaner =
-                TempFileCleaner::new(region_file_id.region_id(), self.object_store.clone());
-            let path_provider = RegionFilePathFactory::new(self.table_dir.clone(), self.path_type);
             let sst_file_path = path_provider.build_sst_file_path(region_file_id);
-            let mut writer = self
+            #[cfg(feature = "enterprise")]
+            if let Some(bypass) = &bypass {
+                bypass.write(data);
+            }
+            // OpenDAL's write_with aborts the upload if writing or closing the SST fails.
+            if let Err(err) = self
                 .object_store
-                .writer_with(&sst_file_path)
+                .write_with(&sst_file_path, data.clone())
                 .chunk(write_buffer_size.as_bytes() as usize)
                 .concurrent(DEFAULT_WRITE_CONCURRENCY)
                 .await
-                .context(OpenDalSnafu)?;
-            if let Err(err) = writer.write(data.clone()).await.context(OpenDalSnafu) {
-                cleaner.clean_by_file_id(region_file_id.file_id()).await;
-                return Err(err);
-            }
-            if let Err(err) = writer.close().await.context(OpenDalSnafu) {
-                cleaner.clean_by_file_id(region_file_id.file_id()).await;
+                .context(OpenDalSnafu)
+            {
+                TempFileCleaner::new(region_id, self.object_store.clone())
+                    .clean_by_file_id(sst_info.file_id)
+                    .await;
                 return Err(err);
             }
             metrics.write_batch = start.elapsed();
@@ -716,8 +737,17 @@ impl AccessLayer {
                     build_index_from_parquet_bytes(&builder, region_file_id, data).await;
                 metrics.update_index = start.elapsed();
             }
-            Ok(())
         }
+        #[cfg(feature = "enterprise")]
+        if let Some(bypass) = bypass
+            && !context
+                .cancellation
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+        {
+            bypass.finish(sst_info.file_size, sst_info.time_range.1);
+        }
+        Ok(())
     }
 
     /// Lists the SST entries from the storage layer in the table directory.
@@ -931,6 +961,12 @@ impl TempFileCleaner {
 }
 
 pub(crate) async fn new_fs_cache_store(root: &str) -> Result<ObjectStore> {
+    clean_fs_cache_dirs(root).await?;
+    build_fs_cache_store(root)
+}
+
+/// Removes the staging areas a previous process may have left below a local cache root.
+async fn clean_fs_cache_dirs(root: &str) -> Result<()> {
     // Preserve native filesystem prefixes such as Windows UNC shares.
     let atomic_write_dir = Path::new(root).join(ATOMIC_WRITE_DIR);
     clean_dir(&atomic_write_dir.to_string_lossy()).await?;
@@ -943,7 +979,15 @@ pub(crate) async fn new_fs_cache_store(root: &str) -> Result<ObjectStore> {
     // Compatible code. Remove this after a major release.
     let old_atomic_temp_dir = join_dir(root, OLD_ATOMIC_WRITE_DIR);
     clean_dir(&old_atomic_temp_dir).await?;
+    Ok(())
+}
 
+/// Builds the local store for a cache root.
+///
+/// OpenDAL reads the root and creates `atomic_write_dir` synchronously, so a caller on an async
+/// task must run this on a blocking worker.
+pub(crate) fn build_fs_cache_store(root: &str) -> Result<ObjectStore> {
+    let atomic_write_dir = Path::new(root).join(ATOMIC_WRITE_DIR);
     let builder = Fs::default()
         .root(root)
         .atomic_write_dir(&atomic_write_dir.to_string_lossy());
@@ -1047,11 +1091,13 @@ impl FilePathProvider for RegionFilePathFactory {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Mutex;
 
     use bytes::Bytes;
     use common_test_util::temp_dir::create_temp_dir;
     use object_store::layers::mock::{
-        Buffer, Error as MockError, Metadata, MockLayerBuilder, Result as MockResult, Write,
+        Buffer, Error as MockError, Metadata, MockLayerBuilder, ObservedWriter,
+        Result as MockResult, Write, WriterObservations,
     };
     use object_store::services::Memory;
 
@@ -1114,6 +1160,8 @@ mod tests {
                 None,
                 false,
                 &mut Metrics::new(WriteType::Flush),
+                #[cfg(feature = "enterprise")]
+                Default::default(),
             )
             .await
             .unwrap();
@@ -1135,10 +1183,17 @@ mod tests {
         }
     }
 
-    struct FailingCloseWriter;
+    struct FailingSstWriter {
+        fail_second_write: bool,
+        wrote_chunk: bool,
+    }
 
-    impl Write for FailingCloseWriter {
+    impl Write for FailingSstWriter {
         async fn write(&mut self, _bs: Buffer) -> MockResult<()> {
+            if self.fail_second_write && self.wrote_chunk {
+                return Err(MockError::new(ErrorKind::Unexpected, "failed to write"));
+            }
+            self.wrote_chunk = true;
             Ok(())
         }
 
@@ -1151,12 +1206,28 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::write(true, "failed to write")]
+    #[case::close(false, "failed to close")]
     #[tokio::test]
-    async fn test_failed_put_of_published_sst_keeps_running_index_write() {
+    async fn test_failed_direct_sst_upload_aborts_and_keeps_running_index_write(
+        #[case] fail_second_write: bool,
+        #[case] expected_error: &str,
+    ) {
         let env = TestEnv::new().await;
         let store = ObjectStore::new(Memory::default()).unwrap();
+        let observations = Arc::new(Mutex::new(WriterObservations::default()));
+        let observed = observations.clone();
         let failing_layer = MockLayerBuilder::default()
-            .writer_factory(Arc::new(|_, _, _| Box::new(FailingCloseWriter)))
+            .writer_factory(Arc::new(move |_, _, _| {
+                Box::new(ObservedWriter::new(
+                    Box::new(FailingSstWriter {
+                        fail_second_write,
+                        wrote_chunk: false,
+                    }),
+                    observed.clone(),
+                ))
+            }))
             .build()
             .unwrap();
         let access_layer = AccessLayer::new(
@@ -1182,14 +1253,21 @@ mod tests {
                     ..Default::default()
                 },
                 &Arc::new(CacheManager::default()),
-                ReadableSize::mb(1),
+                // Leave a third chunk buffered so the second write happens before close.
+                ReadableSize(1),
                 None,
                 true,
                 &mut Metrics::new(WriteType::Flush),
+                #[cfg(feature = "enterprise")]
+                Default::default(),
             )
             .await
             .unwrap_err();
-        assert!(format!("{err:?}").contains("failed to close"), "{err:?}");
+        let crate::error::Error::OpenDal { error, .. } = err else {
+            panic!("expected OpenDAL error, got {err:?}");
+        };
+        assert_eq!(expected_error, error.message());
+        assert_eq!(1, observations.lock().unwrap().abort_calls);
         assert!(store.exists(&index_temp_file).await.unwrap());
     }
 
@@ -1288,13 +1366,13 @@ mod tests {
             .read_sst(file)
             .cache(CacheStrategy::Compaction(cache));
         let mut cold = MetadataCacheMetrics::default();
-        let (first, _) = reader
+        let first = reader
             .read_parquet_metadata(&path, info.file_size, &mut cold, PageIndexPolicy::Skip)
             .await
             .unwrap();
         assert_eq!(input_only, cold.num_reads > 0);
         let mut warm = MetadataCacheMetrics::default();
-        let (second, _) = reader
+        let second = reader
             .read_parquet_metadata(&path, info.file_size, &mut warm, PageIndexPolicy::Skip)
             .await
             .unwrap();
@@ -1380,7 +1458,8 @@ mod tests {
                 SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
                     cancellation: Some(cancellation),
-                    ..Default::default()
+                    #[cfg(feature = "enterprise")]
+                    remote_write: None,
                 },
             )
             .await;

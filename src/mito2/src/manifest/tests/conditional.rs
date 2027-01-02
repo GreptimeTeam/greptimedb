@@ -45,7 +45,7 @@ use crate::manifest::storage::{
 use crate::manifest::tests::utils::{basic_region_metadata, fail_manifest_reads_layer};
 use crate::sst::FormatType;
 use crate::sst::file::{FileMeta, FileMetaRef};
-use crate::test_util::{DeltaFaults, encode_delta, nop_action};
+use crate::test_util::{DeltaFaults, encode_delta, nop_action, owner_edit};
 
 fn temp_store() -> (TempDir, ObjectStore) {
     let dir = create_temp_dir("");
@@ -399,12 +399,14 @@ async fn test_recovery_with_a_legacy_gap(
 
 #[derive(Clone, Copy)]
 enum Cleanup {
+    DeleteBeforeRead,
     Recreate,
     DeleteAll,
     KeepLatest,
 }
 
 #[rstest]
+#[case::deleted_after_list(11, Cleanup::DeleteBeforeRead)]
 #[case::recreated(11, Cleanup::Recreate)]
 #[case::empty_after_checkpoint(11, Cleanup::DeleteAll)]
 #[case::empty_from_zero(0, Cleanup::DeleteAll)]
@@ -440,7 +442,7 @@ async fn test_checkpoint_advances_during_open(#[case] start: u64, #[case] cleanu
         }
     };
     let mut layer = MockLayerBuilder::default();
-    if matches!(cleanup, Cleanup::Recreate) {
+    if matches!(cleanup, Cleanup::Recreate | Cleanup::DeleteBeforeRead) {
         layer.reader_factory(Arc::new(move |path, _, inner| {
             if path == delta_key(start).trim_start_matches('/') {
                 publish();
@@ -466,12 +468,19 @@ async fn test_checkpoint_advances_during_open(#[case] start: u64, #[case] cleanu
             .layer(fail_manifest_reads_layer(is_delta_file));
     }
     let error = try_open(opts.clone()).await.unwrap_err();
-    assert!(
-        matches!(error, Error::ManifestCheckpointAdvanced {
-        replay_start_version, checkpoint_version, ..
-    } if replay_start_version == start && checkpoint_version == latest),
-        "{error:?}"
-    );
+    if matches!(cleanup, Cleanup::DeleteBeforeRead) {
+        assert!(
+            matches!(error, Error::ManifestDeltaNotFound { version, .. } if version == start),
+            "{error:?}"
+        );
+    } else {
+        assert!(
+            matches!(error, Error::ManifestCheckpointAdvanced {
+                replay_start_version, checkpoint_version, ..
+            } if replay_start_version == start && checkpoint_version == latest),
+            "{error:?}"
+        );
+    }
     assert_eq!(StatusCode::StorageUnavailable, error.status_code());
     assert!(error.retry_hint().is_retryable());
     let key = delta_key(start);
@@ -686,11 +695,14 @@ async fn test_staged_commit_retry_writes_same_content() {
     manager.update(import(imported), true).await.unwrap();
     let empty = RegionMetaActionList::with_action(RegionMetaAction::Edit(Default::default()));
     manager.update(empty, true).await.unwrap();
-    let refused = manager.update(import(FileId::random()), true).await;
-    assert!(
-        matches!(refused, Err(Error::EndStagingPending { .. })),
-        "{refused:?}"
-    );
+    let owner = RegionMetaActionList::with_action(RegionMetaAction::Edit(owner_edit()));
+    for actions in [import(FileId::random()), owner] {
+        let refused = manager.update(actions, true).await;
+        assert!(
+            matches!(refused, Err(Error::EndStagingPending { .. })),
+            "{refused:?}"
+        );
+    }
 
     // The retry writes the same content, so it recognizes its own landed write.
     assert_eq!(1, manager.commit_staged(|| false).await.unwrap().0);

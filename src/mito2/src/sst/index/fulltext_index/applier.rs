@@ -18,9 +18,15 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
-use common_base::range_read::RangeReader;
-use common_base::term_token::{extract_like_probes, extract_regex_probes, extract_term_probes};
+use async_trait::async_trait;
+use bytes::Bytes;
+use common_base::range_read::{Metadata, RangeReader};
+use common_base::term_token::{
+    extract_like_probes, extract_regex_probes, extract_term_probes, has_whole_edge_tokens,
+    is_token_before_cjk_bigrams, tokenize,
+};
 use common_telemetry::{tracing, warn};
+use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::{FulltextBackend, FulltextOptions};
 use index::bloom_filter::applier::{BloomFilterApplier, InListPredicate};
 use index::bloom_filter::reader::{BloomFilterReadMetrics, BloomFilterReaderImpl};
@@ -36,6 +42,7 @@ use roaring::RoaringBitmap;
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadata;
 use store_api::region_request::PathType;
+use store_api::storage::ColumnId;
 
 use crate::access_layer::{RegionFilePathFactory, WriteCachePathProvider};
 use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
@@ -47,10 +54,13 @@ use crate::error::{
     PuffinReadBlobSnafu, Result,
 };
 use crate::metrics::INDEX_APPLY_ELAPSED;
-use crate::sst::file::RegionIndexId;
+use crate::sst::file::{FileMeta, IndexType, RegionIndexId};
 use crate::sst::index::column::fulltext_target_options;
 use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, OrBranchLeaf};
-use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_NATIVE};
+use crate::sst::index::fulltext_index::{
+    FULLTEXT_NATIVE_VERSION, INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_BLOOM_V2,
+    INDEX_BLOB_TYPE_NATIVE,
+};
 use crate::sst::index::puffin_manager::{
     PuffinManagerFactory, SstPuffinBlob, SstPuffinManager, SstPuffinReader,
 };
@@ -129,6 +139,29 @@ pub struct FulltextIndexApplier {
 
 pub type FulltextIndexApplierRef = Arc<FulltextIndexApplier>;
 
+/// A native blob read directly or through the page cache.
+enum NativeSource<R> {
+    Direct(R),
+    Cached(CachedFulltextNativeReader<R>),
+}
+
+#[async_trait]
+impl<R: RangeReader> RangeReader for NativeSource<R> {
+    async fn metadata(&self) -> std::io::Result<Metadata> {
+        match self {
+            Self::Direct(reader) => reader.metadata().await,
+            Self::Cached(reader) => reader.metadata().await,
+        }
+    }
+
+    async fn read(&self, range: Range<u64>) -> std::io::Result<Bytes> {
+        match self {
+            Self::Direct(reader) => reader.read(range).await,
+            Self::Cached(reader) => reader.read(range).await,
+        }
+    }
+}
+
 impl FulltextIndexApplier {
     /// Creates a new `FulltextIndexApplier`.
     pub fn new(
@@ -160,23 +193,25 @@ impl FulltextIndexApplier {
         }
     }
 
-    /// Keeps ordinary string columns and JSON paths with compatible saved fulltext settings.
+    /// Keeps the targets whose column in this SST has the type the index needs
+    /// and whose recorded index, if any, has the expected backend.
     /// Returns `None` when no compatible request remains for this SST.
     pub fn compatible_requests_for_sst(
         &self,
         metadata: &RegionMetadata,
+        file: &FileMeta,
     ) -> Option<Arc<BTreeMap<IndexTarget, FulltextRequest>>> {
         if self
             .requests
             .keys()
-            .all(|target| self.is_target_compatible(metadata, target))
+            .all(|target| self.is_target_compatible(metadata, file, target))
         {
             return Some(self.requests.clone());
         }
         let requests: BTreeMap<_, _> = self
             .requests
             .iter()
-            .filter(|(target, _)| self.is_target_compatible(metadata, target))
+            .filter(|(target, _)| self.is_target_compatible(metadata, file, target))
             .map(|(target, request)| (target.clone(), request.clone()))
             .collect();
         if requests.is_empty() {
@@ -215,27 +250,47 @@ impl FulltextIndexApplier {
         self
     }
 
-    fn is_target_compatible(&self, metadata: &RegionMetadata, target: &IndexTarget) -> bool {
+    fn is_target_compatible(
+        &self,
+        metadata: &RegionMetadata,
+        file: &FileMeta,
+        target: &IndexTarget,
+    ) -> bool {
         let Some(expected) = self.expected_options.get(target) else {
             return false;
         };
-        if let IndexTarget::ColumnId(id) = target {
-            // Rebuilding an ordinary column's index does not update Parquet metadata.
-            // Check only its type here; index readers use the actual blob's config.
-            return metadata
-                .column_by_id(*id)
-                .is_some_and(|column| column.column_schema.data_type.is_string());
-        }
-        let Some(actual) = fulltext_target_options(metadata, target)
-            .inspect_err(|err| warn!(err; "Failed to resolve SST fulltext options for {target:?}"))
-            .ok()
-            .flatten()
-        else {
-            return false;
+        // A rebuild doesn't update the Parquet metadata, so check only the
+        // column type here. The expected backend picks the blob, and index
+        // readers use that blob's own config.
+        let data_type = |id| {
+            metadata
+                .column_by_id(id)
+                .map(|column| &column.column_schema.data_type)
         };
-        // JSON path hints can change backend and case sensitivity. Neither index
-        // depends on the analyzer.
-        expected.backend == actual.backend && expected.case_sensitive == actual.case_sensitive
+        let (column_id, json_path, type_ok) = match target {
+            IndexTarget::ColumnId(id) => (
+                *id,
+                None,
+                data_type(*id).is_some_and(ConcreteDataType::is_string),
+            ),
+            IndexTarget::JsonPath(path) => (
+                path.column_id(),
+                Some(path.path()),
+                data_type(path.column_id()).is_some_and(ConcreteDataType::is_json2),
+            ),
+        };
+        // A recorded format version tells the blob type without reading the
+        // Puffin file, which a missing blob would download for nothing. Version
+        // 0 is not recorded, so the blob is probed.
+        let other_backend = file.indexes.iter().any(|index| {
+            index.column_id == column_id
+                && index.json_path.as_deref() == json_path
+                && index.created_indexes.contains(&IndexType::FulltextIndex)
+                && index.fulltext_bloom_version != 0
+                && (index.fulltext_bloom_version == FULLTEXT_NATIVE_VERSION)
+                    != (expected.backend == FulltextBackend::Tantivy)
+        });
+        type_ok && !other_backend
     }
 }
 
@@ -338,18 +393,20 @@ impl FulltextIndexApplier {
         mut metrics: Option<&mut FulltextIndexApplyMetrics>,
     ) -> Result<bool> {
         let target_key = target.encode();
-        let blob_key = format!("{INDEX_BLOB_TYPE_BLOOM}-{target_key}");
-        let Some((file_key, reader)) = self
+        let blob_keys = [INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_BLOOM_V2]
+            .map(|blob_type| format!("{blob_type}-{target_key}"));
+        let Some((key_index, file_key, reader)) = self
             .index_source
-            .blob(file_id, &blob_key, file_size_hint, metrics.as_deref_mut())
+            .blob(file_id, &blob_keys, file_size_hint, metrics.as_deref_mut())
             .await?
         else {
             return Ok(false);
         };
+        let before_cjk_bigrams = key_index == 1;
         let config =
             Config::from_blob_metadata(reader.metadata()).context(ApplyFulltextIndexSnafu)?;
 
-        let predicates = Self::request_to_predicates(request, &config);
+        let predicates = Self::request_to_predicates(request, &config, before_cjk_bigrams);
         if predicates.is_empty() {
             // Nothing to prune with, so skip the bloom filter read of this column.
             return Ok(false);
@@ -404,35 +461,15 @@ impl FulltextIndexApplier {
         output: &mut [(usize, Vec<Range<usize>>)],
         metrics: Option<&mut FulltextIndexApplyMetrics>,
     ) -> Result<bool> {
-        let blob_key = format!("{INDEX_BLOB_TYPE_NATIVE}-{}", target.encode());
         // Files written before the native index, or whose data did not fit it,
         // have no such blob; they are scanned without pruning.
-        let Some((file_key, blob)) = self
-            .index_source
-            .blob(file_id, &blob_key, file_size_hint, metrics)
+        let Some(source) = self
+            .native_source(file_id, file_size_hint, target, metrics)
             .await?
         else {
             return Ok(false);
         };
-        let source = blob.reader().await.context(PuffinBuildReaderSnafu)?;
-        let rows = match &self.bloom_filter_index_cache {
-            Some(cache) => {
-                let blob_size = source
-                    .metadata()
-                    .await
-                    .context(MetadataSnafu)?
-                    .content_length;
-                let source = CachedFulltextNativeReader::new(
-                    file_key,
-                    target.clone(),
-                    blob_size,
-                    source,
-                    cache.clone(),
-                );
-                Self::native_rows(&source, file_rows, request).await
-            }
-            None => Self::native_rows(&source, file_rows, request).await,
-        };
+        let rows = Self::native_rows(&source, file_rows, request).await;
         let rows = match rows {
             Ok(Some(rows)) => rows,
             Ok(None) => return Ok(false),
@@ -446,6 +483,139 @@ impl FulltextIndexApplier {
         };
         intersect_rows(&rows, output);
         Ok(true)
+    }
+
+    /// Returns the rows of the file whose lowered text holds a term of every
+    /// clause and no negative term. Each term is a lowercase native token or
+    /// a phrase. Returns `None` when the file's postings can't prove
+    /// them, including a phrase in a file without positions.
+    pub async fn exact_term_rows(
+        &self,
+        file_id: RegionIndexId,
+        file_size_hint: Option<u64>,
+        file_rows: usize,
+        column_id: ColumnId,
+        clauses: &[Vec<String>],
+        negatives: &[String],
+    ) -> Result<Option<RoaringBitmap>> {
+        let target = IndexTarget::ColumnId(column_id);
+        let Some(source) = self
+            .native_source(file_id, file_size_hint, &target, None)
+            .await?
+        else {
+            return Ok(None);
+        };
+        match Self::native_term_rows(&source, file_rows, clauses, negatives).await {
+            Ok(rows) => Ok(rows),
+            Err(err) if is_invalid_native_index(&err) => {
+                warn!(err; "Ignore the invalid native fulltext index of {target:?} in {file_id}");
+                Ok(None)
+            }
+            Err(err) => Err(err).context(ApplyFulltextIndexSnafu),
+        }
+    }
+
+    async fn native_term_rows(
+        source: &impl RangeReader,
+        file_rows: usize,
+        clauses: &[Vec<String>],
+        negatives: &[String],
+    ) -> IndexResult<Option<RoaringBitmap>> {
+        let reader = NativeIndexReader::open(source, file_rows).await?;
+        // A case-sensitive file holds the original tokens; `lower(column)`
+        // would need every case variant of each term.
+        if reader.case_sensitive() {
+            return Ok(None);
+        }
+        // An unindexed term may be in rows its lookup misses. `phrase` checks
+        // the words of a phrase.
+        if clauses
+            .iter()
+            .flatten()
+            .chain(negatives)
+            .any(|term| is_native_token(term) && !is_indexed_term(term))
+        {
+            return Ok(None);
+        }
+        let mut rows: Option<RoaringBitmap> = None;
+        for clause in clauses {
+            let mut hits = RoaringBitmap::new();
+            for term in clause {
+                let Some(term_rows) = Self::term_rows(&reader, term).await? else {
+                    return Ok(None);
+                };
+                hits |= term_rows;
+            }
+            let hits = match rows.take() {
+                Some(rows) => rows & hits,
+                None => hits,
+            };
+            if hits.is_empty() {
+                return Ok(Some(hits));
+            }
+            rows = Some(hits);
+        }
+        // Without a positive clause the complement would include NULL rows.
+        let Some(mut rows) = rows else {
+            return Ok(None);
+        };
+        for term in negatives {
+            let Some(term_rows) = Self::term_rows(&reader, term).await? else {
+                return Ok(None);
+            };
+            rows -= term_rows;
+            if rows.is_empty() {
+                break;
+            }
+        }
+        Ok(Some(rows))
+    }
+
+    /// Returns the rows holding `term`, or `None` if it is a phrase the
+    /// file's positions can't decide.
+    async fn term_rows<R: RangeReader>(
+        reader: &NativeIndexReader<'_, R>,
+        term: &str,
+    ) -> IndexResult<Option<RoaringBitmap>> {
+        if is_native_token(term) {
+            Ok(Some(reader.find(term).await?))
+        } else {
+            reader.phrase(term).await
+        }
+    }
+
+    /// Opens the target's native blob, through the page cache when one is set.
+    async fn native_source(
+        &self,
+        file_id: RegionIndexId,
+        file_size_hint: Option<u64>,
+        target: &IndexTarget,
+        metrics: Option<&mut FulltextIndexApplyMetrics>,
+    ) -> Result<Option<NativeSource<impl RangeReader + use<>>>> {
+        let blob_key = format!("{INDEX_BLOB_TYPE_NATIVE}-{}", target.encode());
+        let Some((_, file_key, blob)) = self
+            .index_source
+            .blob(file_id, &[blob_key], file_size_hint, metrics)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let source = blob.reader().await.context(PuffinBuildReaderSnafu)?;
+        let Some(cache) = &self.bloom_filter_index_cache else {
+            return Ok(Some(NativeSource::Direct(source)));
+        };
+        let blob_size = source
+            .metadata()
+            .await
+            .context(MetadataSnafu)?
+            .content_length;
+        Ok(Some(NativeSource::Cached(CachedFulltextNativeReader::new(
+            file_key,
+            target.clone(),
+            blob_size,
+            source,
+            cache.clone(),
+        ))))
     }
 
     /// Returns the rows that can satisfy `request`, or `None` if no part of it
@@ -481,7 +651,7 @@ impl FulltextIndexApplier {
             case_sensitive: reader.case_sensitive(),
             ..Default::default()
         };
-        let predicates = Self::request_to_predicates(&request, &config);
+        let predicates = Self::request_to_predicates(&request, &config, false);
         if predicates.is_empty() {
             return Ok(None);
         }
@@ -562,17 +732,24 @@ impl FulltextIndexApplier {
     /// An `OR` group is distributed into CNF. A branch of several probes needs all of
     /// them, so `(a AND b) OR c` becomes `(a OR c) AND (b OR c)`: each clause holds one
     /// probe of every branch, which the bloom filter applier reads as a disjunction.
-    fn request_to_predicates(request: &FulltextRequest, config: &Config) -> Vec<InListPredicate> {
+    ///
+    /// `before_cjk_bigrams` keeps only the probes that blobs written before kana and
+    /// Hangul runs were split into bigrams also store.
+    fn request_to_predicates(
+        request: &FulltextRequest,
+        config: &Config,
+        before_cjk_bigrams: bool,
+    ) -> Vec<InListPredicate> {
         // Probes of a lowercased column come from lowercased text and are indexed as is;
         // a case-sensitive index has no tokens of the lowercased text.
         let probes = |col_lowered: bool, probes: Vec<String>| -> Vec<Vec<u8>> {
+            let probes = probes
+                .into_iter()
+                .filter(|p| !before_cjk_bigrams || is_token_before_cjk_bigrams(p));
             match (col_lowered, config.case_sensitive) {
                 (true, true) => vec![],
-                (false, false) => probes
-                    .iter()
-                    .map(|p| p.to_lowercase().into_bytes())
-                    .collect(),
-                _ => probes.into_iter().map(String::into_bytes).collect(),
+                (false, false) => probes.map(|p| p.to_lowercase().into_bytes()).collect(),
+                _ => probes.map(String::into_bytes).collect(),
             }
         };
         let term_probes = request
@@ -697,6 +874,13 @@ fn intersect_rows(rows: &RoaringBitmap, output: &mut [(usize, Vec<Range<usize>>)
     }
 }
 
+/// A blob found by [`IndexSource::blob`]: the position of its key, the file key and the blob.
+type FoundBlob = (
+    usize,
+    PuffinFileKey<RegionIndexId>,
+    GuardWithMetadata<SstPuffinBlob>,
+);
+
 /// The source of the index.
 #[derive(Clone)]
 struct IndexSource {
@@ -765,21 +949,18 @@ impl IndexSource {
         self.puffin_metadata_cache = puffin_metadata_cache;
     }
 
-    /// Returns the blob with the specified key from local cache or remote store.
+    /// Returns the first of `keys` present in the file, with its position in
+    /// `keys`, from local cache or remote store. All keys are probed on one
+    /// reader so the file metadata is read once.
     ///
-    /// Returns `None` if the blob is not found.
+    /// Returns `None` if no blob is found.
     async fn blob(
         &self,
         file_id: RegionIndexId,
-        key: &str,
+        keys: &[String],
         file_size_hint: Option<u64>,
         metrics: Option<&mut FulltextIndexApplyMetrics>,
-    ) -> Result<
-        Option<(
-            PuffinFileKey<RegionIndexId>,
-            GuardWithMetadata<SstPuffinBlob>,
-        )>,
-    > {
+    ) -> Result<Option<FoundBlob>> {
         let (reader, fallbacked) = self.ensure_reader(file_id, file_size_hint).await?;
 
         // Track cache miss if fallbacked to remote
@@ -787,25 +968,31 @@ impl IndexSource {
             m.blob_cache_miss += 1;
         }
 
-        let res = reader.blob(key).await;
-        match res {
-            Ok(blob) => Ok(Some((reader.file_key(), blob))),
-            Err(err) if err.is_blob_not_found() => Ok(None),
+        match Self::first_blob(&reader, keys).await {
+            Ok(found) => Ok(found),
+            Err(err) if fallbacked => Err(err).context(PuffinReadBlobSnafu),
             Err(err) => {
-                if fallbacked {
-                    Err(err).context(PuffinReadBlobSnafu)
-                } else {
-                    warn!(err; "An unexpected error occurred while reading the cached index file. Fallback to remote index file.");
-                    let reader = self.build_remote(file_id, file_size_hint).await?;
-                    let res = reader.blob(key).await;
-                    match res {
-                        Ok(blob) => Ok(Some((reader.file_key(), blob))),
-                        Err(err) if err.is_blob_not_found() => Ok(None),
-                        Err(err) => Err(err).context(PuffinReadBlobSnafu),
-                    }
-                }
+                warn!(err; "An unexpected error occurred while reading the cached index file. Fallback to remote index file.");
+                let reader = self.build_remote(file_id, file_size_hint).await?;
+                Self::first_blob(&reader, keys)
+                    .await
+                    .context(PuffinReadBlobSnafu)
             }
         }
+    }
+
+    async fn first_blob(
+        reader: &SstPuffinReader,
+        keys: &[String],
+    ) -> puffin::error::Result<Option<FoundBlob>> {
+        for (index, key) in keys.iter().enumerate() {
+            match reader.blob(key).await {
+                Ok(blob) => return Ok(Some((index, reader.file_key(), blob))),
+                Err(err) if err.is_blob_not_found() => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(None)
     }
 
     /// Return reader and whether it is fallbacked to remote store.
@@ -883,6 +1070,13 @@ impl IndexSource {
     }
 }
 
+/// Whether `term`, a lowercase `matches_term` term, is one native token
+/// rather than a phrase: ASCII alphanumerics, or two CJK characters, which
+/// `matches_term` finds as a substring wherever the index has their bigram.
+pub(crate) fn is_native_token(term: &str) -> bool {
+    has_whole_edge_tokens(term) && tokenize(term).len() == 1
+}
+
 #[cfg(test)]
 mod tests {
     use api::v1::SemanticType;
@@ -902,7 +1096,8 @@ mod tests {
     use store_api::storage::RegionId;
 
     use super::*;
-    use crate::cache::index::result_cache::PredicateKey;
+    use crate::sst::file::ColumnIndexMetadata;
+    use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
     use crate::sst::index::fulltext_index::applier::builder::{
         FulltextLike, FulltextRegex, FulltextTerm, OrBranch,
     };
@@ -949,6 +1144,169 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(rows.iter().collect::<Vec<_>>(), vec![0]);
+    }
+
+    #[tokio::test]
+    async fn test_native_term_rows() {
+        let rows = [
+            "ERROR disk full",
+            "error: terror",
+            "error_code=7",
+            "",
+            "warn disk",
+            "Error retry disk",
+        ];
+        let blob = |case_sensitive, positions| {
+            let mut writer = if positions {
+                NativeIndexWriter::with_positions(case_sensitive, MAX_TERM_BUDGET)
+            } else {
+                NativeIndexWriter::new(case_sensitive, MAX_TERM_BUDGET)
+            };
+            for text in rows {
+                writer.push(text).unwrap();
+            }
+            writer.finish().unwrap()
+        };
+        let lowered = blob(false, false);
+        let positioned = blob(false, true);
+        let rows_of = async |blob: &Vec<u8>, clauses: &[&[&str]], negatives: &[&str]| {
+            let clauses: Vec<Vec<String>> = clauses
+                .iter()
+                .map(|clause| clause.iter().map(|term| term.to_string()).collect())
+                .collect();
+            let negatives: Vec<String> = negatives.iter().map(|term| term.to_string()).collect();
+            FulltextIndexApplier::native_term_rows(blob, rows.len(), &clauses, &negatives)
+                .await
+                .unwrap()
+                .map(|rows| rows.iter().collect::<Vec<_>>())
+        };
+        let term_rows = async |clauses: &[&[&str]], negatives: &[&str]| {
+            rows_of(&lowered, clauses, negatives).await
+        };
+        assert_eq!(term_rows(&[&["error"]], &[]).await, Some(vec![0, 1, 2, 5]));
+        assert_eq!(
+            term_rows(&[&["error"], &["disk"]], &[]).await,
+            Some(vec![0, 5])
+        );
+        assert_eq!(term_rows(&[&["error"]], &["disk"]).await, Some(vec![1, 2]));
+        assert_eq!(
+            term_rows(&[&["error"]], &["retry", "full"]).await,
+            Some(vec![1, 2])
+        );
+        assert_eq!(term_rows(&[&["error"], &["warn"]], &[]).await, Some(vec![]));
+        assert_eq!(term_rows(&[&["missing"]], &["error"]).await, Some(vec![]));
+        assert_eq!(
+            term_rows(&[&["error"]], &["missing"]).await,
+            Some(vec![0, 1, 2, 5])
+        );
+        assert_eq!(term_rows(&[&["missing", "warn"]], &[]).await, Some(vec![4]));
+        assert_eq!(
+            term_rows(&[&["warn", "retry"], &["disk"]], &["full"]).await,
+            Some(vec![4, 5])
+        );
+        // The complement of a posting would also hold rows without text.
+        assert_eq!(term_rows(&[], &["error"]).await, None);
+        let long = "x".repeat(MAX_TERM_BYTES + 1);
+        let long = long.as_str();
+        assert_eq!(term_rows(&[&[long]], &[]).await, None);
+        assert_eq!(term_rows(&[&["error"]], &[long]).await, None);
+
+        // Phrases are decided only from positions, in any clause or negation.
+        assert_eq!(term_rows(&[&["disk full"]], &[]).await, None);
+        assert_eq!(term_rows(&[&["error"]], &["disk full"]).await, None);
+        let phrase = async |clauses: &[&[&str]], negatives: &[&str]| {
+            rows_of(&positioned, clauses, negatives).await
+        };
+        assert_eq!(phrase(&[&["disk full"]], &[]).await, Some(vec![0]));
+        assert_eq!(
+            phrase(&[&["retry disk", "error_code"]], &[]).await,
+            Some(vec![2, 5])
+        );
+        assert_eq!(
+            phrase(&[&["error"]], &["disk full", "code=7"]).await,
+            Some(vec![1, 5])
+        );
+
+        let sensitive = blob(true, false);
+        assert_eq!(
+            FulltextIndexApplier::native_term_rows(
+                &sensitive,
+                rows.len(),
+                &[vec!["error".to_string()]],
+                &[]
+            )
+            .await
+            .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_native_cjk_terms() {
+        let rows = [
+            "登录手机号18888888888的动态key",
+            "手机，号码",
+            "旧手机",
+            "手",
+            "iphone手机",
+            "サーバーエラー発生",
+            "エラ",
+            "오류가 발생",
+        ];
+        let blob = |positions| {
+            let mut writer = if positions {
+                NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET)
+            } else {
+                NativeIndexWriter::new(false, MAX_TERM_BUDGET)
+            };
+            for text in rows {
+                writer.push(text).unwrap();
+            }
+            writer.finish().unwrap()
+        };
+        let term_rows = async |blob: &Vec<u8>, term: &str| {
+            FulltextIndexApplier::native_term_rows(blob, rows.len(), &[vec![term.to_string()]], &[])
+                .await
+                .unwrap()
+                .map(|rows| rows.iter().collect::<Vec<_>>())
+        };
+        let matching = |term: &str| {
+            let finder = MatchesTermFinder::new(term);
+            (0..rows.len() as u32)
+                .filter(|&row| finder.find(rows[row as usize]))
+                .collect::<Vec<_>>()
+        };
+        // Two CJK characters are a bigram of every text that has them.
+        let (lowered, positioned) = (blob(false), blob(true));
+        for (term, expected) in [
+            ("手机", vec![0, 1, 2, 4]),
+            ("エラ", vec![5, 6]),
+            ("오류", vec![7]),
+        ] {
+            assert_eq!(matching(term), expected, "{term}");
+            assert_eq!(term_rows(&lowered, term).await, Some(expected), "{term}");
+        }
+        // Longer CJK terms need the positions of their bigrams.
+        assert_eq!(term_rows(&lowered, "手机号").await, None);
+        for term in [
+            "手机号",
+            "录手机号",
+            "手机，号码",
+            "エラー",
+            "ラー発",
+            "류가 발생",
+        ] {
+            assert_eq!(
+                term_rows(&positioned, term).await,
+                Some(matching(term)),
+                "{term}"
+            );
+        }
+        // An edge that is a single CJK character or not CJK may be part of a
+        // longer token.
+        for term in ["手", "e手机", "手机号1", "エ"] {
+            assert_eq!(term_rows(&positioned, term).await, None, "{term}");
+        }
     }
 
     #[tokio::test]
@@ -1013,7 +1371,9 @@ mod tests {
                 factory.clone(),
                 &metadata,
             );
-            let unchanged = applier.compatible_requests_for_sst(&metadata).unwrap();
+            let unchanged = applier
+                .compatible_requests_for_sst(&metadata, &FileMeta::default())
+                .unwrap();
             assert!(Arc::ptr_eq(&unchanged, &applier.requests));
             for name in [
                 "granularity",
@@ -1041,23 +1401,55 @@ mod tests {
                     "missing" => {}
                     _ => unreachable!(),
                 }
-                let compatible = matches!(name, "granularity" | "false_positive_rate" | "analyzer");
+                // A rebuild after the change leaves the SST's Parquet metadata
+                // as flushed, so its options don't decide which index applies.
                 let sst = json_metadata((name != "missing").then_some(changed));
-                let requests = applier.compatible_requests_for_sst(&sst).unwrap();
-                assert!(requests.contains_key(&ordinary));
-                assert!(requests.contains_key(&other));
-                assert_eq!(
-                    requests.contains_key(&path),
-                    compatible,
+                let requests = applier
+                    .compatible_requests_for_sst(&sst, &FileMeta::default())
+                    .unwrap();
+                assert!(
+                    Arc::ptr_eq(&requests, &applier.requests),
                     "{backend:?}, {name}"
                 );
-                assert_eq!(Arc::ptr_eq(&requests, &applier.requests), compatible);
-                assert_eq!(
-                    PredicateKey::new_fulltext(requests)
-                        == PredicateKey::new_fulltext(applier.requests.clone()),
-                    compatible,
-                );
             }
+            let mut not_json = metadata.clone();
+            not_json.column_metadatas[2].column_schema.data_type =
+                ConcreteDataType::string_datatype();
+            let requests = applier
+                .compatible_requests_for_sst(&not_json, &FileMeta::default())
+                .unwrap();
+            assert_eq!(requests.keys().collect::<Vec<_>>(), [&ordinary]);
+            // A path recorded with the other backend's format is skipped without
+            // probing its blob; an unrecorded version is still probed.
+            let recorded = |version| FileMeta {
+                indexes: vec![ColumnIndexMetadata {
+                    column_id: 3,
+                    json_path: Some(vec!["message".into()]),
+                    created_indexes: vec![IndexType::FulltextIndex].into(),
+                    fulltext_bloom_version: version,
+                    fulltext_positions: false,
+                }],
+                ..Default::default()
+            };
+            let (same, other_version) = if backend == FulltextBackend::Bloom {
+                (FULLTEXT_BLOOM_VERSION, FULLTEXT_NATIVE_VERSION)
+            } else {
+                (FULLTEXT_NATIVE_VERSION, FULLTEXT_BLOOM_VERSION)
+            };
+            for version in [0, same] {
+                let requests = applier
+                    .compatible_requests_for_sst(&metadata, &recorded(version))
+                    .unwrap();
+                assert!(Arc::ptr_eq(&requests, &applier.requests));
+            }
+            let requests = applier
+                .compatible_requests_for_sst(&metadata, &recorded(other_version))
+                .unwrap();
+            assert_eq!(
+                requests.keys().collect::<Vec<_>>(),
+                [&ordinary, &other],
+                "{backend:?}"
+            );
             // An unresolved query-side target must not become compatible merely
             // because the expected options map has no entry for it.
             let applier = FulltextIndexApplier::new(
@@ -1068,7 +1460,11 @@ mod tests {
                 factory.clone(),
                 &metadata,
             );
-            assert!(applier.compatible_requests_for_sst(&metadata).is_none());
+            assert!(
+                applier
+                    .compatible_requests_for_sst(&metadata, &FileMeta::default())
+                    .is_none()
+            );
             // Missing current options are also fail-closed even if the SST has them.
             let applier = FulltextIndexApplier::new(
                 "test".into(),
@@ -1078,7 +1474,11 @@ mod tests {
                 factory.clone(),
                 &json_metadata(None),
             );
-            assert!(applier.compatible_requests_for_sst(&metadata).is_none());
+            assert!(
+                applier
+                    .compatible_requests_for_sst(&metadata, &FileMeta::default())
+                    .is_none()
+            );
         }
     }
 
@@ -1094,18 +1494,32 @@ mod tests {
             factory,
             &metadata,
         );
-        assert!(applier.compatible_requests_for_sst(&metadata).is_some());
         assert!(
             applier
-                .compatible_requests_for_sst(&mock_metadata_with_fulltext(FulltextBackend::Tantivy))
+                .compatible_requests_for_sst(&metadata, &FileMeta::default())
+                .is_some()
+        );
+        assert!(
+            applier
+                .compatible_requests_for_sst(
+                    &mock_metadata_with_fulltext(FulltextBackend::Tantivy),
+                    &FileMeta::default()
+                )
                 .is_some()
         );
         let mut non_string = metadata.clone();
         non_string.column_metadatas[0].column_schema.data_type = ConcreteDataType::int64_datatype();
-        assert!(applier.compatible_requests_for_sst(&non_string).is_none());
         assert!(
             applier
-                .compatible_requests_for_sst(&mock_metadata_without_fulltext())
+                .compatible_requests_for_sst(&non_string, &FileMeta::default())
+                .is_none()
+        );
+        assert!(
+            applier
+                .compatible_requests_for_sst(
+                    &mock_metadata_without_fulltext(),
+                    &FileMeta::default()
+                )
                 .is_some()
         );
         let mut disabled = metadata.clone();
@@ -1116,7 +1530,11 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert!(applier.compatible_requests_for_sst(&disabled).is_some());
+        assert!(
+            applier
+                .compatible_requests_for_sst(&disabled, &FileMeta::default())
+                .is_some()
+        );
     }
 
     /// A `matches_term`, `LIKE` or `~` predicate on `col`, or on `lower(col)` when
@@ -1192,7 +1610,7 @@ mod tests {
                     .into_iter()
                     .collect::<HashSet<_>>();
                 let predicates =
-                    FulltextIndexApplier::request_to_predicates(&self.request(), &config);
+                    FulltextIndexApplier::request_to_predicates(&self.request(), &config, false);
                 for predicate in &predicates {
                     assert!(
                         predicate.list.iter().any(|probe| tokens.contains(probe)),
@@ -1232,7 +1650,7 @@ mod tests {
                 Predicate::Term("18888888888"),
                 true,
             ),
-            // The ASCII edge of a Han term may continue in the text.
+            // The ASCII edge of a CJK term may continue in the text.
             (
                 "登录手机号18888888888的动态key",
                 Predicate::Term("机号1888"),
@@ -1295,6 +1713,10 @@ mod tests {
             ("a\u{212A}b", Predicate::LowerTerm("akb"), true),
             ("\u{130}stanbul", Predicate::LowerTerm("stanbul"), true),
             ("ΟΔΟΣ.x", Predicate::LowerTerm("οδοσ"), true),
+            ("错误Ошибка日志", Predicate::LowerTerm("ошибка"), true),
+            ("ユーザーJoséがログイン", Predicate::LowerTerm("josé"), true),
+            ("サーバーエラー発生", Predicate::LowerTerm("エラー"), true),
+            ("오류가 발생", Predicate::LowerTerm("오류"), true),
         ];
         for (text, predicate, has_probes) in cases.into_iter().chain(lowered_cases) {
             assert!(predicate.eval(text), "case doesn't match: {text:?}");
@@ -1311,8 +1733,8 @@ mod tests {
         // Word characters of every class, separators, LIKE metacharacters, and
         // characters whose lowercase changes length or class.
         const ALPHABET: &[char] = &[
-            'a', 'b', 'A', '1', '_', '-', ' ', '.', '%', '\\', '错', '误', 'é', 'Д', '\u{212A}',
-            '\u{130}', 'Σ',
+            'a', 'b', 'A', '1', '_', '-', ' ', '.', '%', '\\', '错', '误', 'エ', 'ー', '오', 'é',
+            'Д', '\u{212A}', '\u{130}', 'Σ',
         ];
         let mut rng = StdRng::seed_from_u64(42);
         let random_char = |rng: &mut StdRng| ALPHABET[rng.random_range(0..ALPHABET.len())];
@@ -1619,12 +2041,53 @@ mod tests {
 
     /// Returns the probe lists of the predicates for `request`, sorted.
     fn predicate_lists(request: &FulltextRequest, config: &Config) -> Vec<BTreeSet<Vec<u8>>> {
-        let mut lists = FulltextIndexApplier::request_to_predicates(request, config)
+        let mut lists = FulltextIndexApplier::request_to_predicates(request, config, false)
             .into_iter()
             .map(|predicate| predicate.list)
             .collect::<Vec<_>>();
         lists.sort();
         lists
+    }
+
+    #[test]
+    fn test_request_to_predicates_keeps_tokens_of_blobs_before_cjk_bigrams() {
+        let term = |term: &str| FulltextTerm {
+            col_lowered: true,
+            term: term.into(),
+        };
+        let request = FulltextRequest {
+            terms: ["エラー", "josé", "错误", "error"].map(term).into(),
+            // A branch left without probes keeps the whole disjunction.
+            or_groups: vec![vec![term_branch("오류", true), term_branch("warn", true)]],
+            ..Default::default()
+        };
+        let probes = |before_cjk_bigrams| {
+            FulltextIndexApplier::request_to_predicates(
+                &request,
+                &test_config(false),
+                before_cjk_bigrams,
+            )
+            .into_iter()
+            .map(|predicate| {
+                predicate
+                    .list
+                    .into_iter()
+                    .map(|probe| String::from_utf8(probe).unwrap())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            probes(false),
+            ["error", "jos", "é", "エラ", "ラー", "错误", "warn|오류"]
+                .map(String::from)
+                .into()
+        );
+        assert_eq!(
+            probes(true),
+            ["error", "jos", "错误"].map(String::from).into()
+        );
     }
 
     #[test]
@@ -1758,7 +2221,7 @@ mod tests {
             ..Default::default()
         };
         let and_predicates =
-            FulltextIndexApplier::request_to_predicates(&and_request, &test_config(false));
+            FulltextIndexApplier::request_to_predicates(&and_request, &test_config(false), false);
         let mut and_lists = and_predicates
             .iter()
             .map(|p| p.list.clone())
@@ -1786,11 +2249,11 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            FulltextIndexApplier::request_to_predicates(&lowered_chain, &test_config(true))
+            FulltextIndexApplier::request_to_predicates(&lowered_chain, &test_config(true), false)
                 .is_empty()
         );
         let case_insensitive =
-            FulltextIndexApplier::request_to_predicates(&lowered_chain, &test_config(false));
+            FulltextIndexApplier::request_to_predicates(&lowered_chain, &test_config(false), false);
         assert_eq!(case_insensitive.len(), 1);
         assert_eq!(
             case_insensitive[0].list,
@@ -1807,7 +2270,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            FulltextIndexApplier::request_to_predicates(&empty_branch, &test_config(false))
+            FulltextIndexApplier::request_to_predicates(&empty_branch, &test_config(false), false)
                 .is_empty()
         );
 
@@ -1824,7 +2287,8 @@ mod tests {
             ]],
             ..Default::default()
         };
-        let predicates = FulltextIndexApplier::request_to_predicates(&usable, &test_config(false));
+        let predicates =
+            FulltextIndexApplier::request_to_predicates(&usable, &test_config(false), false);
         assert_eq!(predicates.len(), 1);
         assert_eq!(
             predicates[0].list,

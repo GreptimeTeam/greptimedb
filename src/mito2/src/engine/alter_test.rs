@@ -97,6 +97,75 @@ fn add_tag1() -> RegionAlterRequest {
     }
 }
 
+#[tokio::test]
+async fn test_narthex_live_add_between_encoded_writes() -> common_error::ext::WhateverResult<()> {
+    use crate::test_util::{sparse_metric_create_request, sparse_metric_put};
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await?;
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["old"], &region.metadata(), 42, 7);
+    for ts in [1000, 2000] {
+        let RegionRequest::Put(mut put) = sparse_metric_put(key.clone(), ts, Some(1.0)) else {
+            unreachable!()
+        };
+        put.skip_wal = true;
+        engine.handle_request(id, RegionRequest::Put(put)).await?;
+    }
+    let mem = region.version().memtables.list_memtables().pop().unwrap();
+    mem.compact(false)?;
+    engine
+        .handle_request(id, RegionRequest::Alter(add_tag1()))
+        .await?;
+    assert!(engine.has_skip_wal_writes(id));
+    assert!(Arc::ptr_eq(
+        &mem,
+        &region.version().memtables.list_memtables()[0]
+    ));
+
+    let key = new_sparse_primary_key(&["new", "west"], &region.metadata(), 43, 8);
+    for ts in [3000, 4000] {
+        engine
+            .handle_request(id, sparse_metric_put(key.clone(), ts, Some(2.0)))
+            .await?;
+    }
+    mem.compact(false)?;
+    for flush in [false, true] {
+        if flush {
+            flush_region(&engine, id, None).await;
+            assert!(!engine.has_skip_wal_writes(id));
+        }
+        for (filter, label) in [
+            (col("tag_1").eq(lit("west")), "new"),
+            (col("tag_1").is_null().or(col("tag_1").eq(lit(""))), "old"),
+        ] {
+            let request = ScanRequest {
+                filters: vec![filter],
+                ..Default::default()
+            };
+            let batches =
+                RecordBatches::try_collect(engine.scan_to_stream(id, request).await?).await?;
+            assert_eq!(2, batches.iter().map(|b| b.num_rows()).sum::<usize>());
+            assert!(batches.pretty_print()?.contains(label));
+            if label == "old" {
+                for batch in batches.iter() {
+                    let tag = batch.column_by_name("tag_1").unwrap();
+                    assert_eq!(tag.null_count(), batch.num_rows());
+                }
+            }
+        }
+    }
+    engine.stop().await?;
+    Ok(())
+}
+
 fn alter_column_inverted_index() -> RegionAlterRequest {
     RegionAlterRequest {
         kind: AlterKind::SetIndexes {
@@ -226,7 +295,7 @@ async fn test_engine_add_json2_format_validation(
     let expected_metadata = region.metadata();
     assert_eq!(
         expected_metadata,
-        region.manifest_ctx.manifest().await.metadata
+        region.region_ctx.manifest().await.metadata
     );
     reopen_region(&engine, region_id, request.table_dir, true, request.options).await;
     assert_eq!(
@@ -266,7 +335,7 @@ async fn test_engine_rejects_json2_primary_key_format_change(
         put_rows(&engine, region_id, json_rows(1)).await;
     }
     let region = engine.get_region(region_id).unwrap();
-    let manifest_version = region.manifest_ctx.manifest_version().await;
+    let manifest_version = region.region_ctx.manifest_version().await;
     let err = engine
         .handle_request(
             region_id,
@@ -286,13 +355,10 @@ async fn test_engine_rejects_json2_primary_key_format_change(
     assert_eq!(Some(FormatType::Flat), region.version().options.sst_format);
     assert_eq!(
         FormatType::Flat,
-        region.manifest_ctx.manifest().await.sst_format
+        region.region_ctx.manifest().await.sst_format
     );
     if !write_before_alter {
-        assert_eq!(
-            manifest_version,
-            region.manifest_ctx.manifest_version().await
-        );
+        assert_eq!(manifest_version, region.region_ctx.manifest_version().await);
     }
     put_rows(&engine, region_id, json_rows(2)).await;
     let batches = RecordBatches::try_collect(
@@ -388,8 +454,11 @@ fn assert_column_metadatas(column_name: &[(&str, ColumnId)], column_metadatas: &
 
 #[tokio::test]
 async fn test_sync_columns_preserves_primary_key_order() {
-    test_sync_columns_preserves_primary_key_order_with_format(false).await;
-    test_sync_columns_preserves_primary_key_order_with_format(true).await;
+    for flat_format in [false, true] {
+        for explicit_primary_key in [false, true] {
+            check_sync_columns_primary_key_order(flat_format, explicit_primary_key).await;
+        }
+    }
 }
 
 async fn assert_sync_columns_readable(
@@ -425,7 +494,7 @@ async fn assert_sync_columns_readable(
     );
 }
 
-async fn test_sync_columns_preserves_primary_key_order_with_format(flat_format: bool) {
+async fn check_sync_columns_primary_key_order(flat_format: bool, explicit_primary_key: bool) {
     let mut env = TestEnv::new().await;
     let engine = env
         .create_engine(MitoConfig {
@@ -489,18 +558,39 @@ async fn test_sync_columns_preserves_primary_key_order_with_format(flat_format: 
         semantic_type: SemanticType::Field,
         column_id: 4,
     });
-    let tags = metadata.primary_key_columns().cloned().collect::<Vec<_>>();
-    let mut tags = tags.into_iter();
-    for column in &mut columns {
-        if column.semantic_type == SemanticType::Tag {
-            *column = tags.next().unwrap();
+    let primary_key = if explicit_primary_key {
+        let err = engine
+            .handle_request(
+                region_id,
+                RegionRequest::Alter(RegionAlterRequest {
+                    kind: AlterKind::SyncColumns {
+                        column_metadatas: metadata.column_metadatas.clone(),
+                        primary_key: vec![3, 0],
+                    },
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code());
+        assert_sync_columns_readable(&engine, region_id, &metadata, &before).await;
+
+        metadata.primary_key.clone()
+    } else {
+        let tags = metadata.primary_key_columns().cloned().collect::<Vec<_>>();
+        let mut tags = tags.into_iter();
+        for column in &mut columns {
+            if column.semantic_type == SemanticType::Tag {
+                *column = tags.next().unwrap();
+            }
         }
-    }
+        vec![]
+    };
     engine
         .handle_request(
             region_id,
             RegionRequest::Alter(RegionAlterRequest {
                 kind: AlterKind::SyncColumns {
+                    primary_key,
                     column_metadatas: columns,
                 },
             }),
@@ -2009,6 +2099,58 @@ async fn test_alter_region_ttl_options_with_format(flat_format: bool) {
     check_ttl(&engine, &Duration::from_secs(500));
 }
 
+/// Memtable partitions are whole seconds, so a sub-second window cannot partition writes.
+#[tokio::test]
+async fn test_sub_second_twcs_time_window_is_rejected() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+
+    let request = CreateRequestBuilder::new()
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "500ms")
+        .build();
+    let err = engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap_err();
+    assert_eq!(StatusCode::InvalidArguments, err.status_code());
+    assert!(engine.get_region(region_id).is_none());
+
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let err = engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::SetRegionOptions {
+                    options: vec![SetRegionOption::Twsc(
+                        "compaction.twcs.time_window".to_string(),
+                        "500ms".to_string(),
+                    )],
+                },
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(StatusCode::InvalidArguments, err.status_code());
+    assert_eq!(
+        None,
+        engine
+            .get_region(region_id)
+            .unwrap()
+            .version()
+            .options
+            .compaction
+            .time_window()
+    );
+}
+
 #[tokio::test]
 async fn test_alter_twcs_option_enables_compaction_override() {
     let mut env = TestEnv::new().await;
@@ -3347,6 +3489,123 @@ async fn test_alter_region_preserve_row_sequence_requires_append_mode() {
             .version()
             .options
             .preserve_row_sequence
+    );
+}
+
+#[tokio::test]
+async fn test_alter_region_write_buffer_size_append_mode_preserve_order_independent() {
+    common_telemetry::init_default_ut_logging();
+
+    let mut env = TestEnv::with_prefix(
+        "test_alter_region_write_buffer_size_append_mode_preserve_order_independent",
+    )
+    .await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+
+    let size = Some(common_base::readable_size::ReadableSize::mb(128));
+    for (region_id, options) in [
+        (
+            RegionId::new(1, 1),
+            vec![
+                SetRegionOption::WriteBufferSize(size),
+                SetRegionOption::AppendMode(true),
+                SetRegionOption::PreserveRowSequence(true),
+            ],
+        ),
+        (
+            RegionId::new(1, 2),
+            vec![
+                SetRegionOption::AppendMode(true),
+                SetRegionOption::PreserveRowSequence(true),
+                SetRegionOption::WriteBufferSize(size),
+            ],
+        ),
+    ] {
+        let request = CreateRequestBuilder::new().build();
+        let column_schemas = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: column_schemas,
+                rows: build_rows(0, 2),
+            },
+        )
+        .await;
+
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Alter(RegionAlterRequest {
+                    kind: AlterKind::SetRegionOptions { options },
+                }),
+            )
+            .await
+            .unwrap();
+
+        let version = engine.get_region(region_id).unwrap().version();
+        assert!(version.options.append_mode);
+        assert!(version.options.preserve_row_sequence);
+        assert_eq!(version.options.write_buffer_size, size);
+        assert_eq!(0, version.memtables.num_rows());
+    }
+}
+
+#[tokio::test]
+async fn test_alter_region_rejects_conflicting_append_mode_transitions() {
+    common_telemetry::init_default_ut_logging();
+
+    let mut env =
+        TestEnv::with_prefix("test_alter_region_rejects_conflicting_append_mode_transitions").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+
+    let region_id = RegionId::new(1, 1);
+    let mut request = CreateRequestBuilder::new().build();
+    request.options.insert(
+        store_api::mito_engine_options::APPEND_MODE_KEY.to_string(),
+        "false".to_string(),
+    );
+    request.options.insert(
+        store_api::mito_engine_options::MERGE_MODE_KEY.to_string(),
+        "last_non_null".to_string(),
+    );
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let err = engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::SetRegionOptions {
+                    options: vec![
+                        SetRegionOption::AppendMode(true),
+                        SetRegionOption::AppendMode(false),
+                    ],
+                },
+            }),
+        )
+        .await
+        .unwrap_err();
+    let err = err.as_any().downcast_ref::<error::Error>().unwrap();
+    assert_matches!(
+        err,
+        error::Error::InvalidMetadata { source, .. }
+            if source.to_string().contains("Only allow changing append_mode from false to true")
+    );
+    assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+
+    let version = engine.get_region(region_id).unwrap().version();
+    assert!(!version.options.append_mode);
+    assert_eq!(
+        version.options.merge_mode,
+        Some(crate::region::options::MergeMode::LastNonNull)
     );
 }
 

@@ -17,24 +17,29 @@ use std::sync::Arc;
 
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema};
-use snafu::OptionExt;
-use store_api::metric_engine_consts::is_metric_engine_internal_column;
+use snafu::{OptionExt, ensure};
+use store_api::metric_engine_consts::{is_metric_engine, is_metric_engine_internal_column};
 
 use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
 use crate::error::Result;
-use crate::key::table_route::TableRouteValue;
+use crate::key::table_info::TableInfoValue;
+use crate::rpc::router::RegionRoute;
 
 impl CreateLogicalTablesProcedure {
-    pub(crate) async fn fill_physical_table_info(&mut self) -> Result<()> {
-        let physical_region_numbers = self
+    pub(crate) async fn fill_physical_table_info(
+        &mut self,
+    ) -> Result<(TableInfoValue, Vec<RegionRoute>)> {
+        let (_, route) = self
             .context
             .table_metadata_manager
             .table_route_manager()
             .get_physical_table_route(self.data.physical_table_id)
-            .await
-            .map(|(_, route)| TableRouteValue::Physical(route).region_numbers())?;
-
-        self.data.physical_region_numbers = physical_region_numbers;
+            .await?;
+        self.data.physical_region_numbers = route
+            .region_routes
+            .iter()
+            .map(|r| r.region.id.region_number())
+            .collect();
 
         // Extract partition column names from the physical table
         let physical_table_info = self
@@ -47,21 +52,24 @@ impl CreateLogicalTablesProcedure {
                 table: format!("physical table {}", self.data.physical_table_id),
             })?;
 
-        let physical_partition_columns: Vec<String> = physical_table_info
+        let table = &physical_table_info.table_info;
+        ensure!(
+            is_metric_engine(&table.meta.engine) && table.is_physical_table(),
+            crate::error::CreateLogicalTablesInvalidArgumentsSnafu {
+                err_msg: format!(
+                    "Expected a physical metric table, got {}",
+                    table.table_ref()
+                ),
+            }
+        );
+        self.data.physical_partition_columns = physical_table_info
             .table_info
             .meta
-            .partition_key_indices
-            .iter()
-            .map(|&idx| {
-                physical_table_info.table_info.meta.schema.column_schemas()[idx]
-                    .name
-                    .clone()
-            })
+            .partition_column_names()
+            .cloned()
             .collect();
 
-        self.data.physical_partition_columns = physical_partition_columns;
-
-        Ok(())
+        Ok((physical_table_info.into_inner(), route.region_routes))
     }
 
     pub(crate) fn merge_partition_columns_into_logical_tables(&mut self) -> Result<()> {
@@ -125,26 +133,54 @@ impl CreateLogicalTablesProcedure {
     }
 
     pub(crate) async fn allocate_table_ids(&mut self) -> Result<()> {
-        for (task, table_id) in self
+        let allocator = &self.context.table_metadata_allocator;
+        let mut unassigned = Vec::new();
+        for (task, existing) in self
             .data
             .tasks
             .iter_mut()
-            .zip(self.data.table_ids_already_exists.iter())
+            .zip(&self.data.table_ids_already_exists)
         {
-            let table_id = if let Some(table_id) = table_id {
-                *table_id
-            } else {
-                self.context
-                    .table_metadata_allocator
+            if let Some(id) = existing {
+                task.set_table_id(*id);
+            } else if task.create_table.table_id.is_some() {
+                let id = allocator
                     .allocate_table_id(&task.create_table.table_id)
-                    .await?
-            };
-            task.set_table_id(table_id);
-
-            // sort columns in task
-            task.sort_columns();
+                    .await?;
+                task.set_table_id(id);
+            } else {
+                unassigned.push(task);
+            }
+        }
+        let ids = allocator.allocate_table_ids(unassigned.len()).await?;
+        for (task, id) in unassigned.into_iter().zip(ids) {
+            task.set_table_id(id);
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ddl::test_util::test_create_logical_table_task;
+    use crate::test_util::{MockDatanodeManager, new_ddl_context};
+
+    #[tokio::test]
+    async fn batch_allocates_only_missing_table_ids_in_task_order() {
+        let context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+        let mut tasks = ["a", "existing", "explicit", "b"].map(test_create_logical_table_task);
+        tasks[2].create_table.table_id = Some(api::v1::TableId { id: 42 });
+        let mut procedure = CreateLogicalTablesProcedure::new(tasks.into(), 8192, context);
+        procedure.data.table_ids_already_exists = vec![None, Some(9999), None, None];
+        procedure.allocate_table_ids().await.unwrap();
+        let ids = procedure
+            .data
+            .tasks
+            .iter()
+            .map(|t| t.table_info.ident.table_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [1024, 9999, 42, 1025]);
     }
 }

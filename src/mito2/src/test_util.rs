@@ -37,6 +37,7 @@ use common_base::Plugins;
 use common_base::readable_size::ReadableSize;
 use common_datasource::compression::CompressionType;
 use common_meta::cache::{new_schema_cache, new_table_schema_cache};
+use common_meta::instruction::SPLIT_DELTA_PREFIX;
 use common_meta::key::{SchemaMetadataManager, SchemaMetadataManagerRef};
 use common_meta::kv_backend::KvBackendRef;
 use common_meta::kv_backend::memory::MemoryKvBackend;
@@ -55,8 +56,8 @@ use log_store::test_util::log_store_util;
 use moka::future::CacheBuilder;
 use object_store::ObjectStore;
 use object_store::layers::mock::{
-    Buffer, Deleter, Error as MockError, ErrorKind, Metadata, MockLayer, MockLayerBuilder,
-    OpDelete, Result as MockResult, Writer,
+    Buffer, Deleter, Entry, Error as MockError, ErrorKind, Lister, Metadata, MockLayer,
+    MockLayerBuilder, OpDelete, Result as MockResult, Writer,
 };
 use object_store::manager::{ObjectStoreManager, ObjectStoreManagerRef};
 use object_store::services::{Fs, Memory};
@@ -83,7 +84,8 @@ use crate::engine::{MITO_ENGINE_NAME, MitoEngine};
 use crate::error::Result;
 use crate::flush::{WriteBufferManager, WriteBufferManagerRef};
 use crate::manifest::action::{
-    PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind, WalRecoveryEdit,
+    PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, RegionOwner, UptoKind,
+    WalRecoveryEdit,
 };
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::manifest::storage::{
@@ -130,17 +132,22 @@ pub fn tail(node_id: u64, after: EntryId, upto: EntryId) -> PendingTail {
 /// Returns an edit that replaces the pending tails of a region with `pending_tails`.
 pub fn pending_tails_edit(pending_tails: Vec<PendingTail>) -> RegionEdit {
     RegionEdit {
-        files_to_add: vec![],
-        files_to_remove: vec![],
-        timestamp_ms: None,
-        compaction_time_window: None,
-        flushed_entry_id: None,
-        flushed_sequence: None,
-        committed_sequence: None,
         wal_recovery: WalRecoveryEdit {
             pending_tails: Some(pending_tails),
             handoff_floor: None,
         },
+        ..Default::default()
+    }
+}
+
+/// Returns an edit that only sets the region owner.
+pub(crate) fn owner_edit() -> RegionEdit {
+    RegionEdit {
+        owner: Some(RegionOwner {
+            owner_term: 5,
+            node_id: 1,
+            node_epoch: 100,
+        }),
         ..Default::default()
     }
 }
@@ -165,6 +172,8 @@ pub(crate) struct CheckpointTaskBlocker {
     entered: Arc<Notify>,
     release: Arc<Notify>,
     armed: Arc<AtomicBool>,
+    /// Number of staging blobs opened for writing.
+    pub(crate) staging_blobs: Arc<AtomicUsize>,
 }
 
 impl CheckpointTaskBlocker {
@@ -174,6 +183,7 @@ impl CheckpointTaskBlocker {
             entered: Arc::new(Notify::new()),
             release: Arc::new(Notify::new()),
             armed: Arc::new(AtomicBool::new(true)),
+            staging_blobs: Arc::default(),
         };
         let factory_blocker = blocker.clone();
         let layer = MockLayerBuilder::default()
@@ -204,6 +214,11 @@ impl CheckpointTaskBlocker {
         Self::block_write(delta_file(version), false)
     }
 
+    /// Blocks the first delta that a split source stages, at writer close.
+    pub(crate) fn block_split_delta_write() -> (Self, MockLayer) {
+        Self::block_write(SPLIT_DELTA_PREFIX.to_string(), true)
+    }
+
     pub(crate) async fn wait_until_blocked(&self) {
         self.entered.notified().await;
     }
@@ -222,10 +237,15 @@ impl CheckpointTaskBlocker {
             entered: Arc::new(Notify::new()),
             release: Arc::new(Notify::new()),
             armed: Arc::new(AtomicBool::new(true)),
+            staging_blobs: Arc::default(),
         };
         let factory_blocker = blocker.clone();
         let layer = MockLayerBuilder::default()
             .writer_factory(Arc::new(move |path, _args, inner| {
+                if path.contains("/staging/blob/") {
+                    let blobs = &factory_blocker.staging_blobs;
+                    blobs.fetch_add(1, Ordering::Relaxed);
+                }
                 if path.contains(&file_name) {
                     Box::new(BlockingManifestWriter {
                         inner,
@@ -350,6 +370,10 @@ pub struct DeltaFaults {
     reject_write: Arc<AtomicBool>,
     /// Whether the next deletion of a staging path fails.
     fail_staging_delete: Arc<AtomicBool>,
+    /// Holds the next listing if it is armed.
+    pub(crate) list_gate: Arc<Gate>,
+    /// Whether listings fail.
+    fail_lists: Arc<AtomicBool>,
 }
 
 impl DeltaFaults {
@@ -373,10 +397,16 @@ impl DeltaFaults {
         self.fail_staging_delete.store(true, Ordering::Relaxed);
     }
 
+    /// Sets whether listings fail, once they passed [`Self::list_gate`].
+    pub(crate) fn fail_lists(&self, fail: bool) {
+        self.fail_lists.store(fail, Ordering::Relaxed);
+    }
+
     /// Builds the object-store layer controlled by these faults.
     pub fn layer(&self) -> MockLayer {
         let faults = self.clone();
         let fail_staging_delete = self.fail_staging_delete.clone();
+        let (list_gate, fail_lists) = (self.list_gate.clone(), self.fail_lists.clone());
         MockLayerBuilder::default()
             .writer_factory(Arc::new(move |path, _args, inner| {
                 if !is_delta_file(path.rsplit('/').next().unwrap_or_default()) {
@@ -396,6 +426,13 @@ impl DeltaFaults {
                 Box::new(StagingDeleter {
                     inner,
                     fail: fail_staging_delete.clone(),
+                })
+            }))
+            .lister_factory(Arc::new(move |_, _, inner| {
+                Box::new(GatedLister {
+                    inner,
+                    gate: list_gate.clone(),
+                    fails: fail_lists.clone(),
                 })
             }))
             .build()
@@ -419,6 +456,22 @@ impl object_store::layers::mock::Delete for StagingDeleter {
 
     async fn close(&mut self) -> MockResult<()> {
         self.inner.close().await
+    }
+}
+
+struct GatedLister {
+    inner: Lister,
+    gate: Arc<Gate>,
+    fails: Arc<AtomicBool>,
+}
+
+impl object_store::layers::mock::List for GatedLister {
+    async fn next(&mut self) -> MockResult<Option<Entry>> {
+        self.gate.pass().await;
+        if self.fails.load(Ordering::Relaxed) {
+            return Err(MockError::new(ErrorKind::Unexpected, "mock failed list"));
+        }
+        self.inner.next().await
     }
 }
 
@@ -1655,7 +1708,8 @@ pub fn delete_rows_schema(request: &RegionCreateRequest) -> Vec<api::v1::ColumnS
         .collect::<Vec<_>>()
 }
 
-pub(crate) fn sparse_metric_create_request(format: &str) -> RegionCreateRequest {
+/// Creates a sparse metric region matching the rows from [`sparse_metric_put`].
+pub fn sparse_metric_create_request(format: &str) -> RegionCreateRequest {
     let mut request = CreateRequestBuilder::new()
         .tag_num(1)
         .field_num(1)

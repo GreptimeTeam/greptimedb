@@ -38,7 +38,6 @@ use ordered_float::OrderedFloat;
 use store_api::region_engine::RegionRole;
 use store_api::storage::{FileRefsManifest, GcReport, RegionId};
 use table::metadata::TableId;
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc::Sender;
 
 use crate::error::Result;
@@ -95,7 +94,6 @@ pub struct MockSchedulerCtx {
     pub candidates: Arc<Mutex<Option<HashMap<TableId, Vec<GcCandidate>>>>>,
     pub get_table_to_region_stats_calls: Arc<Mutex<usize>>,
     pub gc_regions_calls: Arc<Mutex<usize>>,
-    pub gc_regions_gate: Arc<Mutex<Option<Arc<Semaphore>>>>,
     pub gc_event_contexts: Arc<Mutex<Vec<PersistentEventContext>>>,
     /// Log of every `gc_regions` dispatch, in call order.
     pub dispatch_log: Arc<Mutex<Vec<DispatchRecord>>>,
@@ -336,14 +334,6 @@ impl SchedulerCtx for MockSchedulerCtx {
             });
         }
 
-        let gate = self.gc_regions_gate.lock().unwrap().clone();
-        if let Some(gate) = gate {
-            gate.acquire()
-                .await
-                .expect("gc_regions gate closed")
-                .forget();
-        }
-
         // Check per-region error injection first (for any region)
         for &region_id in region_ids {
             if let Some(error) = self
@@ -508,15 +498,6 @@ impl TestEnv {
 
     pub fn with_candidates(self, candidates: HashMap<TableId, Vec<GcCandidate>>) -> Self {
         *self.ctx.candidates.lock().unwrap() = Some(candidates);
-        self
-    }
-
-    /// Sets the mocked table routes via [`MockSchedulerCtx::set_table_routes`] and returns `self`.
-    pub fn with_table_routes(
-        self,
-        table_routes: HashMap<TableId, (TableId, Vec<(RegionId, Peer)>)>,
-    ) -> Self {
-        self.ctx.set_table_routes(table_routes);
         self
     }
 

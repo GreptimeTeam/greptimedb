@@ -24,8 +24,8 @@ use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use datafusion_expr::Operator;
 use datatypes::arrow::array::{
-    Array, ArrayRef, BinaryArray, BinaryDictionaryBuilder, StringArray, UInt8Array, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryArray, BinaryDictionaryBuilder, DictionaryArray, StringArray,
+    UInt8Array, UInt32Array, UInt64Array,
 };
 use datatypes::arrow::datatypes::{DataType, Field, Schema, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
@@ -43,7 +43,7 @@ use super::metadata::{self, PayloadReference, Trailer};
 use super::writer::ColumnarWriterOutput;
 use super::{Catalog, ColumnarSeriesFormat};
 use crate::access_layer::AccessLayer;
-use crate::cache::columnar::NarthexCache;
+use crate::cache::columnar::{NarthexCache, SliceKind};
 use crate::cache::{CacheManager, CacheStrategy};
 use crate::series_index::format::SeriesReadRequest;
 use crate::series_index::format::{FormatReader, FormatWriter, TableIdSelection};
@@ -254,7 +254,7 @@ fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     let decoded = codec::decode_dictionary(&out, 7).unwrap();
     assert_eq!(decoded.codes, [0, 1, 0, 2, 1, 0, 0]);
     assert_eq!(
-        decoded.values().collect::<Vec<_>>(),
+        decoded.values.iter().collect::<Vec<_>>(),
         [None, Some("z"), Some("")]
     );
 
@@ -264,7 +264,7 @@ fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     builder.encode(1, &mut out).unwrap();
     let decoded = codec::decode_dictionary(&out, 1).unwrap();
     assert_eq!(decoded.codes, [1]);
-    assert_eq!(decoded.values().collect::<Vec<_>>(), [None, Some("a")]);
+    assert_eq!(decoded.values.iter().collect::<Vec<_>>(), [None, Some("a")]);
 }
 
 #[test]
@@ -339,7 +339,7 @@ fn integer_and_dictionary_wire() {
     let decoded = codec::decode_dictionary(&codec::encode_dictionary(&values).unwrap(), 5).unwrap();
     assert_eq!(decoded.codes, [0, 1, 2, 0, 2]);
     assert_eq!(
-        decoded.values().collect::<Vec<_>>(),
+        decoded.values.iter().collect::<Vec<_>>(),
         [None, Some(""), Some("a")]
     );
     let mut bytes = codec::encode_dictionary(&values).unwrap();
@@ -364,10 +364,12 @@ fn dictionary_rejects_malformed_entries() {
 #[test]
 fn references_beyond_four_gib_and_bounded_decode() {
     let offset = (1u64 << 32) + 19;
+    let decoded = [42u8; metadata::MIN_ZSTD_COLUMN_BYTES];
     for compression in [Compression::None, Compression::Zstd] {
         let (reference, bytes) =
-            metadata::pack(&[2, 4, 1], offset, 1, compression, 9, false).unwrap();
-        assert_eq!(reference.unpack(&bytes).unwrap(), [2, 4, 1]);
+            metadata::pack(&decoded, offset, 1, compression, 9, false).unwrap();
+        assert_eq!(reference.compression, compression as u16);
+        assert_eq!(reference.unpack(&bytes).unwrap(), decoded);
         reference
             .validate(metadata::HEADER_SIZE, reference.end().unwrap(), false)
             .unwrap();
@@ -393,9 +395,30 @@ fn references_beyond_four_gib_and_bounded_decode() {
         invalid.compression = 42;
         assert!(invalid.unpack(&bytes).is_err());
     }
+
     let bomb = codec::compress(&vec![0; 1024 * 1024], Compression::Zstd, 3).unwrap();
     assert_eq!(bomb[4] & 4, 0, "Zstd frame content checksum flag");
     assert!(codec::decompress(&bomb, 1, 16).is_err());
+}
+
+#[test]
+fn zstd_threshold_applies_to_columns_but_not_pages() {
+    for (len, expected) in [
+        (191, Compression::None),
+        (192, Compression::Zstd),
+        (193, Compression::Zstd),
+    ] {
+        let decoded = vec![7; len];
+        for (page, compression) in [(false, expected), (true, Compression::Zstd)] {
+            let (reference, bytes) =
+                metadata::pack(&decoded, 0, 1, Compression::Zstd, 1, page).unwrap();
+            assert_eq!(
+                reference.compression, compression as u16,
+                "len {len}, page {page}"
+            );
+            assert_eq!(reference.unpack(&bytes).unwrap(), decoded);
+        }
+    }
 }
 
 #[tokio::test]
@@ -620,6 +643,475 @@ async fn reordered_repeated_projection_keeps_requested_order() {
             ("y".to_owned(), "b".to_owned(), 1, 20),
         ]
     );
+}
+
+#[tokio::test]
+async fn wide_projection_handles_sparse_tags_filters_and_cache_keys() {
+    use datatypes::value::ValueRef;
+    use mito_codec::row_converter::SparsePrimaryKeyCodec;
+
+    let store = store();
+    let mut meta = metadata().as_ref().clone();
+    for id in 4..84 {
+        meta.column_metadatas.push(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                format!("label_{id:03}"),
+                ConcreteDataType::string_datatype(),
+                true,
+            ),
+            semantic_type: SemanticType::Tag,
+            column_id: id,
+        });
+        meta.primary_key.push(id);
+    }
+    meta.primary_key[2..].reverse();
+    let meta = Arc::new(RegionMetadataBuilder::from_existing(meta).build().unwrap());
+    let codec = SparsePrimaryKeyCodec::new(&meta);
+    let keys: Vec<_> = (0_u64..4)
+        .map(|row| {
+            let mut key = Vec::new();
+            codec.encode_internal(1, row + 1, &mut key).unwrap();
+            let filter_value = if row % 2 == 0 { "keep" } else { "drop" };
+            let values = (4_u32..84)
+                .filter(|id| !(id + (row / 2) as u32).is_multiple_of(8))
+                .map(|id| (id, format!("value_{id:03}_row_{row}")))
+                .collect::<Vec<_>>();
+            assert!(values.len() > 65);
+            codec
+                .encode_to_vec(
+                    std::iter::once((0, ValueRef::String(filter_value))).chain(
+                        values
+                            .iter()
+                            .map(|(id, value)| (*id, ValueRef::String(value))),
+                    ),
+                    &mut key,
+                )
+                .unwrap();
+            key
+        })
+        .collect();
+    let format = ColumnarSeriesFormat {
+        block_rows: 2,
+        ..Default::default()
+    };
+    let file = entry();
+    let mut writer = format
+        .writer(meta.clone(), store.clone(), &file)
+        .await
+        .unwrap();
+    writer.write(&batch(&keys, false, 0)).await.unwrap();
+    let handle = handle_of(file, writer).await;
+
+    let mut evolved = meta.as_ref().clone();
+    evolved.column_metadatas.push(ColumnMetadata {
+        column_schema: ColumnSchema::new("added", ConcreteDataType::string_datatype(), true),
+        semantic_type: SemanticType::Tag,
+        column_id: 84,
+    });
+    evolved.primary_key.push(84);
+    let evolved = RegionMetadataBuilder::from_existing(evolved)
+        .build()
+        .unwrap();
+    let mut projection = (4..84)
+        .rev()
+        .map(|id| format!("label_{id:03}"))
+        .collect::<Vec<_>>();
+    projection.extend(
+        [
+            "tag_0",
+            "tag_1",
+            "added",
+            TABLE_ID_COLUMN,
+            TSID_COLUMN,
+            ROW_COUNT_COLUMN,
+            "tag_0",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    let mut req = SeriesReadRequest {
+        projection: projection.clone(),
+        ..Default::default()
+    };
+    req.filters
+        .push(SimpleFilterEvaluator::new("tag_0".into(), "keep", Operator::Eq).unwrap());
+    req.filter_exprs = vec![datafusion_expr::col("tag_0").eq(datafusion_expr::lit("keep"))].into();
+    req.time_range = TimestampRange::new(
+        Timestamp::new_millisecond(0),
+        Timestamp::new_millisecond(1000),
+    );
+
+    let strategy = CacheStrategy::EnableAll(Arc::new(
+        CacheManager::builder()
+            .sst_meta_cache_size(1024 * 1024)
+            .index_result_cache_size(8 * 1024 * 1024)
+            .prefilter_result_cache_size(1024 * 1024)
+            .build(),
+    ));
+    let (store, reads) = record_reads(store);
+    for cache in [None, strategy.narthex_cache()] {
+        let cached = cache.is_some();
+        let mut reader = super::reader::ColumnarReader::open_cached(
+            store.clone(),
+            handle.clone(),
+            &region_dir(),
+            cache,
+        )
+        .await
+        .unwrap();
+        reader.adapt_tags(&evolved).unwrap();
+        for warm in [false, true] {
+            reads.clear();
+            let batches = reader
+                .read(req.clone())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let observed_reads = reads.take();
+            assert_eq!(observed_reads.is_empty(), cached && warm);
+            let mut rows = 0;
+            for batch in &batches {
+                let schema = batch.schema();
+                assert_eq!(
+                    schema
+                        .fields()
+                        .iter()
+                        .map(|field| field.name())
+                        .collect::<Vec<_>>(),
+                    projection.iter().collect::<Vec<_>>()
+                );
+                let tsids = batch
+                    .column_by_name(TSID_COLUMN)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap();
+                for row in 0..batch.num_rows() {
+                    let tsid = tsids.value(row);
+                    assert_eq!(tsid, (rows + row) as u64 * 2 + 1);
+                    for (name, column) in projection.iter().zip(batch.columns()) {
+                        match name.as_str() {
+                            TABLE_ID_COLUMN => assert_eq!(
+                                column
+                                    .as_any()
+                                    .downcast_ref::<UInt32Array>()
+                                    .unwrap()
+                                    .value(row),
+                                1
+                            ),
+                            TSID_COLUMN => (),
+                            ROW_COUNT_COLUMN => assert_eq!(
+                                column
+                                    .as_any()
+                                    .downcast_ref::<UInt64Array>()
+                                    .unwrap()
+                                    .value(row),
+                                1
+                            ),
+                            "tag_0" => assert_eq!(
+                                column
+                                    .as_any()
+                                    .downcast_ref::<StringArray>()
+                                    .unwrap()
+                                    .value(row),
+                                "keep"
+                            ),
+                            "tag_1" | "added" => assert!(column.is_null(row)),
+                            _ => {
+                                let id: u64 = name[6..].parse().unwrap();
+                                let values = column.as_any().downcast_ref::<StringArray>().unwrap();
+                                if (id + (tsid - 1) / 2).is_multiple_of(8) {
+                                    assert!(values.is_null(row), "{name}, TSID {tsid}");
+                                } else {
+                                    assert_eq!(
+                                        values.value(row),
+                                        format!("value_{id:03}_row_{}", tsid - 1),
+                                        "{name}, TSID {tsid}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                rows += batch.num_rows();
+            }
+            assert_eq!(rows, 2);
+        }
+    }
+}
+
+/// Extra sparse tags appended to [`metadata`], so one series block stores 129 tag
+/// columns: two full 64-column groups and a single-tag tail group.
+const WIDE_EXTRA_TAGS: u32 = 128;
+
+/// [`metadata`] plus [`WIDE_EXTRA_TAGS`] tags. `tag_1` stays in the catalog without
+/// being stored by any row, so the block's tag ordinals are sparse.
+fn wide_metadata() -> RegionMetadataRef {
+    let mut meta = metadata().as_ref().clone();
+    for id in 4..4 + WIDE_EXTRA_TAGS {
+        let name = format!("label_{id:03}");
+        let column = ColumnMetadata {
+            column_schema: ColumnSchema::new(name, ConcreteDataType::string_datatype(), true),
+            semantic_type: SemanticType::Tag,
+            column_id: id,
+        };
+        meta.column_metadatas.push(column);
+        meta.primary_key.push(id);
+    }
+    Arc::new(RegionMetadataBuilder::from_existing(meta).build().unwrap())
+}
+
+/// Tags row `row` stores as `(column id, value)`. One id in 32 is absent from each row,
+/// so every extra tag is still stored by another row of the block.
+fn wide_row(row: u32) -> Vec<(u32, String)> {
+    let mut tags = vec![(
+        0,
+        if row.is_multiple_of(2) {
+            "keep"
+        } else {
+            "drop"
+        }
+        .to_owned(),
+    )];
+    tags.extend(
+        (4..4 + WIDE_EXTRA_TAGS)
+            .filter(|id| !(id + 7 * row).is_multiple_of(32))
+            .map(|id| (id, format!("v{id:03}@{row}"))),
+    );
+    tags
+}
+
+/// Publishes the wide fixture as one series index with a single block. Row `row` keeps
+/// TSID `row + 1`.
+async fn wide_fixture(store: &ObjectStore) -> (Vec<Vec<(u32, String)>>, FileHandle) {
+    use datatypes::value::ValueRef;
+    use mito_codec::row_converter::SparsePrimaryKeyCodec;
+
+    let meta = wide_metadata();
+    let rows = (0..4).map(wide_row).collect::<Vec<_>>();
+    let codec = SparsePrimaryKeyCodec::new(&meta);
+    let encode = |row: usize, tags: &[(u32, String)]| {
+        let mut key = Vec::new();
+        codec.encode_internal(1, row as u64 + 1, &mut key).unwrap();
+        let tags = tags.iter().map(|(id, v)| (*id, ValueRef::String(v)));
+        codec.encode_to_vec(tags, &mut key).unwrap();
+        key
+    };
+    let keys = rows
+        .iter()
+        .enumerate()
+        .map(|(row, tags)| encode(row, tags))
+        .collect::<Vec<_>>();
+    let format = ColumnarSeriesFormat {
+        block_rows: rows.len(),
+        ..Default::default()
+    };
+    let entry = entry();
+    let mut writer = format.writer(meta, store.clone(), &entry).await.unwrap();
+    writer.write(&batch(&keys, false, 0)).await.unwrap();
+    (rows, handle_of(entry, writer).await)
+}
+
+/// Metadata pages and decoded tag slices stay cached, and without a page cache the
+/// recorded reads show the payloads the grouped caches fetched.
+fn wide_cache() -> Option<NarthexCache> {
+    let manager = CacheManager::builder()
+        .sst_meta_cache_size(1024 * 1024)
+        .index_result_cache_size(8 * 1024 * 1024)
+        .build();
+    CacheStrategy::EnableAll(Arc::new(manager)).narthex_cache()
+}
+
+/// Runs one read of the wide fixture and collects its batches.
+async fn wide_read(
+    reader: &super::reader::ColumnarReader,
+    req: SeriesReadRequest,
+) -> Vec<RecordBatch> {
+    reader.read(req).unwrap().try_collect().await.unwrap()
+}
+
+/// Column id of a projected tag name.
+fn tag_id(name: &str) -> u32 {
+    match name {
+        "tag_0" => 0,
+        "tag_1" => 1,
+        _ => name[6..].parse().unwrap(),
+    }
+}
+
+/// One projected column's values, expanding dictionary output.
+fn tag_strings(column: &ArrayRef) -> StringArray {
+    let cast = datatypes::arrow::compute::cast(column, &DataType::Utf8).unwrap();
+    let values = cast.as_any().downcast_ref::<StringArray>().unwrap();
+    values.clone()
+}
+
+/// Checks every cell of a wide read against `rows` and returns the selected TSIDs.
+fn check_wide_rows(
+    batches: &[RecordBatch],
+    rows: &[Vec<(u32, String)>],
+    projection: &[&str],
+) -> Vec<u64> {
+    let mut seen = Vec::new();
+    for batch in batches {
+        assert_eq!(batch.num_columns(), projection.len(), "{projection:?}");
+        let tsids = batch
+            .column_by_name(TSID_COLUMN)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let tags = batch.columns().iter().map(tag_strings).collect::<Vec<_>>();
+        for row in 0..batch.num_rows() {
+            let tsid = tsids.value(row);
+            let stored = &rows[tsid as usize - 1];
+            for (name, values) in projection.iter().zip(&tags) {
+                if *name == TSID_COLUMN {
+                    continue;
+                }
+                let expected = stored
+                    .iter()
+                    .find(|(id, _)| *id == tag_id(name))
+                    .map(|(_, value)| value.as_str());
+                let actual = (!values.is_null(row)).then(|| values.value(row));
+                assert_eq!(actual, expected, "{name} at TSID {tsid}");
+            }
+            seen.push(tsid);
+        }
+    }
+    seen
+}
+
+/// A block that stores more than 64 tags is cached in fixed 64-column groups, so a
+/// complete wide read warms every group, and cross-group partial projections, another
+/// predicate and dictionary output reuse them without new payload reads.
+#[tokio::test]
+async fn wide_grouped_projection_serves_shuffled_partial_reads() {
+    let store = store();
+    let (rows, handle) = wide_fixture(&store).await;
+    let catalog = manifest(&store, &handle).await;
+    // The catalog lists `tag_1` although no row stores it.
+    assert_eq!(catalog.tags.len(), WIDE_EXTRA_TAGS as usize + 2);
+    let (store, reads) = record_reads(store);
+    let reader = super::reader::ColumnarReader::open_cached(
+        store,
+        handle.clone(),
+        &region_dir(),
+        wide_cache(),
+    )
+    .await
+    .unwrap();
+    let complete = std::iter::once(TSID_COLUMN)
+        .chain(catalog.tags.iter().map(|tag| tag.name.as_ref()))
+        .collect::<Vec<_>>();
+    reads.clear();
+    let metrics = crate::read::scan_util::PartitionMetrics::new(
+        metadata().region_id,
+        0,
+        "test",
+        std::time::Instant::now(),
+        true,
+        &Default::default(),
+    );
+    let mut req = request(&complete);
+    req.metrics = Some(metrics.clone());
+    let batches = wide_read(&reader, req).await;
+    let report: serde_json::Value = serde_json::from_str(&format!("{metrics:?}")).unwrap();
+    let counts = &report["metrics"]["narthex_metrics"]["counts"];
+    // Include the single-column tail, TSID and the absent catalog tag.
+    assert_eq!(counts["series_projection_columns"], complete.len());
+    assert_eq!(counts["series_block_projection"], 1);
+    assert_eq!(check_wide_rows(&batches, &rows, &complete), [1, 2, 3, 4]);
+    // The complete read fetches its tags group by group, not once per tag.
+    let part = part_path(&handle, 0);
+    let part_reads = reads.take().iter().filter(|r| r.0 == part).count();
+    let groups = catalog.tags.len().div_ceil(64);
+    assert!(
+        (1..=groups + 4).contains(&part_reads),
+        "{groups} groups, {part_reads} reads"
+    );
+    // Cross-group subsets with a tag no row stores and tags one row omits.
+    for projection in [
+        vec!["label_131", "tag_1", "label_032", TSID_COLUMN],
+        vec!["label_099", "label_025", TSID_COLUMN],
+    ] {
+        let batches = wide_read(&reader, request(&projection)).await;
+        assert_eq!(check_wide_rows(&batches, &rows, &projection), [1, 2, 3, 4]);
+        assert!(reads.take().is_empty(), "{projection:?} read again");
+    }
+    // Another predicate selects rows from the same cached groups, including its filter
+    // column.
+    let predicate = [TSID_COLUMN, "label_100", "label_131"];
+    for (value, expected) in [("keep", [1, 3]), ("drop", [2, 4])] {
+        let mut req = request(&predicate);
+        req.filters
+            .push(SimpleFilterEvaluator::new("tag_0".into(), value, Operator::Eq).unwrap());
+        let batches = wide_read(&reader, req).await;
+        assert_eq!(check_wide_rows(&batches, &rows, &predicate), expected);
+        assert!(reads.take().is_empty(), "predicate {value} read again");
+    }
+    // Dictionary output comes from the same cached groups.
+    let dictionary = [TSID_COLUMN, "tag_0", "label_129", "label_131"];
+    let mut req = request(&dictionary);
+    req.dictionary_labels = true;
+    let batches = wide_read(&reader, req).await;
+    for batch in &batches {
+        let schema = batch.schema();
+        let mut types = schema
+            .fields()
+            .iter()
+            .map(|field| field.data_type().clone());
+        assert_eq!(types.next(), Some(DataType::UInt64));
+        assert!(types.all(|data_type| matches!(data_type, DataType::Dictionary(..))));
+    }
+    assert_eq!(check_wide_rows(&batches, &rows, &dictionary), [1, 2, 3, 4]);
+    assert!(reads.take().is_empty(), "the dictionary read again");
+}
+
+/// A partial projection that misses the tag cache reads only its own columns: a group
+/// the cache does not hold is not loaded, so an independent read keeps its narrow
+/// footprint and a repeat is served by the columns it cached.
+#[tokio::test]
+async fn independent_partial_read_does_not_load_uncached_groups() {
+    let store = store();
+    let (rows, handle) = wide_fixture(&store).await;
+    let end = manifest(&store, &handle).await.final_trailer.payload_end;
+    let (store, reads) = record_reads(store);
+    let reader = super::reader::ColumnarReader::open_cached(
+        store,
+        handle.clone(),
+        &region_dir(),
+        wide_cache(),
+    )
+    .await
+    .unwrap();
+    // Warm the metadata pages and the TSID entry, leaving the tags cold.
+    reads.clear();
+    wide_read(&reader, request(&[TSID_COLUMN])).await;
+    // The first column of the second group and the one tag of the tail group.
+    let partial = [TSID_COLUMN, "label_067", "label_131"];
+    reads.clear();
+    let batches = wide_read(&reader, request(&partial)).await;
+    assert_eq!(check_wide_rows(&batches, &rows, &partial), [1, 2, 3, 4]);
+    // Column payloads end at `payload_end`, so only the cold tags were fetched.
+    let payloads = reads.take().iter().filter(|r| r.1.offset() < end).count();
+    assert!(
+        payloads == 2,
+        "a cold read of two tags issued {payloads} payload reads"
+    );
+    // A tag of the same group stayed uncached: that read decoded no whole group.
+    let sibling = [TSID_COLUMN, "label_130"];
+    let batches = wide_read(&reader, request(&sibling)).await;
+    assert_eq!(check_wide_rows(&batches, &rows, &sibling), [1, 2, 3, 4]);
+    assert!(
+        !reads.take().is_empty(),
+        "the partial read warmed its whole group"
+    );
+    // The repeat is served by the columns the first read cached.
+    let batches = wide_read(&reader, request(&partial)).await;
+    assert_eq!(check_wide_rows(&batches, &rows, &partial), [1, 2, 3, 4]);
+    assert!(reads.take().is_empty(), "the repeat fetched payloads again");
 }
 
 /// Reads every series row as `(tsid, row count, tag_0)` in artifact order.
@@ -2016,6 +2508,83 @@ async fn repeated_tag_projection_counts_each_copy_toward_batch_size() {
 }
 
 #[tokio::test]
+async fn filtered_label_reads_share_dictionary_buffers() {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSeriesFormat::default();
+    let keys = [
+        new_sparse_primary_key(&["a"], &meta, 1, 0),
+        new_sparse_primary_key(&["a", ""], &meta, 1, 1),
+        new_sparse_primary_key(&["b", "other"], &meta, 1, 2),
+        new_sparse_primary_key(&["a", "last"], &meta, 1, 3),
+    ];
+    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
+    let strategy = crate::cache::CacheStrategy::EnableAll(Arc::new(
+        crate::cache::CacheManager::builder()
+            .index_result_cache_size(1024 * 1024)
+            .build(),
+    ));
+    let reader = super::reader::ColumnarReader::open_cached(
+        store,
+        handle,
+        &region_dir(),
+        strategy.narthex_cache(),
+    )
+    .await
+    .unwrap();
+    let mut req = request(&["tag_1"]);
+    let plain = reader
+        .read(req.clone())
+        .unwrap()
+        .try_next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plain.column(0).data_type(), &DataType::Utf8);
+    req.dictionary_labels = true;
+    let read = async |req| {
+        let batch = reader.read(req).unwrap().try_next().await.unwrap().unwrap();
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .unwrap()
+            .clone()
+    };
+    let full = read(req.clone()).await;
+    let mut prefix = req.clone();
+    prefix.ids = Some(
+        (0..2)
+            .map(|tsid| MetricSeriesId { table_id: 1, tsid })
+            .collect(),
+    );
+    let prefix = read(prefix).await;
+    assert_eq!(
+        full.keys().values().as_ptr(),
+        prefix.keys().values().as_ptr()
+    );
+    assert_eq!(prefix.len(), 2);
+    assert!(prefix.is_null(0));
+    assert!(prefix.is_valid(1));
+    req.filters
+        .push(SimpleFilterEvaluator::new("tag_0".into(), "a", Operator::Eq).unwrap());
+    let gathered = read(req).await;
+    assert!(Arc::ptr_eq(full.values(), gathered.values()));
+    let values = gathered
+        .values()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(
+        gathered
+            .keys_iter()
+            .map(|key| key.map(|k| values.value(k)))
+            .collect::<Vec<_>>(),
+        [None, Some(""), Some("last")]
+    );
+}
+
+#[tokio::test]
 async fn dictionary_expansion_is_batched_and_empty_string_filter_is_exact() {
     let store = store();
     let meta = metadata();
@@ -2712,7 +3281,6 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
         tsids_in(&reader, TimestampRange::new(ms(70_000), ms(80_000))).await,
         [1, 2]
     );
-
     let k1 = new_sparse_primary_key(&["a"], &meta, 1, 1);
     let k2 = new_sparse_primary_key(&["b"], &meta, 1, 2);
     let k3 = new_sparse_primary_key(&["c"], &meta, 1, 3);
@@ -3028,6 +3596,82 @@ async fn schema_evolution_rejects_non_nullable_and_renamed_tags() {
     );
 }
 
+/// A shared-cache-only series read takes its metadata and index slices from the
+/// cache, keeps no local file cache, and never asks for a data slice.
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn remote_only_series_read_uses_metadata_and_index_slices() {
+    use crate::cache::remote_cache::{CacheSlice, ObjectKind, RemoteReadContext};
+    use crate::cache::test_util::{InMemoryRemoteCache, test_narthex_object};
+
+    let store = store();
+    let meta = metadata();
+    let dir = region_dir();
+    let keys = [
+        new_sparse_primary_key(&["a", "west"], &meta, 1, 1),
+        new_sparse_primary_key(&["b", "east"], &meta, 2, 2),
+    ];
+    let handle = build(
+        &ColumnarSeriesFormat::default(),
+        &store,
+        &[batch(&keys, false, 0)],
+    )
+    .await;
+    let request = request(&[TSID_COLUMN, ROW_COUNT_COLUMN, "tag_0"]);
+    let expected = super::reader::ColumnarReader::open(store.clone(), handle.clone(), &dir)
+        .await
+        .unwrap()
+        .read(request.clone())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+
+    let remote = Arc::new(InMemoryRemoteCache::default());
+    for (path, size) in handle.meta_ref().narthex_objects(&dir).unwrap() {
+        let bytes = store.read(&path).await.unwrap().to_bytes();
+        let object = test_narthex_object(&path, size, ObjectKind::NarthexSeriesIndex);
+        remote.insert(&object, bytes);
+    }
+    let cache = NarthexCache::with_remote(
+        None,
+        Some(remote.clone()),
+        RemoteReadContext {
+            storage_name: None,
+            time_window_size: Some(60),
+            logical_region_id: Some(meta.region_id),
+        },
+    );
+
+    let (store, reads) = record_reads(store);
+    let reader = super::reader::ColumnarReader::open_cached(store, handle, &dir, cache)
+        .await
+        .unwrap();
+    let batches = reader
+        .read(request)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(batches, expected);
+    assert!(
+        reads.take().is_empty(),
+        "a full shared-cache hit must not read the object store"
+    );
+
+    let slices = remote
+        .reads()
+        .into_iter()
+        .flat_map(|read| read.slices)
+        .collect::<Vec<_>>();
+    assert!(slices.iter().any(|s| matches!(s, CacheSlice::Metadata(_))));
+    assert!(slices.iter().any(|s| matches!(s, CacheSlice::Index(_))));
+    assert!(
+        !slices.iter().any(|s| matches!(s, CacheSlice::Data(_))),
+        "a series part carries no data slices"
+    );
+}
+
 /// A merge can borrow the query's payload page, but its own sequential scan must
 /// leave a cold page cold. Replacing the input must also change the page identity.
 #[tokio::test]
@@ -3088,12 +3732,44 @@ async fn series_merge_reuses_only_query_warmed_payload_pages() {
 
         for warm in [false, false, true] {
             if warm {
-                reader
-                    .read(request(&["tag_0"]))
-                    .unwrap()
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap();
+                for cold in [true, false] {
+                    let metrics = crate::read::scan_util::PartitionMetrics::new(
+                        meta.region_id,
+                        0,
+                        "test",
+                        std::time::Instant::now(),
+                        true,
+                        &Default::default(),
+                    );
+                    let mut req = request(&["tag_0"]);
+                    req.metrics = Some(metrics.clone());
+                    reads.clear();
+                    let mut stream = reader.read(req).unwrap();
+                    assert!(stream.try_next().await.unwrap().is_some());
+                    // A partial consumer must publish completed fetches on drop.
+                    drop(stream);
+                    let report: serde_json::Value =
+                        serde_json::from_str(&format!("{metrics:?}")).unwrap();
+                    let io = &report["metrics"]["narthex_metrics"];
+                    let counts = &io["counts"];
+                    assert_eq!(
+                        cold,
+                        counts["series_payload_cache_misses"].is_number(),
+                        "{report}"
+                    );
+                    assert_eq!(
+                        !cold,
+                        counts["series_payload_cache_hits"].is_number(),
+                        "{report}"
+                    );
+                    assert_eq!(cold, io["bytes"]["series_store"].is_number(), "{report}");
+                    assert_eq!(
+                        cold,
+                        io["elapsed"]["series_store_fetch_elapsed"].is_string()
+                    );
+                    assert_eq!(cold, !reads.take().is_empty());
+                    assert!(io["bytes"]["samples_store"].is_null());
+                }
             }
             reads.clear();
             let merged = merge_input(&layer).await.unwrap();
@@ -3176,7 +3852,7 @@ async fn series_merge_batches_misses_across_file_cache_eviction(
             part_id: 0,
             samples_location: None,
         };
-        PartArea::new(reader, Some(cache), part, 0..size)
+        PartArea::new(reader, Some(cache), part, 0..size, SliceKind::Index)
     };
     let query = area(
         CacheStrategy::EnableAll(manager.clone())
@@ -3225,7 +3901,15 @@ async fn series_merge_batches_misses_across_file_cache_eviction(
         for start in [0, edge] {
             local_reads.clear();
             remote_reads.clear();
+            let mut merge = merge.clone();
+            let io = crate::read::scan_util::SourceIoRef::default();
+            merge.reader = merge.reader.with_io(Some(io.clone()));
             let (result, fetched) = merge.read_payload(start..size).await.unwrap();
+            let io = io.lock().unwrap();
+            assert_eq!(io.write_cache.bytes, if resident { fetched } else { 0 });
+            assert_eq!(io.store.bytes, if resident { 0 } else { fetched });
+            assert_eq!(io.page_hits > 0, !resident || start == 0);
+            assert_eq!(io.page_misses > 0, !resident || start == 0);
             assert!(
                 result.as_ref() == &bytes[start as usize..],
                 "wrong payload from {start} with resident={resident}"
@@ -3424,6 +4108,119 @@ fn assert_reads_tile(
         cursor = range.end;
     }
     assert_eq!(cursor, area.end, "incomplete coverage: {ranges:?}");
+}
+
+#[tokio::test]
+async fn small_multi_table_blocks_use_uncompressed_columns_and_round_trip() {
+    let meta = metadata();
+    let store = store();
+    let format = ColumnarSeriesFormat::default();
+    let file = entry();
+    let dir = &region_dir();
+    let ts = Timestamp::new_millisecond(1_000);
+    let mut writer = format
+        .narthex_writer(meta.clone(), store.clone(), file.file_id, dir)
+        .unwrap();
+
+    // 40 tiny per-table micro-blocks (3 series each -> inline DictionaryBuilder + Compression::None)
+    // followed by 1 larger table block (200 series -> spills DictionaryBuilder + uses Compression::Zstd).
+    let mut expected_rows = Vec::new();
+    for table_id in 1..=40u32 {
+        for tsid in 1..=3u64 {
+            let tag0 = format!("h{tsid}");
+            let tag1 = format!("e{}", table_id % 5);
+            let key = new_sparse_primary_key(&[&tag0, &tag1], &meta, table_id, tsid);
+            writer.append_key(&key, 2, ts, ts).await.unwrap();
+            expected_rows.push((table_id, tsid, tag0, tag1));
+        }
+    }
+    for tsid in 1..=200u64 {
+        let tag0 = format!("host-large-{tsid:04}");
+        let tag1 = format!("env-large-{:02}", tsid % 16);
+        let key = new_sparse_primary_key(&[&tag0, &tag1], &meta, 100, tsid);
+        writer.append_key(&key, 5, ts, ts).await.unwrap();
+        expected_rows.push((100, tsid, tag0, tag1));
+    }
+
+    let handle = handle_of(file, writer).await;
+    let reader = super::reader::ColumnarReader::open(store.clone(), handle.clone(), dir)
+        .await
+        .unwrap();
+
+    // Tiny per-table blocks keep raw columns; the 200-series block crosses
+    // MIN_ZSTD_COLUMN_BYTES and keeps Zstd. Both are decoded from the same leaf.
+    let catalog = reader.catalog();
+    let bytes = store.read(&part_path(&handle, 0)).await.unwrap().to_bytes();
+    let trailer = catalog.final_trailer;
+    let root = trailer.root.payload;
+    let page = metadata::Page::decode(
+        &root
+            .unpack(&bytes[root.offset as usize..root.end().unwrap() as usize])
+            .unwrap(),
+        &trailer.root,
+        trailer.depth,
+        trailer.payload_end,
+        &catalog.tags,
+        catalog.time_bounds.is_some(),
+    )
+    .unwrap();
+    let blocks = page.blocks().unwrap();
+    assert_eq!(blocks.len(), 41);
+    for block in blocks {
+        let expected = if block.table_id == 100 {
+            Compression::Zstd
+        } else {
+            Compression::None
+        };
+        for column in &block.columns {
+            assert_eq!(
+                column.payload.compression, expected as u16,
+                "table {} column {}",
+                block.table_id, column.name
+            );
+        }
+    }
+
+    let mut actual_rows = Vec::new();
+    let mut stream = reader
+        .read(request(&[
+            crate::series_index::TABLE_ID_COLUMN,
+            TSID_COLUMN,
+            "tag_0",
+            "tag_1",
+        ]))
+        .unwrap();
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        let table_ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::UInt32Array>()
+            .unwrap();
+        let tsids = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::UInt64Array>()
+            .unwrap();
+        let tag0 = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::StringArray>()
+            .unwrap();
+        let tag1 = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::StringArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            actual_rows.push((
+                table_ids.value(row),
+                tsids.value(row),
+                tag0.value(row).to_string(),
+                tag1.value(row).to_string(),
+            ));
+        }
+    }
+    assert_eq!(actual_rows, expected_rows);
 }
 
 /// Synthetic tag-decode benchmark: four overlapping inputs with high-cardinality

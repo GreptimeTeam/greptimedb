@@ -43,6 +43,7 @@ use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, KEY_COLUMN_USAGE, Predicates,
     primary_key_encoding_index_type,
 };
+use crate::system_schema::utils;
 use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
 pub const CONSTRAINT_SCHEMA: &str = "constraint_schema";
@@ -73,6 +74,18 @@ pub(crate) const CONSTRAINT_NAME_FULLTEXT_INDEX: &str = "FULLTEXT INDEX";
 
 /// Skipping index name
 pub(crate) const CONSTRAINT_NAME_SKIPPING_INDEX: &str = "SKIPPING INDEX";
+
+/// HLL index name.
+#[cfg(feature = "enterprise")]
+pub(crate) const CONSTRAINT_NAME_HLL_INDEX: &str = "HLL INDEX";
+
+/// KLL index name.
+#[cfg(feature = "enterprise")]
+pub(crate) const CONSTRAINT_NAME_KLL_INDEX: &str = "KLL INDEX";
+
+/// MG index name.
+#[cfg(feature = "enterprise")]
+pub(crate) const CONSTRAINT_NAME_MG_INDEX: &str = "MG INDEX";
 
 /// The virtual table implementation for `information_schema.KEY_COLUMN_USAGE`.
 ///
@@ -189,7 +202,7 @@ impl SystemTable for InformationSchemaKeyColumnUsage {
                     .make_key_column_usage(Some(request))
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ));
         Ok(Box::pin(
@@ -397,7 +410,7 @@ impl DfPartitionStream for InformationSchemaKeyColumnUsage {
                     .make_key_column_usage(None)
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ))
     }

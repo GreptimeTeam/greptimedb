@@ -16,8 +16,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::hash::BuildHasher;
+use std::ops::Range;
+use std::sync::Arc;
 
+use datatypes::arrow::array::{Array, StringArray, StringBuilder, UInt32Array};
+use datatypes::arrow::buffer::{NullBuffer, ScalarBuffer};
 use hashbrown::{DefaultHashBuilder, HashTable};
+use smallvec::SmallVec;
 
 use crate::error::Result;
 use crate::series_index::columnar::{invalid, require, unsupported};
@@ -30,48 +35,60 @@ pub(crate) const DICTIONARY: u16 = 2;
 #[derive(Debug, Clone, Copy)]
 #[repr(u16)]
 pub(crate) enum Compression {
-    #[allow(
-        dead_code,
-        reason = "Uncompressed encoding is supported for format tests."
-    )]
     None = 0,
     Zstd = 1,
 }
 
 pub(crate) fn compress(bytes: &[u8], compression: Compression, level: i32) -> Result<Vec<u8>> {
-    match compression {
-        Compression::None => Ok(bytes.to_vec()),
-        Compression::Zstd => {
-            let encode = || -> std::io::Result<Vec<u8>> {
-                // Level 1 matches ColumnarSeriesFormat::default().zstd_level.
-                // Other levels must not reuse a compressor configured for level 1.
-                if level != 1 || bytes.len() > REUSABLE_INPUT_BYTES {
-                    let mut encoder = zstd::stream::Encoder::new(Vec::new(), level)?;
-                    encoder.include_checksum(false)?;
-                    encoder.set_pledged_src_size(Some(bytes.len() as u64))?;
-                    std::io::copy(&mut &bytes[..], &mut encoder)?;
-                    return encoder.finish();
-                }
+    let mut frame = Vec::new();
+    compress_into(bytes, compression, level, &mut frame)?;
+    frame.shrink_to_fit();
+    Ok(frame)
+}
 
-                let mut encoder = match ENCODER.take() {
-                    Some(encoder) => encoder,
-                    None => {
-                        let encoder = zstd::bulk::Compressor::new(level)?;
-                        #[cfg(test)]
-                        ENCODERS_BUILT.set(ENCODERS_BUILT.get() + 1);
-                        encoder
-                    }
-                };
-                let frame = encoder.compress(bytes)?;
-                ENCODER.set(Some(encoder));
-                Ok(frame)
-            };
-            let mut frame = encode().map_err(|e| invalid(format!("series compression: {e}")))?;
-            // Queued frames can outlive the block. Release unused compression capacity.
-            frame.shrink_to_fit();
-            Ok(frame)
-        }
+/// Appends one column or page without copying a temporary compressed frame.
+pub(crate) fn compress_into(
+    bytes: &[u8],
+    compression: Compression,
+    level: i32,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    match compression {
+        Compression::None => out.extend_from_slice(bytes),
+        Compression::Zstd => encode_zstd(bytes, level, out)
+            .map_err(|e| invalid(format!("series compression: {e}")))?,
     }
+    Ok(())
+}
+
+fn encode_zstd(bytes: &[u8], level: i32, out: &mut Vec<u8>) -> std::io::Result<()> {
+    // Only small frames at the default level use the thread-local compressor.
+    if level != 1 || bytes.len() > REUSABLE_INPUT_BYTES {
+        let mut encoder = zstd::stream::Encoder::new(out, level)?;
+        encoder.include_checksum(false)?;
+        encoder.set_pledged_src_size(Some(bytes.len() as u64))?;
+        std::io::copy(&mut &bytes[..], &mut encoder)?;
+        encoder.finish()?;
+        return Ok(());
+    }
+
+    let mut encoder = match ENCODER.take() {
+        Some(encoder) => encoder,
+        None => {
+            let encoder = zstd::bulk::Compressor::new(level)?;
+            #[cfg(test)]
+            ENCODERS_BUILT.set(ENCODERS_BUILT.get() + 1);
+            encoder
+        }
+    };
+    // WriteBuf for Cursor appends after the prefix of already packed columns.
+    out.reserve(zstd::zstd_safe::compress_bound(bytes.len()));
+    let start = out.len();
+    let mut cursor = std::io::Cursor::new(out);
+    cursor.set_position(start as u64);
+    encoder.compress_to_buffer(bytes, &mut cursor)?;
+    ENCODER.set(Some(encoder));
+    Ok(())
 }
 
 /// Returns an owned payload while sharing the thread's decompression context.
@@ -287,7 +304,18 @@ impl<'a> Cursor<'a> {
         let len = self.length()?;
         std::str::from_utf8(self.take(len)?).map_err(|_| invalid("invalid series UTF-8"))
     }
+    #[inline(always)]
     pub(crate) fn varint(&mut self) -> Result<u64> {
+        match self.bytes.get(self.offset) {
+            Some(&byte) if byte < 128 => {
+                self.offset += 1;
+                Ok(u64::from(byte))
+            }
+            _ => self.long_varint(),
+        }
+    }
+    #[inline(never)]
+    fn long_varint(&mut self) -> Result<u64> {
         let mut value = 0;
         for shift in (0..70).step_by(7) {
             let byte = self.u8()?;
@@ -299,6 +327,29 @@ impl<'a> Cursor<'a> {
         }
         Err(invalid("series varint overflow"))
     }
+    /// Visits the next `count` varints in order. Runs of single-byte values, the common case for
+    /// deltas and small dictionaries, are checked eight at a time.
+    #[inline(always)]
+    pub(crate) fn varints(&mut self, count: usize, mut visit: impl FnMut(u64)) -> Result<()> {
+        let mut left = count;
+        while left > 0 {
+            if left >= 8
+                && let Some(run) = self.bytes[self.offset..].first_chunk::<8>()
+                && u64::from_ne_bytes(*run) & 0x8080_8080_8080_8080 == 0
+            {
+                run.iter().for_each(|&byte| visit(u64::from(byte)));
+                self.offset += 8;
+                left -= 8;
+                continue;
+            }
+            let step = left.min(8);
+            for _ in 0..step {
+                visit(self.varint()?);
+            }
+            left -= step;
+        }
+        Ok(())
+    }
     pub(crate) fn end(self) -> Result<()> {
         require(self.remaining() == 0, "trailing series payload bytes")
     }
@@ -306,13 +357,19 @@ impl<'a> Cursor<'a> {
 
 pub(crate) fn encode_integers(values: &[u64]) -> Vec<u8> {
     let mut out = Vec::new();
+    encode_integers_into(values, &mut out);
+    out
+}
+
+pub(crate) fn encode_integers_into(values: &[u64], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(values.len());
     let mut previous = 0u64;
     for &value in values {
         let delta = value.wrapping_sub(previous) as i64;
-        put_varint(&mut out, ((delta as u64) << 1) ^ ((delta >> 63) as u64));
+        put_varint(out, ((delta as u64) << 1) ^ ((delta >> 63) as u64));
         previous = value;
     }
-    out
 }
 
 pub(crate) fn decode_integers(bytes: &[u8], count: usize) -> Result<Vec<u64>> {
@@ -320,12 +377,11 @@ pub(crate) fn decode_integers(bytes: &[u8], count: usize) -> Result<Vec<u64>> {
     let mut cursor = Cursor::new(bytes);
     let mut out = Vec::with_capacity(count);
     let mut previous = 0u64;
-    for _ in 0..count {
-        let value = cursor.varint()?;
+    cursor.varints(count, |value| {
         let delta = (value >> 1) ^ (0u64.wrapping_sub(value & 1));
         previous = previous.wrapping_add(delta);
         out.push(previous);
-    }
+    })?;
     cursor.end()?;
     Ok(out)
 }
@@ -334,26 +390,24 @@ pub(crate) fn decode_integers(bytes: &[u8], count: usize) -> Result<Vec<u64>> {
 /// buffer instead of one `String` each.
 #[derive(Debug)]
 pub(crate) struct Dictionary {
-    data: String,
-    /// End offset in `data` of each non-null slot, in code order.
-    ends: Vec<u32>,
+    pub(crate) values: Arc<StringArray>,
+    pub(crate) codes: ScalarBuffer<u32>,
+    validity: Option<NullBuffer>,
     max_value_bytes: usize,
-    pub(crate) codes: Vec<u32>,
 }
 
 impl Dictionary {
     /// Slot count, including the null slot.
     pub(crate) fn len(&self) -> usize {
-        self.ends.len() + 1
+        self.values.len()
     }
 
     pub(crate) fn value(&self, code: u32) -> Option<&str> {
-        self.range(code).map(|range| &self.data[range])
+        (code != 0).then(|| self.values.value(code as usize))
     }
 
-    /// Unlike `value`, does not read the label bytes in `data`.
     pub(crate) fn value_len(&self, code: u32) -> Option<usize> {
-        self.range(code).map(|range| range.len())
+        (code != 0).then(|| self.values.value_length(code as usize) as usize)
     }
 
     /// UTF-8 byte length of the longest value; zero if every slot is null or empty.
@@ -361,47 +415,88 @@ impl Dictionary {
         self.max_value_bytes
     }
 
-    fn range(&self, code: u32) -> Option<std::ops::Range<usize>> {
-        let slot = (code as usize).checked_sub(1)?;
-        let start = slot
-            .checked_sub(1)
-            .map_or(0, |prev| self.ends[prev] as usize);
-        Some(start..self.ends[slot] as usize)
+    /// Selection preserves block order. A contiguous run can borrow both key buffers.
+    pub(crate) fn keys(&self, selected: &[usize]) -> UInt32Array {
+        if let Some(&start) = selected.first()
+            && selected.last() == Some(&(start + selected.len() - 1))
+        {
+            return UInt32Array::new(
+                self.codes.slice(start, selected.len()),
+                self.validity
+                    .as_ref()
+                    .map(|v| v.slice(start, selected.len())),
+            );
+        }
+        UInt32Array::from_iter(selected.iter().map(|&row| {
+            let code = self.codes[row];
+            (code != 0).then_some(code)
+        }))
     }
 
     pub(crate) fn label(&self, row: usize) -> Option<&str> {
         self.value(self.codes[row])
     }
 
-    pub(crate) fn values(&self) -> impl Iterator<Item = Option<&str>> {
-        (0..self.len() as u32).map(|code| self.value(code))
-    }
-
     pub(crate) fn retained_size(&self) -> usize {
-        self.data.capacity() + (self.ends.capacity() + self.codes.capacity()) * size_of::<u32>()
+        self.values.get_array_memory_size()
+            + 2 * size_of::<usize>()
+            + self.codes.inner().capacity()
+            + self.validity.as_ref().map_or(0, |v| v.buffer().capacity())
     }
 }
+
+/// Distinct values kept inline before spilling to a hash table.
+/// Micro-blocks (1–8 series per table) avoid hash table allocations and hashing entirely.
+const SMALL_DICT_LIMIT: usize = 8;
 
 /// A tag dictionary for one series block. Codes are emitted in row order.
 /// Missing values consume a single zero byte and need no per-row lookup.
 #[derive(Default)]
 pub(super) struct DictionaryBuilder {
+    small: SmallVec<[DictionaryEntry; SMALL_DICT_LIMIT]>,
     lookup: HashTable<DictionaryEntry>,
     hasher: DefaultHashBuilder,
     entries: Vec<u8>,
     codes: Vec<u8>,
     rows: usize,
     present: usize,
+    distinct_count: u32,
+    min_range: Option<Range<usize>>,
+    max_range: Option<Range<usize>>,
 }
 
 impl DictionaryBuilder {
     /// The writer visits each tag at most once per row. The block row limit
     /// bounds both the number of dictionary entries and the code width.
     pub(super) fn append(&mut self, row: usize, value: &str) -> u32 {
+        let bytes = value.as_bytes();
+        if self.lookup.is_empty() {
+            for entry in &self.small {
+                if entry.bytes(&self.entries) == bytes {
+                    let code = entry.code;
+                    self.append_code(row, code);
+                    return code;
+                }
+            }
+            if self.small.len() < SMALL_DICT_LIMIT {
+                self.distinct_count += 1;
+                let code = self.distinct_count;
+                self.entries.push(1);
+                put_string(&mut self.entries, value);
+                let start = self.entries.len() - value.len();
+                let end = self.entries.len();
+                self.small.push(DictionaryEntry { start, end, code });
+                self.update_bounds(start..end);
+                self.append_code(row, code);
+                return code;
+            }
+            self.spill_small_to_lookup();
+        }
+
         let entries = &mut self.entries;
         let hasher = &self.hasher;
-        let hash = hasher.hash_one(value.as_bytes());
-        let matches = |entry: &DictionaryEntry| entry.bytes(entries) == value.as_bytes();
+        let hash = hasher.hash_one(bytes);
+        let matches = |entry: &DictionaryEntry| entry.bytes(entries) == bytes;
         // HashTable::entry reserves before probing. A hit in a full table
         // should not grow the allocation retained across blocks.
         if self.lookup.len() == self.lookup.capacity()
@@ -411,21 +506,29 @@ impl DictionaryBuilder {
             self.append_code(row, code);
             return code;
         }
-        let next = self.lookup.len() as u32 + 1;
+        let next = self.distinct_count + 1;
+        let mut inserted = None;
         let code = self
             .lookup
             .entry(hash, matches, |entry| hasher.hash_one(entry.bytes(entries)))
             .or_insert_with(|| {
                 entries.push(1);
                 put_string(entries, value);
+                let start = entries.len() - value.len();
+                let end = entries.len();
+                inserted = Some(start..end);
                 DictionaryEntry {
-                    start: entries.len() - value.len(),
-                    end: entries.len(),
+                    start,
+                    end,
                     code: next,
                 }
             })
             .get()
             .code;
+        if let Some(range) = inserted {
+            self.distinct_count = next;
+            self.update_bounds(range);
+        }
         self.append_code(row, code);
         code
     }
@@ -433,7 +536,7 @@ impl DictionaryBuilder {
     /// Appends a non-null code returned by `append` since the last `clear`.
     pub(crate) fn append_code(&mut self, row: usize, code: u32) {
         debug_assert!(row >= self.rows);
-        debug_assert!(code > 0 && code as usize <= self.lookup.len());
+        debug_assert!(code > 0 && code <= self.distinct_count);
         self.codes.resize(self.codes.len() + row - self.rows, 0);
         put_varint(&mut self.codes, u64::from(code));
         self.rows = row + 1;
@@ -445,16 +548,14 @@ impl DictionaryBuilder {
     }
 
     pub(super) fn bounds(&self) -> Result<Option<(&str, &str)>> {
-        let mut values = self.lookup.iter().map(|entry| entry.bytes(&self.entries));
-        let Some(first) = values.next() else {
+        let (Some(min), Some(max)) = (self.min_range.as_ref(), self.max_range.as_ref()) else {
             return Ok(None);
         };
-        let (min, max) = values.fold((first, first), |(min, max), value| {
-            (min.min(value), max.max(value))
-        });
         Ok(Some((
-            std::str::from_utf8(min).map_err(|_| invalid("invalid series UTF-8"))?,
-            std::str::from_utf8(max).map_err(|_| invalid("invalid series UTF-8"))?,
+            std::str::from_utf8(&self.entries[min.clone()])
+                .map_err(|_| invalid("invalid series UTF-8"))?,
+            std::str::from_utf8(&self.entries[max.clone()])
+                .map_err(|_| invalid("invalid series UTF-8"))?,
         )))
     }
 
@@ -468,7 +569,7 @@ impl DictionaryBuilder {
         )?;
         out.clear();
         put_varint(out, len as u64);
-        put_u64(out, self.lookup.len() as u64 + 1);
+        put_u64(out, u64::from(self.distinct_count) + 1);
         out.push(0);
         out.extend_from_slice(&self.entries);
         out.extend_from_slice(&self.codes);
@@ -477,20 +578,54 @@ impl DictionaryBuilder {
     }
 
     pub(super) fn clear(&mut self) {
+        self.small.clear();
         self.lookup.clear();
         self.entries.clear();
         self.codes.clear();
         self.rows = 0;
         self.present = 0;
+        self.distinct_count = 0;
+        self.min_range = None;
+        self.max_range = None;
     }
 
     pub(super) fn capacity_bytes(&self) -> usize {
         self.entries.capacity() + self.codes.capacity() + self.lookup.allocation_size()
     }
+
+    #[inline]
+    fn update_bounds(&mut self, range: Range<usize>) {
+        let Some((min, max)) = self.min_range.clone().zip(self.max_range.clone()) else {
+            self.min_range = Some(range.clone());
+            self.max_range = Some(range);
+            return;
+        };
+        let value = &self.entries[range.clone()];
+        if value < &self.entries[min] {
+            self.min_range = Some(range.clone());
+        }
+        if value > &self.entries[max] {
+            self.max_range = Some(range);
+        }
+    }
+
+    fn spill_small_to_lookup(&mut self) {
+        let entries = &self.entries;
+        let hasher = &self.hasher;
+        self.lookup.reserve(self.small.len() * 2, |entry| {
+            hasher.hash_one(entry.bytes(entries))
+        });
+        for entry in self.small.drain(..) {
+            let hash = hasher.hash_one(entry.bytes(entries));
+            self.lookup
+                .insert_unique(hash, entry, |e| hasher.hash_one(e.bytes(entries)));
+        }
+    }
 }
 
 /// A string in the append-only dictionary. Offsets stay valid when the byte
 /// buffer reallocates, and the lookup is cleared before the bytes are reused.
+#[derive(Clone, Copy)]
 struct DictionaryEntry {
     start: usize,
     end: usize,
@@ -525,27 +660,31 @@ pub(crate) fn decode_dictionary(bytes: &[u8], count: usize) -> Result<Dictionary
         count <= cursor.remaining(),
         "dictionary code count exceeds payload",
     )?;
-    let (data, ends, max_value_bytes) = decode_dictionary_values(dictionary, count)?;
-    let slots = ends.len() as u64 + 1;
+    let (values, max_value_bytes) = decode_dictionary_values(dictionary, count)?;
+    let slots = values.len() as u64;
+    let mut max_code = 0;
+    let mut nulls = 0;
     let mut codes = Vec::with_capacity(count);
-    for _ in 0..count {
-        let code = cursor.varint()?;
-        require(
-            code < slots && code <= u32::MAX as u64,
-            "invalid dictionary code",
-        )?;
+    cursor.varints(count, |code| {
+        max_code = max_code.max(code);
+        nulls += usize::from(code == 0);
         codes.push(code as u32);
-    }
+    })?;
+    require(
+        count == 0 || (max_code < slots && max_code <= u32::MAX as u64),
+        "invalid dictionary code",
+    )?;
     cursor.end()?;
+    let validity = (nulls > 0).then(|| NullBuffer::from_iter(codes.iter().map(|&code| code != 0)));
     Ok(Dictionary {
-        data,
-        ends,
+        values: Arc::new(values),
+        codes: codes.into(),
+        validity,
         max_value_bytes,
-        codes,
     })
 }
 
-fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<(String, Vec<u32>, usize)> {
+fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<(StringArray, usize)> {
     let mut dictionary = Cursor::new(bytes);
     let entries = dictionary.length()?;
     require(entries > 0, "invalid dictionary count")?;
@@ -557,8 +696,14 @@ fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<(String, Vec<u3
         string_count <= rows && string_count <= dictionary.remaining() / ENTRY_OVERHEAD,
         "invalid dictionary count",
     )?;
-    let mut data = String::with_capacity(dictionary.remaining() - string_count * ENTRY_OVERHEAD);
-    let mut ends = Vec::with_capacity(string_count);
+    let payload_bytes = dictionary.remaining() - string_count * ENTRY_OVERHEAD;
+    require(
+        payload_bytes <= i32::MAX as usize,
+        "dictionary data overflow",
+    )?;
+    let mut values = StringBuilder::with_capacity(entries, payload_bytes);
+    // Keep slot zero so on-disk codes index the Arrow values without remapping.
+    values.append_null();
     let mut unique = hashbrown::HashSet::with_capacity(string_count);
     let mut max_value_bytes = 0;
     for _ in 0..string_count {
@@ -568,12 +713,16 @@ fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<(String, Vec<u3
         )?;
         let value = dictionary.string()?;
         require(unique.insert(value), "duplicate dictionary value")?;
+        // A malformed length can consume later entry headers as string data.
+        require(
+            values.values_slice().len() + value.len() <= i32::MAX as usize,
+            "dictionary data overflow",
+        )?;
         max_value_bytes = max_value_bytes.max(value.len());
-        data.push_str(value);
-        ends.push(u32::try_from(data.len()).map_err(|_| invalid("dictionary data overflow"))?);
+        values.append_value(value);
     }
     dictionary.end()?;
-    Ok((data, ends, max_value_bytes))
+    Ok((values.finish(), max_value_bytes))
 }
 
 #[cfg(test)]
@@ -581,11 +730,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn varint_runs_match_single_reads() {
+        // Every position of a long value within and across the eight-byte runs.
+        for long in [128, 1 << 14, u64::MAX] {
+            for at in 0..20 {
+                let mut values: Vec<u64> = (0..20).map(|i| i * 6).collect();
+                values[at] = long;
+                let mut bytes = Vec::new();
+                values
+                    .iter()
+                    .for_each(|&value| put_varint(&mut bytes, value));
+
+                let mut actual = Vec::new();
+                let mut cursor = Cursor::new(&bytes);
+                cursor.varints(20, |value| actual.push(value)).unwrap();
+                cursor.end().unwrap();
+                assert_eq!(values, actual);
+
+                let truncated = &bytes[..bytes.len() - 1];
+                assert!(Cursor::new(truncated).varints(20, |_| {}).is_err());
+            }
+        }
+        // The tenth byte may only carry the top bit.
+        let overflow = [[255; 9].as_slice(), &[2]].concat();
+        assert!(Cursor::new(&overflow).varints(1, |_| {}).is_err());
+        // Codes beyond the dictionary are refused inside a run as well.
+        let mut dictionary = encode_dictionary(&[Some("a"); 16]).unwrap();
+        *dictionary.last_mut().unwrap() = 2;
+        assert!(decode_dictionary(&dictionary, 16).is_err());
+        // So is a code that only becomes valid once truncated to 32 bits.
+        dictionary.pop();
+        put_varint(&mut dictionary, (1 << 32) + 1);
+        assert!(decode_dictionary(&dictionary, 16).is_err());
+    }
+
+    #[test]
     fn repeated_value_does_not_grow_full_dictionary() {
         let mut builder = DictionaryBuilder::default();
         builder.append(0, "first");
+        // Small micro-blocks stay inline without allocating a hash table.
+        assert_eq!(builder.lookup.capacity(), 0);
+        for row in 1..SMALL_DICT_LIMIT {
+            builder.append(row, &row.to_string());
+        }
+        assert_eq!(builder.lookup.capacity(), 0);
+        // Inserting one more distinct value spills into the hash table.
+        builder.append(SMALL_DICT_LIMIT, "spill");
         let capacity = builder.lookup.capacity();
-        for row in 1..capacity {
+        assert!(capacity > SMALL_DICT_LIMIT);
+        for row in (SMALL_DICT_LIMIT + 1)..capacity {
             builder.append(row, &row.to_string());
         }
         assert_eq!(builder.lookup.len(), capacity);

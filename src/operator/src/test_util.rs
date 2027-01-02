@@ -20,5 +20,6 @@ pub use crate::test_util::partition_manager::{create_partition_rule_manager, new
 
 #[cfg(test)]
 pub(crate) use self::partition_manager::{
-    test_new_partition_info_cache, test_new_table_route_cache,
+    create_partition_rule_manager_with_leaders, test_new_partition_info_cache,
+    test_new_table_route_cache,
 };

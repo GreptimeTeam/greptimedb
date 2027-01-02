@@ -605,7 +605,7 @@ fn hec_ingest_response(result: Result<HttpResponse>) -> axum::response::Response
         Ok(_) => return hec_response(StatusCode::OK, 0, "Success"),
         Err(e) => {
             error!(e; "failed to ingest splunk hec events");
-            (e.status_code(), e.to_string())
+            (e.status_code(), e.output_msg())
         }
     };
     // client errors -> HEC code 6, else 8.
@@ -634,6 +634,25 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
             json!({"text": "Table not found: missing_idx", "code": 6})
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_ingest_masks_internal_errors() {
+        let err = servers_api::error::InternalSnafu {
+            err_msg: "region worker crashed",
+        }
+        .build();
+        let masked = err.output_msg();
+
+        let resp = hec_ingest_response(Err(err));
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            json!({"text": masked, "code": 8})
         );
     }
 
@@ -728,8 +747,10 @@ mod tests {
         let stack_trace = "java.lang.NullPointerException: boom\n\
                            \tat com.example.Foo.bar(Foo.java:42)\n\
                            \tat com.example.Main.main(Main.java:7)";
+        let events = split_raw_body(stack_trace, None);
+        assert_eq!(events, vec![stack_trace]);
         let ts = DateTime::from_timestamp(1447828325, 0).unwrap();
-        let VrlValue::Object(m) = raw_event_to_map(stack_trace, ts, &[]) else {
+        let VrlValue::Object(m) = raw_event_to_map(events[0], ts, &[]) else {
             panic!("expected object");
         };
         assert_eq!(

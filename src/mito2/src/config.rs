@@ -46,6 +46,9 @@ pub(crate) const DEFAULT_MAX_CONCURRENT_SCAN_FILES: usize = 384;
 const GLOBAL_WRITE_BUFFER_SIZE_FACTOR: u64 = 8;
 /// Use `1/SST_META_CACHE_SIZE_FACTOR` of OS memory size as SST meta cache size in default mode
 const SST_META_CACHE_SIZE_FACTOR: u64 = 8;
+/// SST meta cache sizes above 512MB are limited to `1/LARGE_SST_META_CACHE_SIZE_FACTOR` of OS memory
+/// in default mode
+const LARGE_SST_META_CACHE_SIZE_FACTOR: u64 = 64;
 /// Use `1/PREFILTER_RESULT_CACHE_SIZE_FACTOR` of OS memory size as prefilter result cache size in default mode
 const PREFILTER_RESULT_CACHE_SIZE_FACTOR: u64 = 32;
 /// Use `1/INDEX_METADATA_CACHE_SIZE_FACTOR` of OS memory size as index metadata cache size in default mode
@@ -156,8 +159,15 @@ pub struct MitoConfig {
     pub range_result_cache_size: ReadableSize,
     /// Cache size for prefilter results. Setting it to 0 to disable the cache.
     pub prefilter_result_cache_size: ReadableSize,
-    /// Whether to enable the write cache.
-    pub enable_write_cache: bool,
+    /// Whether to enable the local write cache.
+    ///
+    /// When `None`, datanode and standalone enable it only if the default store is object
+    /// storage and no remote cache plugin is installed.
+    ///
+    /// On upgrade, `enable_write_cache = false` from older example configs disables the cache
+    /// even on object storage. Remove the key for automatic selection or set it to `true` to
+    /// keep the local cache even with a remote cache plugin.
+    pub enable_write_cache: Option<bool>,
     /// File system path for write cache dir's root, defaults to `{data_home}`.
     pub write_cache_path: String,
     /// Capacity for the local write cache. Parquet files and index files share it according to
@@ -284,7 +294,7 @@ impl Default for MitoConfig {
             selector_result_cache_size: ReadableSize::mb(512),
             range_result_cache_size: ReadableSize::mb(512),
             prefilter_result_cache_size: ReadableSize::mb(128),
-            enable_write_cache: false,
+            enable_write_cache: None,
             write_cache_path: String::new(),
             write_cache_size: ReadableSize::gb(5),
             write_cache_ttl: None,
@@ -457,10 +467,13 @@ impl MitoConfig {
         // Use 2x of global write buffer size as global write buffer reject size.
         let global_write_buffer_reject_size = global_write_buffer_size * 2;
         // Page-index-bearing SST metadata can be much larger than footers alone.
-        // Keep the auto-sized default bounded, but allow a larger warm working set.
+        // Keep the auto-sized default bounded, but let the bound grow on large machines.
         let sst_meta_cache_size = cmp::min(
             sys_memory / SST_META_CACHE_SIZE_FACTOR,
-            ReadableSize::mb(512),
+            cmp::max(
+                ReadableSize::mb(512),
+                sys_memory / LARGE_SST_META_CACHE_SIZE_FACTOR,
+            ),
         );
         let prefilter_result_cache_size = cmp::min(
             sys_memory / PREFILTER_RESULT_CACHE_SIZE_FACTOR,
@@ -491,7 +504,7 @@ impl MitoConfig {
         size: ReadableSize,
         ttl: Option<Duration>,
     ) -> Self {
-        self.enable_write_cache = true;
+        self.enable_write_cache = Some(true);
         self.write_cache_path = path;
         self.write_cache_size = size;
         self.write_cache_ttl = ttl;
@@ -568,8 +581,11 @@ mod tests {
         assert_eq!(ReadableSize::mb(128), config.sst_meta_cache_size);
         assert_eq!(ReadableSize::mb(32), config.prefilter_result_cache_size);
 
-        config.adjust_buffer_and_cache_size(ReadableSize::gb(64));
+        config.adjust_buffer_and_cache_size(ReadableSize::gb(32));
         assert_eq!(ReadableSize::mb(512), config.sst_meta_cache_size);
+
+        config.adjust_buffer_and_cache_size(ReadableSize::gb(256));
+        assert_eq!(ReadableSize::gb(4), config.sst_meta_cache_size);
         assert_eq!(ReadableSize::mb(128), config.prefilter_result_cache_size);
     }
 

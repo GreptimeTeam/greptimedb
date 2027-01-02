@@ -17,10 +17,48 @@ use std::hash::Hash;
 use std::mem;
 use std::sync::Arc;
 
+use datatypes::arrow::datatypes::{Field, FieldRef};
+use datatypes::prelude::ConcreteDataType;
 use datatypes::types::json_type::JsonNativeType;
-use store_api::storage::ColumnId;
+use serde_json::json;
+use store_api::storage::{ColumnId, JsonKeyProjection};
 
-pub(crate) type JsonTargetTypes = Arc<BTreeMap<ColumnId, JsonNativeType>>;
+pub(crate) type JsonTargetTypes = Arc<BTreeMap<ColumnId, JsonReadTarget>>;
+
+/// Marks an internal merge field. Never infer key projection from user field names.
+pub(crate) const JSON_KEY_PROJECTION: &str = "greptime:json_key_projection";
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum JsonReadTarget {
+    Value(JsonNativeType),
+    ObjectKeys(JsonKeyProjection),
+}
+
+impl JsonReadTarget {
+    /// Key discovery needs all siblings, even when predicates use a single leaf.
+    pub(crate) fn source_type(&self) -> &JsonNativeType {
+        match self {
+            Self::Value(ty) => ty,
+            Self::ObjectKeys(_) => &JsonNativeType::Variant,
+        }
+    }
+
+    pub(crate) fn mark_projection(&self, field: &mut Field) {
+        if let Self::ObjectKeys(projection) = self {
+            field.metadata_mut().insert(
+                JSON_KEY_PROJECTION.into(),
+                json!(projection.path).to_string(),
+            );
+        }
+    }
+
+    pub(crate) fn output_type(&self) -> ConcreteDataType {
+        let Self::ObjectKeys(projection) = self else {
+            return ConcreteDataType::json2(self.source_type().clone());
+        };
+        projection.output_type()
+    }
+}
 
 /// Logical columns to read from a region.
 ///
@@ -31,6 +69,8 @@ pub(crate) type JsonTargetTypes = Arc<BTreeMap<ColumnId, JsonNativeType>>;
 pub struct ReadColumns {
     pub col_ids: Vec<ColumnId>,
     json_target_types: JsonTargetTypes,
+    /// Validated scan layouts keyed by the root column ID.
+    pub(crate) physical_field_overrides: Arc<BTreeMap<ColumnId, FieldRef>>,
 }
 
 impl ReadColumns {
@@ -43,14 +83,26 @@ impl ReadColumns {
     {
         Self {
             col_ids: col_ids.into_iter().collect(),
-            json_target_types: Arc::default(),
+            ..Default::default()
         }
     }
 
     /// Attaches query-time JSON2 projection types.
     pub fn with_json_target_types(
-        mut self,
+        self,
         json_target_types: BTreeMap<ColumnId, JsonNativeType>,
+    ) -> Self {
+        self.with_json_targets(
+            json_target_types
+                .into_iter()
+                .map(|(id, ty)| (id, JsonReadTarget::Value(ty)))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn with_json_targets(
+        mut self,
+        json_target_types: BTreeMap<ColumnId, JsonReadTarget>,
     ) -> Self {
         self.json_target_types = Arc::new(json_target_types);
         self
@@ -72,14 +124,21 @@ impl ReadColumns {
         &self.json_target_types
     }
 
-    /// Returns the query-time JSON2 projection type for a column.
+    /// Returns the JSON2 source type required for a column.
     pub fn json_target_type(&self, column_id: ColumnId) -> Option<&JsonNativeType> {
-        self.json_target_types.get(&column_id)
+        self.json_target_types
+            .get(&column_id)
+            .map(JsonReadTarget::source_type)
     }
 
     pub fn estimated_size(&self) -> usize {
         self.col_ids.capacity() * mem::size_of::<ColumnId>()
             + self.col_ids.len() * mem::size_of::<ColumnId>()
-            + self.json_target_types.len() * (size_of::<ColumnId>() + size_of::<JsonNativeType>())
+            + self
+                .physical_field_overrides
+                .values()
+                .map(|field| size_of::<ColumnId>() + field.size())
+                .sum::<usize>()
+            + self.json_target_types.len() * (size_of::<ColumnId>() + size_of::<JsonReadTarget>())
     }
 }

@@ -145,6 +145,14 @@ pub(crate) fn test_new_partition_info_cache(
 ///   PARTITION r3 VALUES LESS THAN (MAXVALUE, MAXVALUE),
 /// )
 pub async fn create_partition_rule_manager(kv_backend: KvBackendRef) -> PartitionRuleManagerRef {
+    create_partition_rule_manager_with_leaders(kv_backend, [1, 2, 3]).await
+}
+
+/// Assigns the three test regions to the given leaders in region-number order.
+pub(crate) async fn create_partition_rule_manager_with_leaders(
+    kv_backend: KvBackendRef,
+    leaders: [u64; 3],
+) -> PartitionRuleManagerRef {
     let table_metadata_manager = TableMetadataManager::new(kv_backend.clone());
     let table_route_cache = test_new_table_route_cache(kv_backend.clone());
     let partition_info_cache = test_new_partition_info_cache(table_route_cache.clone());
@@ -180,11 +188,12 @@ pub async fn create_partition_rule_manager(kv_backend: KvBackendRef) -> Partitio
                         .as_json_str()
                         .unwrap(),
                     },
-                    leader_peer: Some(Peer::new(3, "")),
+                    leader_peer: Some(Peer::new(leaders[2], "")),
                     follower_peers: vec![],
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
                 RegionRoute {
                     region: Region {
@@ -207,11 +216,12 @@ pub async fn create_partition_rule_manager(kv_backend: KvBackendRef) -> Partitio
                         .as_json_str()
                         .unwrap(),
                     },
-                    leader_peer: Some(Peer::new(2, "")),
+                    leader_peer: Some(Peer::new(leaders[1], "")),
                     follower_peers: vec![],
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
                 RegionRoute {
                     // Keep legacy `partition` payload to test compatibility.
@@ -226,11 +236,12 @@ pub async fn create_partition_rule_manager(kv_backend: KvBackendRef) -> Partitio
                         "partition_expr": ""
                     }))
                     .unwrap(),
-                    leader_peer: Some(Peer::new(1, "")),
+                    leader_peer: Some(Peer::new(leaders[0], "")),
                     follower_peers: vec![],
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
             ]),
             region_wal_options.clone(),
@@ -274,7 +285,7 @@ async fn test_partition_expr_version_cache() {
 
 #[tokio::test]
 async fn test_logical_split_rows_rejects_physical_only_partition_column() {
-    for missing_column in ["b", "__tsid"] {
+    for missing_column in ["b", "__tsid_extra"] {
         let kv_backend = Arc::new(common_meta::kv_backend::memory::MemoryKvBackend::new());
         let table_metadata_manager = TableMetadataManager::new(kv_backend.clone());
         let table_route_cache = test_new_table_route_cache(kv_backend.clone());
@@ -338,6 +349,7 @@ async fn test_logical_split_rows_rejects_physical_only_partition_column() {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 }]),
                 new_test_region_wal_options(vec![1]),
             )

@@ -15,6 +15,7 @@
 use std::assert_matches;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use api::region::RegionResponse;
 use api::v1::alter_table_expr::Kind;
@@ -53,6 +54,7 @@ use crate::ddl::test_util::datanode_handler::{
 };
 use crate::ddl::test_util::{
     assert_column_name, assert_column_name_and_id, create_logical_table, create_physical_table,
+    create_physical_table_metadata,
 };
 use crate::error::{Error, Result};
 use crate::key::datanode_table::DatanodeTableKey;
@@ -75,6 +77,7 @@ fn prepare_table_route(table_id: u32) -> TableRouteValue {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         },
         RegionRoute {
             region: Region::new_test(RegionId::new(table_id, 2)),
@@ -83,6 +86,7 @@ fn prepare_table_route(table_id: u32) -> TableRouteValue {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         },
         RegionRoute {
             region: Region::new_test(RegionId::new(table_id, 3)),
@@ -91,6 +95,7 @@ fn prepare_table_route(table_id: u32) -> TableRouteValue {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         },
     ])
 }
@@ -184,6 +189,146 @@ async fn test_on_prepare_rejects_sparse_tag_default() {
             assert!(source.to_string().contains("Non-NULL default"), "{source}");
         }
         _ => panic!("unexpected error: {error:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_on_prepare_rejects_metric_physical_exemplar_and_reserved_renames() {
+    use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
+    use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY};
+    use table::requests::{TABLE_DATA_MODEL, TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1};
+
+    common_telemetry::init_default_ut_logging();
+    let ddl_context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+
+    let register = |ddl_context: &DdlContext,
+                    table_id: u32,
+                    name: &str,
+                    engine: &str,
+                    opts: &[(&str, &str)]| {
+        let mut create_task = test_create_table_task(name, table_id);
+        create_task.table_info.meta.engine = engine.to_string();
+        for (k, v) in opts {
+            create_task
+                .table_info
+                .meta
+                .options
+                .extra_options
+                .insert(k.to_string(), v.to_string());
+        }
+        let table_route = prepare_table_route(table_id);
+        let manager = ddl_context.table_metadata_manager.clone();
+        async move {
+            manager
+                .create_table_metadata(create_task.table_info, table_route, HashMap::new())
+                .await
+                .unwrap();
+        }
+    };
+
+    // Metric physical tables (default, custom, Narthex companion) are rejected.
+    for (table_id, name) in [
+        (1024, GREPTIME_PHYSICAL_TABLE),
+        (1025, "custom_phy"),
+        (1026, "custom_phy_metrics_native_histogram"),
+    ] {
+        register(
+            &ddl_context,
+            table_id,
+            name,
+            METRIC_ENGINE_NAME,
+            &[(PHYSICAL_TABLE_METADATA_KEY, "")],
+        )
+        .await;
+        let mut procedure = AlterTableProcedure::new(
+            table_id,
+            test_rename_alter_table_task(name, "renamed_phy"),
+            ddl_context.clone(),
+        )
+        .unwrap();
+        let err = procedure.on_prepare().await.unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::Unsupported, "{name}: {err}");
+    }
+
+    // Stamped exemplar companion table is rejected.
+    register(
+        &ddl_context,
+        1027,
+        "custom_phy_metrics_exemplar",
+        "mito",
+        &[(TABLE_DATA_MODEL, TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1)],
+    )
+    .await;
+    let mut procedure = AlterTableProcedure::new(
+        1027,
+        test_rename_alter_table_task("custom_phy_metrics_exemplar", "renamed_exemplar"),
+        ddl_context.clone(),
+    )
+    .unwrap();
+    let err = procedure.on_prepare().await.unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::Unsupported, "{err}");
+
+    // Renaming an ordinary table into reserved metric names is rejected.
+    register(&ddl_context, 1028, "ordinary", "mito", &[]).await;
+    for reserved in ["other_metrics_exemplar", "other_metrics_native_histogram"] {
+        let mut procedure = AlterTableProcedure::new(
+            1028,
+            test_rename_alter_table_task("ordinary", reserved),
+            ddl_context.clone(),
+        )
+        .unwrap();
+        let err = procedure.on_prepare().await.unwrap_err();
+        assert_eq!(
+            err.status_code(),
+            StatusCode::Unsupported,
+            "{reserved}: {err}"
+        );
+    }
+
+    // Renaming into `greptime_physical_table` in a clean context (where it does not yet exist)
+    // is rejected with Unsupported.
+    let fresh_ctx = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+    register(&fresh_ctx, 1028, "ordinary", "mito", &[]).await;
+    let mut procedure = AlterTableProcedure::new(
+        1028,
+        test_rename_alter_table_task("ordinary", GREPTIME_PHYSICAL_TABLE),
+        fresh_ctx,
+    )
+    .unwrap();
+    let err = procedure.on_prepare().await.unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::Unsupported, "{err}");
+
+    // `CREATE TABLE ... LIKE` clone (ordinary name carrying exemplar model) and unstamped
+    // colliding ordinary tables remain renameable.
+    for (table_id, name, opts, target) in [
+        (
+            1029,
+            "exemplar_backup",
+            &[(TABLE_DATA_MODEL, TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1)][..],
+            "exemplar_backup_old",
+        ),
+        (
+            1030,
+            "colliding_metrics_exemplar",
+            &[][..],
+            "colliding_exemplar_recovered",
+        ),
+        (
+            1031,
+            "colliding_metrics_native_histogram",
+            &[][..],
+            "colliding_hist_recovered",
+        ),
+    ] {
+        register(&ddl_context, table_id, name, "mito", opts).await;
+        let mut procedure = AlterTableProcedure::new(
+            table_id,
+            test_rename_alter_table_task(name, target),
+            ddl_context.clone(),
+        )
+        .unwrap();
+        let status = procedure.on_prepare().await.unwrap();
+        assert!(matches!(status, Status::Executing { persist: true, .. }));
     }
 }
 
@@ -538,6 +683,7 @@ async fn test_on_update_metadata_add_columns() {
         leader_state: None,
         leader_down_since: None,
         write_route_policy: None,
+        ..Default::default()
     }];
     // Puts a value to table name key.
     ddl_context
@@ -707,6 +853,7 @@ async fn test_on_update_table_options() {
         leader_state: None,
         leader_down_since: None,
         write_route_policy: None,
+        ..Default::default()
     }];
     // Puts a value to table name key.
     ddl_context
@@ -1450,6 +1597,55 @@ async fn test_on_submit_alter_request_with_partial_success_retryable() {
         .unwrap_err();
     assert!(result.is_retry_later());
     assert!(!result.need_clean_poisons());
+}
+
+#[tokio::test]
+async fn test_alter_keeps_poison_after_partial_success() {
+    let (tx, _rx) = mpsc::channel(8);
+    // Only the first region succeeds. All regions fail on the next attempt.
+    let first = AtomicBool::new(true);
+    let handler = DatanodeWatcher::new(tx).with_handler(move |_, _| {
+        if first.swap(false, Ordering::Relaxed) {
+            return Ok(RegionResponse::new(0));
+        }
+        Err(Error::retry_later(
+            crate::error::UnexpectedSnafu {
+                err_msg: "region unavailable",
+            }
+            .build(),
+        ))
+    });
+    let mut ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(handler)));
+    let table = test_create_table_task("foo", 1024);
+    create_physical_table_metadata(&ddl, table.table_info, prepare_table_route(1024)).await;
+    let mut procedure =
+        AlterTableProcedure::new(1024, test_alter_table_task("foo"), ddl.clone()).unwrap();
+    procedure.on_prepare().await.unwrap();
+    let checkpoint = procedure.dump().unwrap();
+    let id = ProcedureId::random();
+    let provider = MockContextProvider::default();
+    for _ in 0..2 {
+        let err = procedure
+            .submit_alter_region_requests(id, &provider)
+            .await
+            .unwrap_err();
+        assert!(err.is_retry_later());
+        assert!(!err.need_clean_poisons());
+    }
+
+    // Recovery resumes from the checkpoint taken before the first dispatch.
+    for retryable in [true, false] {
+        ddl.node_manager = Arc::new(MockDatanodeManager::new(AllFailureDatanodeHandler {
+            retryable,
+        }));
+        let mut recovered = AlterTableProcedure::from_json(&checkpoint, ddl.clone()).unwrap();
+        let err = recovered
+            .submit_alter_region_requests(id, &provider)
+            .await
+            .unwrap_err();
+        assert_eq!(retryable, err.is_retry_later());
+        assert!(!err.need_clean_poisons());
+    }
 }
 
 #[tokio::test]

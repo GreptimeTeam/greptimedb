@@ -41,10 +41,15 @@ use crate::metrics::compaction_progress::{
     remove_region_sst_layout_metrics, set_region_compaction_progress, set_region_sst_layout,
 };
 use crate::region::options::RegionOptions;
+use crate::region::{RegionState, RegionStateControl};
 use crate::sst::file::{FileMeta, FileMetaRef, RegionFileId};
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::version::{LevelMeta, SstVersion, SstVersionRef};
 use crate::wal::EntryId;
+
+/// Sequence of the files a repartition imports into a region it created, below the region's
+/// first write.
+pub(crate) const NEW_REGION_IMPORT_SEQUENCE: SequenceNumber = 1;
 
 /// Controls metadata and sequence numbers for a region.
 ///
@@ -72,10 +77,20 @@ impl VersionControl {
         // Initialize sequence and entry id from flushed sequence and entry id.
         let (flushed_sequence, flushed_entry_id) =
             (version.flushed_sequence, version.flushed_entry_id);
+        // A repartition creates a region with its final partition expression and routes writes to
+        // it before the import, so its first write already leaves room for the imported files.
+        let partition_expr = version.metadata.partition_expr.as_deref();
+        let last_sequence = if !version.options.preserve_row_sequence
+            && partition_expr.is_some_and(|expr| !expr.is_empty())
+        {
+            flushed_sequence.max(NEW_REGION_IMPORT_SEQUENCE)
+        } else {
+            flushed_sequence
+        };
         VersionControl {
             data: RwLock::new(VersionControlData {
                 version: Arc::new(version),
-                last_sequence: flushed_sequence,
+                last_sequence,
                 committed_sequence: flushed_sequence,
                 last_entry_id: flushed_entry_id,
                 is_dropped: false,
@@ -152,6 +167,16 @@ impl VersionControl {
     /// Returns current copy of data.
     pub(crate) fn current(&self) -> VersionControlData {
         self.data.read().unwrap().clone()
+    }
+
+    /// Samples the role while the version is pinned by the read lock.
+    pub(crate) fn current_with_state(
+        &self,
+        state_control: &RegionStateControl,
+    ) -> (VersionControlData, RegionState) {
+        let data = self.data.read().unwrap();
+        let state = state_control.current_state();
+        (data.clone(), state)
     }
 
     /// Updates last sequence number to the maximum.
@@ -282,19 +307,27 @@ impl VersionControl {
 
     /// Alter schema of the region.
     ///
-    /// It replaces existing mutable memtable with a memtable that uses the
-    /// new schema. Memtables of the version must be empty.
+    /// Only Narthex tag additions can reach here with buffered rows.
     pub(crate) fn alter_schema(&self, metadata: RegionMetadataRef) {
         let version = self.current().version;
-        let memtable_builder = version.memtables.mutable.memtable_builder().clone();
-        let new_mutable =
-            Self::new_mutable_from_version(&version, metadata.clone(), memtable_builder);
-        debug_assert!(version.memtables.mutable.is_empty());
-        debug_assert!(version.memtables.immutables().is_empty());
+        let memtables = if version.memtables.is_empty() {
+            let builder = version.memtables.mutable.memtable_builder().clone();
+            MemtableVersion::new(Self::new_mutable_from_version(
+                &version,
+                metadata.clone(),
+                builder,
+            ))
+        } else {
+            debug_assert_eq!(
+                version.options.sst_format,
+                Some(crate::sst::FormatType::Narthex)
+            );
+            version.memtables.with_added_tags(&metadata)
+        };
         let new_version = Arc::new(
             VersionBuilder::from_version(version)
                 .metadata(metadata)
-                .memtables(MemtableVersion::new(new_mutable))
+                .memtables(memtables)
                 .build(),
         );
 

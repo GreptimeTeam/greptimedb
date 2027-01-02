@@ -13,10 +13,13 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use common_cache::Cache;
 use common_cache::metrics::CacheMetrics;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_expr::Expr;
 use index::bloom_filter::applier::InListPredicate;
 use index::inverted_index::search::predicate::{Predicate, RangePredicate};
 use index::target::IndexTarget;
@@ -30,9 +33,11 @@ use crate::series_index::columnar::reader::{Decoded, DecodedProjection};
 use crate::sst::index::fulltext_index::applier::builder::{
     FulltextLike, FulltextRegex, FulltextRequest, FulltextTerm, OrBranch, OrBranchLeaf,
 };
+use crate::sst::parquet::json_leaf::JsonFilterBinding;
 use crate::sst::parquet::row_selection::RowGroupSelection;
 
 const INDEX_RESULT_TYPE: &str = "index_result";
+const UNDECIDED_TERMS_TYPE: &str = "index_result_undecided_terms";
 const SERIES_COLUMN_TYPE: &str = "index_result_series_column";
 const SERIES_BLOCK_TYPE: &str = "index_result_series_block";
 
@@ -47,6 +52,8 @@ pub(crate) struct SeriesIndexKey {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum IndexResultKey {
     Parquet(PredicateKey, FileId),
+    /// Term filters, by their hash, that the native postings of a file can't decide.
+    UndecidedTerms(FileId, u64),
     SeriesColumn(SeriesIndexKey),
     SeriesBlock(SeriesIndexKey),
 }
@@ -55,6 +62,7 @@ impl IndexResultKey {
     fn metric_type(&self) -> &'static str {
         match self {
             Self::Parquet(..) => INDEX_RESULT_TYPE,
+            Self::UndecidedTerms(..) => UNDECIDED_TERMS_TYPE,
             Self::SeriesColumn(_) => SERIES_COLUMN_TYPE,
             Self::SeriesBlock(_) => SERIES_BLOCK_TYPE,
         }
@@ -63,6 +71,7 @@ impl IndexResultKey {
 
 enum IndexResultValue {
     Parquet(Arc<RowGroupSelection>),
+    UndecidedTerms,
     SeriesColumn(Arc<Decoded>),
     SeriesBlock(Arc<DecodedProjection>),
 }
@@ -100,6 +109,20 @@ enum Uncached<T> {
     Error(Arc<Error>),
 }
 
+fn series_column(value: &IndexResultValue) -> Arc<Decoded> {
+    let IndexResultValue::SeriesColumn(column) = value else {
+        unreachable!("series column key contains a different payload");
+    };
+    column.clone()
+}
+
+fn series_block(value: &IndexResultValue) -> Arc<DecodedProjection> {
+    let IndexResultValue::SeriesBlock(block) = value else {
+        unreachable!("series block key contains a different payload");
+    };
+    block.clone()
+}
+
 /// A shared cache for Parquet predicate results and immutable decoded series index payloads.
 pub struct IndexResultCache {
     cache: Cache<IndexResultKey, Arc<IndexResultEntry>>,
@@ -108,6 +131,11 @@ pub struct IndexResultCache {
 }
 
 impl IndexResultCache {
+    /// Samples cache occupancy without touching the admission policy.
+    pub(crate) fn stats(&self) -> common_cache::CacheStats {
+        self.cache.stats()
+    }
+
     /// Creates a new cache with the given capacity.
     pub fn new(capacity: u64) -> Self {
         let cache = Cache::new(
@@ -156,24 +184,67 @@ impl IndexResultCache {
         Some(result.clone())
     }
 
-    /// Loads a decoded column in the calling scan and shares it with concurrent readers.
+    /// Records that the native postings of `file_id` can't decide the term
+    /// filters hashed to `terms`.
+    pub(crate) async fn put_undecided_terms(&self, file_id: FileId, terms: u64) {
+        let key = IndexResultKey::UndecidedTerms(file_id, terms);
+        let entry = IndexResultEntry::new(
+            &key,
+            IndexResultValue::UndecidedTerms,
+            ENTRY_OVERHEAD as u32,
+        );
+        self.cache.insert(key, entry).await;
+    }
+
+    /// Whether [`Self::put_undecided_terms`] recorded `terms` for `file_id`.
+    pub(crate) async fn has_undecided_terms(&self, file_id: FileId, terms: u64) -> bool {
+        self.lookup(&IndexResultKey::UndecidedTerms(file_id, terms))
+            .await
+            .is_some()
+    }
+
+    /// Returns a cached column without loading one. A caller that loads after this miss
+    /// must use [`Self::fill_series_column`], so one probe costs one lookup.
+    pub(crate) async fn lookup_series_column(&self, key: SeriesIndexKey) -> Option<Arc<Decoded>> {
+        self.lookup_series(IndexResultKey::SeriesColumn(key), series_column)
+            .await
+    }
+
+    /// Loads the column whose [`Self::lookup_series_column`] probe missed.
+    pub(crate) async fn fill_series_column(
+        &self,
+        key: SeriesIndexKey,
+        loader: impl Future<Output = Result<Decoded>> + Send,
+    ) -> Result<Arc<Decoded>> {
+        self.fill_series(
+            IndexResultKey::SeriesColumn(key),
+            &self.series_column_metrics,
+            Decoded::retained_size,
+            IndexResultValue::SeriesColumn,
+            series_column,
+            loader,
+        )
+        .await
+    }
+
+    /// Test helper: fills a column without the probe that lets readers answer a miss from
+    /// a resident tag slice.
+    #[cfg(test)]
     pub(crate) async fn load_series_column(
         &self,
         key: SeriesIndexKey,
         loader: impl Future<Output = Result<Decoded>> + Send,
     ) -> Result<Arc<Decoded>> {
-        self.load_series(
-            IndexResultKey::SeriesColumn(key),
-            &self.series_column_metrics,
-            Decoded::retained_size,
-            IndexResultValue::SeriesColumn,
-            |value| match value {
-                IndexResultValue::SeriesColumn(column) => column.clone(),
-                _ => unreachable!("series column key contains a different payload"),
-            },
-            loader,
-        )
-        .await
+        self.fill_series_column(key, loader).await
+    }
+
+    /// Returns an already resident block projection without loading one.
+    pub(crate) async fn lookup_series_block(
+        &self,
+        key: SeriesIndexKey,
+    ) -> Option<Arc<DecodedProjection>> {
+        self.lookup_series(IndexResultKey::SeriesBlock(key), series_block)
+            .await
     }
 
     /// Loads a predicate-independent block projection in the calling scan.
@@ -182,8 +253,12 @@ impl IndexResultCache {
         key: SeriesIndexKey,
         loader: impl Future<Output = Result<DecodedProjection>> + Send,
     ) -> Result<Arc<DecodedProjection>> {
-        self.load_series(
-            IndexResultKey::SeriesBlock(key),
+        let key = IndexResultKey::SeriesBlock(key);
+        if let Some(entry) = self.lookup(&key).await {
+            return Ok(series_block(&entry.value));
+        }
+        self.fill_series(
+            key,
             &self.series_block_metrics,
             |columns: &DecodedProjection| {
                 // The block can outlive separately cached entries for these columns.
@@ -196,20 +271,21 @@ impl IndexResultCache {
                         .sum::<usize>()
             },
             IndexResultValue::SeriesBlock,
-            |value| match value {
-                IndexResultValue::SeriesBlock(block) => block.clone(),
-                _ => unreachable!("series block key contains a different payload"),
-            },
+            series_block,
             loader,
         )
         .await
     }
 
-    /// Removes cached Parquet results for the given file.
+    pub(crate) async fn invalidate_all(&self) {
+        self.cache.invalidate_all().await;
+    }
+
+    /// Removes cached results for the given file.
     pub fn invalidate_file(&self, file_id: FileId) {
         self.cache
             .invalidate_if(move |key, _| {
-                matches!(key, IndexResultKey::Parquet(_, cached) if *cached == file_id)
+                matches!(key, IndexResultKey::Parquet(_, cached) | IndexResultKey::UndecidedTerms(cached, _) if *cached == file_id)
             })
             .expect("cache should support invalidation closures");
     }
@@ -224,7 +300,18 @@ impl IndexResultCache {
         result
     }
 
-    async fn load_series<T: Send + Sync + 'static>(
+    async fn lookup_series<T>(
+        &self,
+        key: IndexResultKey,
+        extract: fn(&IndexResultValue) -> Arc<T>,
+    ) -> Option<Arc<T>> {
+        let entry = self.lookup(&key).await?;
+        Some(extract(&entry.value))
+    }
+
+    /// Fills an entry whose lookup already missed, merging concurrent loads of one key
+    /// and leaving a payload over the cache capacity uncached.
+    async fn fill_series<T: Send + Sync + 'static>(
         &self,
         key: IndexResultKey,
         metrics: &CacheMetrics,
@@ -233,10 +320,6 @@ impl IndexResultCache {
         extract: fn(&IndexResultValue) -> Arc<T>,
         loader: impl Future<Output = Result<T>> + Send,
     ) -> Result<Arc<T>> {
-        if let Some(entry) = self.lookup(&key).await {
-            return Ok(extract(&entry.value));
-        }
-
         let result = self
             .cache
             .try_get_with_unobserved(key.clone(), async {
@@ -298,8 +381,23 @@ impl PredicateKey {
     }
 
     /// Creates a new min-max pruning key.
-    pub fn new_minmax(exprs: Arc<Vec<String>>, schema_version: u64, skip_fields: bool) -> Self {
+    pub fn new_minmax(exprs: Arc<Vec<Expr>>, schema_version: u64, skip_fields: bool) -> Self {
         Self::MinMax(MinMaxKey::new(exprs, schema_version, skip_fields))
+    }
+
+    /// Creates a new min-max pruning key for a predicate with bound JSON2 leaf columns.
+    pub(crate) fn new_minmax_with_bindings(
+        exprs: Arc<Vec<Expr>>,
+        bindings: Arc<[JsonFilterBinding]>,
+        schema_version: u64,
+        skip_fields: bool,
+    ) -> Self {
+        Self::MinMax(MinMaxKey::new_with_bindings(
+            exprs,
+            bindings,
+            schema_version,
+            skip_fields,
+        ))
     }
 
     /// Returns the memory usage of this key.
@@ -442,22 +540,77 @@ impl InvertedIndexKey {
 }
 
 /// Key for min-max pruning.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct MinMaxKey {
-    exprs: Arc<Vec<String>>,
+    exprs: Arc<Vec<Expr>>,
+    /// Bindings of materialized leaves the predicate was rewritten to.
+    bindings: Arc<[JsonFilterBinding]>,
     schema_version: u64,
     skip_fields: bool,
     mem_usage: usize,
 }
 
+impl PartialEq for MinMaxKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.exprs == other.exprs
+            && self.bindings == other.bindings
+            && self.schema_version == other.schema_version
+            && self.skip_fields == other.skip_fields
+    }
+}
+
+impl Eq for MinMaxKey {}
+
+impl Hash for MinMaxKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.exprs.hash(state);
+        self.bindings.hash(state);
+        self.schema_version.hash(state);
+        self.skip_fields.hash(state);
+    }
+}
+
 impl MinMaxKey {
-    pub fn new(exprs: Arc<Vec<String>>, schema_version: u64, skip_fields: bool) -> Self {
-        let mem_usage = size_of::<Self>()
-            + size_of::<Vec<String>>()
-            + exprs.len() * size_of::<String>()
-            + exprs.iter().map(|s| s.len()).sum::<usize>();
+    pub fn new(exprs: Arc<Vec<Expr>>, schema_version: u64, skip_fields: bool) -> Self {
+        Self::new_with_bindings(exprs, Arc::default(), schema_version, skip_fields)
+    }
+
+    pub(crate) fn new_with_bindings(
+        exprs: Arc<Vec<Expr>>,
+        bindings: Arc<[JsonFilterBinding]>,
+        schema_version: u64,
+        skip_fields: bool,
+    ) -> Self {
+        let mut mem_usage = size_of::<Vec<Expr>>()
+            + 4 * size_of::<usize>()
+            + (exprs.capacity() - exprs.len()) * size_of::<Expr>();
+        for expr in exprs.iter() {
+            expr.apply(|node| {
+                mem_usage += size_of::<Expr>()
+                    + match node {
+                        Expr::Literal(value, _) => value.size() - size_of_val(value),
+                        Expr::Column(column) => column.name.capacity(),
+                        Expr::Cast(cast) => cast.field.size(),
+                        _ => 0,
+                    };
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .expect("size calculation is infallible");
+        }
+        for binding in bindings.iter() {
+            mem_usage += size_of::<JsonFilterBinding>()
+                + binding.synthetic_name.capacity()
+                + binding.root_column_name.capacity()
+                + binding.path.capacity() * size_of::<String>()
+                + binding
+                    .path
+                    .iter()
+                    .map(|segment| segment.capacity())
+                    .sum::<usize>();
+        }
         Self {
             exprs,
+            bindings,
             schema_version,
             skip_fields,
             mem_usage,
@@ -467,9 +620,13 @@ impl MinMaxKey {
 
 #[cfg(test)]
 mod tests {
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::{col, lit};
+    use datatypes::arrow::datatypes::DataType as ArrowDataType;
     use index::inverted_index::search::predicate::Range;
 
     use super::*;
+    use crate::sst::parquet::json_leaf::JsonFilterSource;
 
     #[tokio::test]
     async fn test_inverted_cache_separates_json_paths() {
@@ -497,18 +654,135 @@ mod tests {
 
     #[test]
     fn test_minmax_key_should_distinguish_schema_version_and_skip_fields() {
-        let exprs = Arc::new(vec!["col > 1".to_string()]);
+        let exprs = Arc::new(vec![col("col").gt(lit(1_i64))]);
         let key = PredicateKey::new_minmax(exprs.clone(), 1, false);
         assert_ne!(key, PredicateKey::new_minmax(exprs.clone(), 1, true));
         assert_ne!(key, PredicateKey::new_minmax(exprs, 2, false));
     }
 
+    #[test]
+    fn test_minmax_key_uses_expr_identity_not_debug_or_estimate() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let d = "\"), None), Literal(Utf8View(\"";
+        let (a, b, c) = ("a", "b", "c");
+        let in_list = |values: Vec<String>| {
+            let list = values
+                .into_iter()
+                .map(|value| lit(ScalarValue::Utf8View(Some(value))))
+                .collect();
+            col("label").in_list(list, false)
+        };
+        let colliding = in_list(vec![format!("{a}{d}{b}"), c.to_string()]);
+        let matching = in_list(vec![a.to_string(), format!("{b}{d}{c}")]);
+        assert_eq!(format!("{colliding:?}"), format!("{matching:?}"));
+
+        let colliding_key = PredicateKey::new_minmax(Arc::new(vec![colliding]), 0, false);
+        let matching_key = PredicateKey::new_minmax(Arc::new(vec![matching]), 0, false);
+        assert_ne!(colliding_key, matching_key);
+
+        let first = col("a").eq(lit(1_i64));
+        let second = col("b").eq(lit(2_i64));
+        let ordered =
+            PredicateKey::new_minmax(Arc::new(vec![first.clone(), second.clone()]), 0, false);
+        let equal =
+            PredicateKey::new_minmax(Arc::new(vec![first.clone(), second.clone()]), 0, false);
+        let reversed = PredicateKey::new_minmax(Arc::new(vec![second, first]), 0, false);
+        let hash = |key: &PredicateKey| {
+            let mut hasher = DefaultHasher::new();
+            key.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(ordered, equal);
+        assert_eq!(hash(&ordered), hash(&equal));
+        assert_ne!(ordered, reversed);
+    }
+
+    #[test]
+    fn test_minmax_key_isolates_structured_bindings() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let exprs = || Arc::new(vec![col("__json_leaf_0").eq(lit(1_i64))]);
+        let base_binding = || JsonFilterBinding {
+            synthetic_name: "__json_leaf_0".to_string(),
+            root_column_name: "code".to_string(),
+            root_column_id: 0,
+            path: vec!["code".to_string()],
+            leaf_type: ArrowDataType::Int64,
+            source: JsonFilterSource::Materialized { leaf_index: 3 },
+        };
+        let key = |bindings: Vec<JsonFilterBinding>| {
+            PredicateKey::new_minmax_with_bindings(exprs(), bindings.into(), 0, false)
+        };
+        let plain = PredicateKey::new_minmax(exprs(), 0, false);
+        let bound = key(vec![base_binding()]);
+        let shared: Arc<[JsonFilterBinding]> = vec![base_binding()].into();
+        let shared_key = PredicateKey::new_minmax_with_bindings(exprs(), shared.clone(), 0, false);
+        let PredicateKey::MinMax(shared_key) = shared_key else {
+            unreachable!();
+        };
+        assert!(Arc::ptr_eq(&shared, &shared_key.bindings));
+
+        assert_ne!(plain, bound);
+        for binding in [
+            JsonFilterBinding {
+                source: JsonFilterSource::Materialized { leaf_index: 4 },
+                ..base_binding()
+            },
+            JsonFilterBinding {
+                leaf_type: ArrowDataType::Utf8View,
+                ..base_binding()
+            },
+            JsonFilterBinding {
+                path: vec!["other".to_string()],
+                ..base_binding()
+            },
+            JsonFilterBinding {
+                root_column_name: "other".to_string(),
+                ..base_binding()
+            },
+            JsonFilterBinding {
+                root_column_id: 1,
+                ..base_binding()
+            },
+            JsonFilterBinding {
+                synthetic_name: "__json_leaf_1".to_string(),
+                ..base_binding()
+            },
+        ] {
+            assert_ne!(bound, key(vec![binding]));
+        }
+        assert_ne!(bound, key(vec![base_binding(), base_binding()]));
+        assert_eq!(bound, key(vec![base_binding()]));
+
+        let mut padded = base_binding();
+        let mut segment = String::with_capacity(64);
+        segment.push_str("code");
+        padded.path = vec![segment];
+        let padded_key = key(vec![padded]);
+        assert_eq!(bound, padded_key);
+        assert!(bound.mem_usage() > plain.mem_usage());
+        assert!(padded_key.mem_usage() > bound.mem_usage());
+
+        let hash = |key: &PredicateKey| {
+            let mut hasher = DefaultHasher::new();
+            key.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash(&bound), hash(&padded_key));
+    }
+
     #[tokio::test]
     async fn test_cache_capacity_limit() {
-        let cache = IndexResultCache::new((ENTRY_OVERHEAD + 256) as u64);
         let file = FileId::random();
-        let predicate = PredicateKey::new_minmax(Arc::new(vec!["tag = 'foo'".into()]), 1, false);
+        let predicate =
+            PredicateKey::new_minmax(Arc::new(vec![col("tag").eq(lit("foo"))]), 1, false);
         let selection = Arc::new(RowGroupSelection::new(10, 10));
+        let cache = IndexResultCache::new(
+            (ENTRY_OVERHEAD + predicate.mem_usage() + selection.mem_usage()) as u64,
+        );
         let block_key = SeriesIndexKey {
             generation: file,
             part_id: 0,
@@ -543,5 +817,54 @@ mod tests {
             cache.get(&predicate, file).await.is_some(),
             cache.cache.get(&block).await.is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn series_probes_return_the_filled_entry_and_load_nothing() {
+        let key = SeriesIndexKey {
+            generation: FileId::random(),
+            part_id: 0,
+            offset: 8,
+        };
+        let cache = IndexResultCache::new(1024 * 1024);
+        assert!(cache.lookup_series_column(key).await.is_none());
+        assert!(
+            cache
+                .cache
+                .get(&IndexResultKey::SeriesColumn(key))
+                .await
+                .is_none()
+        );
+        let filled = cache
+            .fill_series_column(key, async { Ok(Decoded::Null(2)) })
+            .await
+            .unwrap();
+        cache.cache.run_pending_tasks().await;
+        let probed = cache
+            .lookup_series_column(key)
+            .await
+            .expect("a filled column is resident");
+        assert!(Arc::ptr_eq(&filled, &probed));
+
+        let key = SeriesIndexKey { part_id: 1, ..key };
+        assert!(cache.lookup_series_block(key).await.is_none());
+        assert!(
+            cache
+                .cache
+                .get(&IndexResultKey::SeriesBlock(key))
+                .await
+                .is_none()
+        );
+        let projection = DecodedProjection::from([("tag".into(), Arc::new(Decoded::Null(2)))]);
+        let loaded = cache
+            .load_series_block(key, async { Ok(projection) })
+            .await
+            .unwrap();
+        cache.cache.run_pending_tasks().await;
+        let resident = cache
+            .lookup_series_block(key)
+            .await
+            .expect("a loaded block is resident");
+        assert!(Arc::ptr_eq(&loaded, &resident));
     }
 }

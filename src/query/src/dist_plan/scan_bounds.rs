@@ -30,11 +30,11 @@ use datafusion::config::{ConfigExtension, ExtensionOptions};
 use datafusion::datasource::DefaultTableSource;
 use datafusion::execution::context::SessionState;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, JoinType, Result as DfResult, ScalarValue};
+use datafusion_common::{Column, DFSchema, JoinType, Result as DfResult, ScalarValue};
 use datafusion_expr::expr::{Cast, Exists, InSubquery, SetComparison};
 use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{
-    BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, SkipType, TableScan,
+    BinaryExpr, Expr, ExprSchemable, FetchType, LogicalPlan, Operator, SkipType, TableScan,
     UserDefinedLogicalNode,
 };
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
@@ -353,7 +353,9 @@ pub(crate) fn build_join_scan_bounds_query_scope(
     }
 
     let deadline = Instant::now().checked_add(options.timeout)?;
-    let eligible_occurrences = collect_eligible_join_occurrences(plan, deadline)?;
+    let collect_left_thresholds = CollectLeftThresholds::from_config(config);
+    let eligible_occurrences =
+        collect_eligible_join_occurrences(plan, collect_left_thresholds, deadline)?;
     Some(Arc::new(JoinScanBoundsQueryScope::new(
         deadline,
         options.max_work_units,
@@ -362,18 +364,92 @@ pub(crate) fn build_join_scan_bounds_query_scope(
     )))
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CollectLeftThresholds {
+    max_bytes: usize,
+    max_rows: usize,
+}
+
+impl CollectLeftThresholds {
+    fn from_config(config: &datafusion_common::config::ConfigOptions) -> Self {
+        Self {
+            max_bytes: config.optimizer.hash_join_single_partition_threshold,
+            max_rows: config.optimizer.hash_join_single_partition_threshold_rows,
+        }
+    }
+
+    /// Returns `true` when a join side's local structural cap guarantees DataFusion's
+    /// `JoinSelection::supports_collect_by_thresholds` will choose `PartitionMode::CollectLeft`.
+    ///
+    /// `MergeScanExec` publishes `total_byte_size = Absent`, so only an all-primitive local
+    /// `Projection` above `MergeScan` can populate `total_byte_size` via
+    /// `Statistics::calculate_total_byte_size`. When any such projection sits on the side,
+    /// require both row and byte bounds to stay strictly below their thresholds so we never
+    /// suppress scan-bound RPCs for a join that stays `PartitionMode::Partitioned`.
+    fn guarantees_collect_left(self, cap: SideStructuralCap) -> bool {
+        let Some(rows) = cap.row_cap else {
+            return false;
+        };
+        if rows >= self.max_rows {
+            return false;
+        }
+        match cap.max_primitive_row_bytes {
+            Some(row_bytes) => rows
+                .checked_mul(row_bytes)
+                .is_some_and(|bytes| bytes < self.max_bytes),
+            None => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SideStructuralCap {
+    row_cap: Option<usize>,
+    max_primitive_row_bytes: Option<usize>,
+}
+
+impl SideStructuralCap {
+    fn tighten_rows(&mut self, fetch: usize) {
+        self.row_cap = Some(self.row_cap.map_or(fetch, |cap| cap.min(fetch)));
+    }
+
+    fn record_projection_schema(&mut self, schema: &DFSchema) {
+        let mut row_bytes = 0usize;
+        for field in schema.fields() {
+            let Some(width) = field.data_type().primitive_width() else {
+                return;
+            };
+            let Some(sum) = row_bytes.checked_add(width) else {
+                self.max_primitive_row_bytes = Some(usize::MAX);
+                return;
+            };
+            row_bytes = sum;
+        }
+        self.max_primitive_row_bytes = Some(
+            self.max_primitive_row_bytes
+                .map_or(row_bytes, |prev| prev.max(row_bytes)),
+        );
+    }
+}
+
 fn collect_eligible_join_occurrences(
     plan: &LogicalPlan,
+    collect_left_thresholds: CollectLeftThresholds,
     deadline: Instant,
 ) -> Option<HashSet<MergeScanOccurrenceKey>> {
     let mut eligible = HashSet::new();
     let visited = visit_logical_plan_with_subqueries(plan, deadline, &mut |node| {
         if let LogicalPlan::Join(join) = node
             && is_candidate_hash_join(join.join_type, !join.on.is_empty(), join.null_aware)
-            && let (Some((left_key, left_remote)), Some((right_key, right_remote))) = (
+            && let (
+                Some((left_key, left_remote, left_cap)),
+                Some((right_key, right_remote, right_cap)),
+            ) = (
                 find_side_merge_scan(&join.left, deadline),
                 find_side_merge_scan(&join.right, deadline),
             )
+            && !collect_left_thresholds.guarantees_collect_left(left_cap)
+            && !collect_left_thresholds.guarantees_collect_left(right_cap)
             && remote_plan_preserves_scan_upper_bound(left_remote)
             && remote_plan_preserves_scan_upper_bound(right_remote)
         {
@@ -429,34 +505,56 @@ fn is_candidate_hash_join(join_type: JoinType, has_equijoin_keys: bool, null_awa
 }
 
 /// Locates a single [`MergeScanLogicalPlan`] occurrence under local Frontend unary wrappers
-/// (`Projection`, `Filter`, `SubqueryAlias`, `Sort`, `Limit`, `Repartition`).
+/// (`Projection`, `SubqueryAlias`, `Sort`, `Limit`, `Repartition`, `MergeSort`), tracking any
+/// global structural row cap and primitive projection width along the chain.
 fn find_side_merge_scan(
     mut plan: &LogicalPlan,
     deadline: Instant,
-) -> Option<(MergeScanOccurrenceKey, &LogicalPlan)> {
+) -> Option<(MergeScanOccurrenceKey, &LogicalPlan, SideStructuralCap)> {
+    let mut cap = SideStructuralCap::default();
     loop {
         if Instant::now() >= deadline {
             return None;
         }
         match plan {
             LogicalPlan::Projection(proj) if !proj.expr.iter().any(expr_contains_unnest) => {
+                cap.record_projection_schema(&proj.schema);
                 plan = &proj.input;
             }
-            LogicalPlan::Filter(filter) => plan = &filter.input,
             LogicalPlan::SubqueryAlias(alias) => plan = &alias.input,
-            LogicalPlan::Sort(sort) => plan = &sort.input,
+            LogicalPlan::Sort(sort) => {
+                if let Some(fetch) = sort.fetch {
+                    cap.tighten_rows(fetch);
+                }
+                plan = &sort.input;
+            }
             LogicalPlan::Limit(limit)
                 if matches!(limit.get_skip_type(), Ok(SkipType::Literal(0))) =>
             {
+                if let Ok(FetchType::Literal(Some(fetch))) = limit.get_fetch_type() {
+                    cap.tighten_rows(fetch);
+                }
                 plan = &limit.input;
             }
             LogicalPlan::Repartition(rep) => plan = &rep.input,
             LogicalPlan::Extension(ext) => {
+                if let Some(merge_sort) =
+                    ext.node
+                        .as_any()
+                        .downcast_ref::<crate::dist_plan::merge_sort::MergeSortLogicalPlan>()
+                {
+                    if let Some(fetch) = merge_sort.fetch {
+                        cap.tighten_rows(fetch);
+                    }
+                    plan = &merge_sort.input;
+                    continue;
+                }
                 let merge_scan = ext.node.as_any().downcast_ref::<MergeScanLogicalPlan>()?;
                 return (!merge_scan.is_placeholder()).then(|| {
                     (
                         occurrence_key_for_node(ext.node.as_ref(), merge_scan),
                         merge_scan.input(),
+                        cap,
                     )
                 });
             }
@@ -1338,7 +1436,28 @@ mod tests {
         )
         .with_remote_dyn_filter_producer_id(RemoteDynFilterProducerId::new(2))
         .into_logical_plan();
-        let self_join = LogicalPlanBuilder::from(left_scan)
+        let self_join = LogicalPlanBuilder::from(left_scan.clone())
+            .alias("e1")
+            .unwrap()
+            .join(
+                LogicalPlanBuilder::from(right_scan.clone())
+                    .alias("e2")
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+                JoinType::Inner,
+                (vec!["e1.host"], vec!["e2.host"]),
+                None,
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+
+        // A local Filter above a MergeScan becomes FilterExec, which blocks ReorderPartitionedJoin,
+        // so scan bounds must skip collection instead of issuing unused RPCs.
+        let locally_filtered_join = LogicalPlanBuilder::from(left_scan)
+            .filter(col("host").is_not_null())
+            .unwrap()
             .alias("e1")
             .unwrap()
             .join(
@@ -1354,6 +1473,7 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
+        assert!(build_join_scan_bounds_query_scope(&locally_filtered_join, &state).is_none());
 
         // Both an absent extension and the default options must skip planning RPCs.
         let unset = SessionStateBuilder::new().with_config(cfg.clone()).build();
@@ -1460,9 +1580,108 @@ mod tests {
                 .set_extension(FLOW_RETURN_REGION_SEQ.to_string(), "not_a_bool".to_string())
                 .build(),
         );
-        let mut bad_flow_state = state;
+        let mut bad_flow_state = state.clone();
         bad_flow_state.config_mut().set_extension(bad_flow_ctx);
         assert!(build_join_scan_bounds_query_scope(&self_join, &bad_flow_state).is_none());
+
+        // 4. Local structural caps guaranteed to trigger `CollectLeft` must skip bounds RPCs,
+        //    while caps at/above the row or primitive byte thresholds remain eligible.
+        let sort_exprs = vec![col("ts").sort(true, false)];
+        let make_merge_sort_join = |fetch: Option<usize>, project_primitive_only: bool| {
+            let left_side = MergeScanLogicalPlan::new(
+                LogicalPlanBuilder::scan("events", test_logical_source(&info), None)
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+                false,
+            )
+            .with_remote_dyn_filter_producer_id(RemoteDynFilterProducerId::new(10))
+            .into_logical_plan();
+            let right_base = MergeScanLogicalPlan::new(
+                LogicalPlanBuilder::scan("events", test_logical_source(&info), None)
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+                false,
+            )
+            .with_remote_dyn_filter_producer_id(RemoteDynFilterProducerId::new(11))
+            .into_logical_plan();
+            let right_sorted = crate::dist_plan::MergeSortLogicalPlan::new(
+                Arc::new(right_base),
+                sort_exprs.clone(),
+                fetch,
+            )
+            .into_logical_plan();
+            let right_side = if project_primitive_only {
+                LogicalPlanBuilder::from(right_sorted)
+                    .project(vec![col("ts"), col("status")])
+                    .unwrap()
+                    .build()
+                    .unwrap()
+            } else {
+                right_sorted
+            };
+            let join_key = if project_primitive_only { "ts" } else { "host" };
+            LogicalPlanBuilder::from(left_side)
+                .alias("l")
+                .unwrap()
+                .join(
+                    LogicalPlanBuilder::from(right_side)
+                        .alias("r")
+                        .unwrap()
+                        .build()
+                        .unwrap(),
+                    JoinType::Inner,
+                    (vec![format!("l.{join_key}")], vec![format!("r.{join_key}")]),
+                    None,
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+
+        // Small MergeSort fetch (1 < 131_072) guarantees CollectLeft -> skip RPCs.
+        assert!(
+            build_join_scan_bounds_query_scope(&make_merge_sort_join(Some(1), false), &state)
+                .is_none()
+        );
+        // Larger MergeSort fetch (200_000 >= 131_072) stays Partitioned -> admit both sides.
+        assert!(
+            build_join_scan_bounds_query_scope(&make_merge_sort_join(Some(200_000), false), &state)
+                .is_some()
+        );
+        // Unbounded MergeSort stays Partitioned -> admit both sides.
+        assert!(
+            build_join_scan_bounds_query_scope(&make_merge_sort_join(None, false), &state)
+                .is_some()
+        );
+        // All-primitive projection (`ts`: 8 B + `status`: 4 B = 12 B/row):
+        // - 100 rows => 1_200 B < 1 MiB and 100 < 131_072 => CollectLeft -> skip RPCs.
+        // - 100_000 rows => 1_200_000 B >= 1 MiB (even though < 131_072 rows) => Partitioned -> admit.
+        assert!(
+            build_join_scan_bounds_query_scope(&make_merge_sort_join(Some(100), true), &state)
+                .is_none()
+        );
+        assert!(
+            build_join_scan_bounds_query_scope(&make_merge_sort_join(Some(100_000), true), &state)
+                .is_some()
+        );
+        // Threshold = 0 disables CollectLeft by row count -> even LIMIT 1 remains eligible.
+        let mut no_collect_cfg = enabled;
+        no_collect_cfg
+            .options_mut()
+            .optimizer
+            .hash_join_single_partition_threshold_rows = 0;
+        let no_collect_state = SessionStateBuilder::new()
+            .with_config(no_collect_cfg)
+            .build();
+        assert!(
+            build_join_scan_bounds_query_scope(
+                &make_merge_sort_join(Some(1), false),
+                &no_collect_state
+            )
+            .is_some()
+        );
     }
 
     #[test]

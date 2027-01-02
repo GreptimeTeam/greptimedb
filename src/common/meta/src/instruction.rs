@@ -21,7 +21,7 @@ use common_error::ext::{ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use snafu::ResultExt as _;
-use store_api::region_engine::SyncRegionFromRequest;
+use store_api::region_engine::{SplitPhase, SyncRegionFromRequest};
 use store_api::region_request::{RegionFlushReason, RegionRequirements};
 use store_api::storage::{FileId, FileRef, FileRefsManifest, GcReport, RegionId, RegionNumber};
 use strum::Display;
@@ -242,33 +242,6 @@ impl FlushRegionReply {
             overall_success,
         }
     }
-
-    /// Convert to SimpleReply for backward compatibility.
-    pub fn to_simple_reply(&self) -> SimpleReply {
-        if self.overall_success {
-            SimpleReply {
-                result: true,
-                error: None,
-            }
-        } else {
-            let errors: Vec<String> = self
-                .results
-                .iter()
-                .filter_map(|(region_id, result)| {
-                    result
-                        .as_ref()
-                        .err()
-                        .map(|err| format!("{}: {}", region_id, err))
-                })
-                .collect();
-            SimpleReply {
-                result: false,
-                error: Some(InstructionError::legacy_internal_retryable(
-                    errors.join("; "),
-                )),
-            }
-        }
-    }
 }
 
 impl Display for SimpleReply {
@@ -405,20 +378,6 @@ pub struct UpgradeRegion {
     /// The candidate lease id of the migration's registration of this target region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_lease_id: Option<u64>,
-}
-
-impl UpgradeRegion {
-    /// Sets the replay entry id.
-    pub fn with_replay_entry_id(mut self, replay_entry_id: Option<u64>) -> Self {
-        self.replay_entry_id = replay_entry_id;
-        self
-    }
-
-    /// Sets the metadata replay entry id.
-    pub fn with_metadata_replay_entry_id(mut self, metadata_replay_entry_id: Option<u64>) -> Self {
-        self.metadata_replay_entry_id = metadata_replay_entry_id;
-        self
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -576,20 +535,6 @@ impl FlushRegions {
     pub fn with_reason(mut self, reason: RegionFlushReason) -> Self {
         self.reason = Some(reason);
         self
-    }
-
-    /// Check if this is a single region flush.
-    pub fn is_single_region(&self) -> bool {
-        self.region_ids.len() == 1
-    }
-
-    /// Get the single region ID if this is a single region flush.
-    pub fn single_region_id(&self) -> Option<RegionId> {
-        if self.is_single_region() {
-            self.region_ids.first().copied()
-        } else {
-            None
-        }
     }
 
     /// Check if this is a hint (asynchronous) operation.
@@ -1034,19 +979,43 @@ pub struct RemapManifest {
     /// Use `RemapStagingBlob` only when all staging peers advertised support.
     #[serde(default, skip_serializing_if = "store_api::is_false")]
     pub use_remap_staging_blob: bool,
+    /// Exports the region to new regions that are not in the route yet.
+    ///
+    /// A datanode that predates this field ignores it. It fails `Base`, because the region is not
+    /// staging, but answers `Delta` like an ordinary remap, with paths that lack
+    /// [`SPLIT_DELTA_PREFIX`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_phase: Option<SplitPhase>,
 }
 
 impl Display for RemapManifest {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "RemapManifest(region_id={}, input_regions={:?}, region_mapping={:?}, new_partition_exprs={:?}, validate_only={})",
+            "RemapManifest(region_id={}, input_regions={:?}, region_mapping={:?}, new_partition_exprs={:?}, validate_only={}, split_phase={:?})",
             self.region_id,
             self.input_regions,
             self.region_mapping,
             self.new_partition_exprs,
-            self.validate_only
+            self.validate_only,
+            self.split_phase
         )
+    }
+}
+
+/// Prefix of the manifest paths that a datanode returns for [`SplitPhase::Base`].
+pub const SPLIT_BASE_PREFIX: &str = "split-base-";
+/// Prefix of the manifest paths that a datanode returns for [`SplitPhase::Delta`].
+pub const SPLIT_DELTA_PREFIX: &str = "split-delta-";
+
+/// Returns the phase of the split manifest at `path`, or `None` for the manifest of another remap.
+pub fn split_phase_of_manifest(path: &str) -> Option<SplitPhase> {
+    if path.starts_with(SPLIT_BASE_PREFIX) {
+        Some(SplitPhase::Base)
+    } else if path.starts_with(SPLIT_DELTA_PREFIX) {
+        Some(SplitPhase::Delta)
+    } else {
+        None
     }
 }
 
@@ -1056,9 +1025,9 @@ pub struct ApplyStagingManifest {
     pub region_id: RegionId,
     /// The partition expression of the staging region.
     pub partition_expr: String,
-    /// The region that stores the staging manifests in its staging blob storage.
+    /// The region that generated the manifest.
     pub central_region_id: RegionId,
-    /// The relative path to the staging manifest within the central region's staging blob storage.
+    /// The path that the central region returned for `region_id`.
     pub manifest_path: String,
 }
 
@@ -1125,76 +1094,10 @@ pub enum Instruction {
 
     /// Applies staging manifests for a region.
     ApplyStagingManifests(Vec<ApplyStagingManifest>),
-}
-
-impl Instruction {
-    /// Converts the instruction into a vector of [OpenRegion].
-    pub fn into_open_regions(self) -> Option<Vec<OpenRegion>> {
-        match self {
-            Self::OpenRegions(open_regions) => Some(open_regions),
-            _ => None,
-        }
-    }
-
-    /// Converts the instruction into a vector of [RegionIdent].
-    pub fn into_close_regions(self) -> Option<Vec<RegionIdent>> {
-        match self {
-            Self::CloseRegions(close_regions) => Some(close_regions),
-            _ => None,
-        }
-    }
-
-    /// Converts the instruction into a [FlushRegions].
-    pub fn into_flush_regions(self) -> Option<FlushRegions> {
-        match self {
-            Self::FlushRegions(flush_regions) => Some(flush_regions),
-            _ => None,
-        }
-    }
-
-    /// Converts the instruction into a [DowngradeRegion].
-    pub fn into_downgrade_regions(self) -> Option<Vec<DowngradeRegion>> {
-        match self {
-            Self::DowngradeRegions(downgrade_region) => Some(downgrade_region),
-            _ => None,
-        }
-    }
-
-    /// Converts the instruction into a [UpgradeRegion].
-    pub fn into_upgrade_regions(self) -> Option<Vec<UpgradeRegion>> {
-        match self {
-            Self::UpgradeRegions(upgrade_region) => Some(upgrade_region),
-            _ => None,
-        }
-    }
-
-    pub fn into_get_file_refs(self) -> Option<GetFileRefs> {
-        match self {
-            Self::GetFileRefs(get_file_refs) => Some(get_file_refs),
-            _ => None,
-        }
-    }
-
-    pub fn into_gc_regions(self) -> Option<GcRegions> {
-        match self {
-            Self::GcRegions(gc_regions) => Some(gc_regions),
-            _ => None,
-        }
-    }
-
-    pub fn into_enter_staging_regions(self) -> Option<Vec<EnterStagingRegion>> {
-        match self {
-            Self::EnterStagingRegions(enter_staging) => Some(enter_staging),
-            _ => None,
-        }
-    }
-
-    pub fn into_sync_regions(self) -> Option<Vec<SyncRegion>> {
-        match self {
-            Self::SyncRegions(sync_regions) => Some(sync_regions),
-            _ => None,
-        }
-    }
+    /// Imports split manifests into the targets of a private split. An older datanode would answer
+    /// [`Self::ApplyStagingManifests`] with success without importing anything, because the target
+    /// already has the requested partition expression.
+    ApplyPrivateSplitManifests(Vec<ApplyStagingManifest>),
 }
 
 /// The reply of [UpgradeRegion].
@@ -1231,10 +1134,6 @@ impl DowngradeRegionsReply {
     pub fn new(replies: Vec<DowngradeRegionReply>) -> Self {
         Self { replies }
     }
-
-    pub fn single(reply: DowngradeRegionReply) -> Self {
-        Self::new(vec![reply])
-    }
 }
 
 #[derive(Deserialize)]
@@ -1263,10 +1162,6 @@ pub struct UpgradeRegionsReply {
 impl UpgradeRegionsReply {
     pub fn new(replies: Vec<UpgradeRegionReply>) -> Self {
         Self { replies }
-    }
-
-    pub fn single(reply: UpgradeRegionReply) -> Self {
-        Self::new(vec![reply])
     }
 }
 
@@ -1375,7 +1270,10 @@ impl ApplyStagingManifestsReply {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 pub struct ApplyStagingManifestReply {
     pub region_id: RegionId,
-    /// Returns true if the region is ready to serve reads and writes.
+    /// Returns true if the region needs no further request for this manifest. For a private split,
+    /// the region imported it and still rejects writes, and the delta follows the base. Otherwise,
+    /// the region applied the manifest, or it already had the partition expression and the manifest
+    /// was not read.
     pub ready: bool,
     /// Indicates whether the region exists.
     pub exists: bool,
@@ -1409,6 +1307,7 @@ pub enum InstructionReply {
     SyncRegions(SyncRegionsReply),
     RemapManifest(RemapManifestReply),
     ApplyStagingManifests(ApplyStagingManifestsReply),
+    ApplyPrivateSplitManifests(ApplyStagingManifestsReply),
 }
 
 impl Display for InstructionReply {
@@ -1447,6 +1346,21 @@ impl Display for InstructionReply {
                 "InstructionReply::ApplyStagingManifests({:?})",
                 reply.replies
             ),
+            Self::ApplyPrivateSplitManifests(reply) => write!(
+                f,
+                "InstructionReply::ApplyPrivateSplitManifests({:?})",
+                reply.replies
+            ),
+        }
+    }
+}
+
+impl Instruction {
+    /// Converts the instruction into a vector of [OpenRegion].
+    pub fn into_open_regions(self) -> Option<Vec<OpenRegion>> {
+        match self {
+            Self::OpenRegions(open_regions) => Some(open_regions),
+            _ => None,
         }
     }
 }
@@ -1527,6 +1441,52 @@ mod tests {
     use store_api::storage::{FileId, FileRef};
 
     use super::*;
+
+    #[test]
+    fn test_private_split_manifest_wire() {
+        let legacy: &[u8] = include_bytes!(
+            "../../../../tests/compatibility/wire/private_split/legacy_apply_reply.json"
+        );
+        let reply: InstructionReply = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(legacy).unwrap()
+        );
+        let InstructionReply::ApplyStagingManifests(batch) = reply else {
+            panic!("legacy success must not acknowledge a private import");
+        };
+        let private = InstructionReply::ApplyPrivateSplitManifests(batch);
+        let encoded = serde_json::to_value(&private).unwrap();
+        assert_eq!(encoded["type"], "apply_private_split_manifests");
+        assert_eq!(
+            serde_json::from_value::<InstructionReply>(encoded).unwrap(),
+            private
+        );
+
+        // An older reader must reject the request rather than dispatch ordinary apply.
+        #[derive(Deserialize)]
+        enum LegacyInstruction {
+            ApplyStagingManifests(Vec<ApplyStagingManifest>),
+        }
+
+        let requests = vec![ApplyStagingManifest {
+            region_id: RegionId::new(1024, 1),
+            central_region_id: RegionId::new(1024, 0),
+            partition_expr: "x < 10".into(),
+            manifest_path: "split-base-1".into(),
+        }];
+        let legacy = Instruction::ApplyStagingManifests(requests.clone());
+        let LegacyInstruction::ApplyStagingManifests(decoded) =
+            serde_json::from_value(serde_json::to_value(legacy).unwrap()).unwrap();
+        assert_eq!(decoded, requests);
+        let private = Instruction::ApplyPrivateSplitManifests(requests);
+        let encoded = serde_json::to_value(&private).unwrap();
+        assert!(serde_json::from_value::<LegacyInstruction>(encoded.clone()).is_err());
+        assert_eq!(
+            serde_json::from_value::<Instruction>(encoded).unwrap(),
+            private
+        );
+    }
 
     #[test]
     fn test_metadata_compaction_mailbox_wire() {
@@ -1629,6 +1589,57 @@ mod tests {
             panic!("expected remap request");
         };
         assert!(!remap.use_remap_staging_blob);
+        assert_eq!(remap.split_phase, None);
+    }
+
+    #[test]
+    fn test_remap_manifest_split_phase_wire() {
+        /// The layout before `split_phase`.
+        #[derive(Deserialize)]
+        struct LegacyRemapManifest {
+            region_id: RegionId,
+            input_regions: Vec<RegionId>,
+            region_mapping: HashMap<RegionId, Vec<RegionId>>,
+            new_partition_exprs: HashMap<RegionId, String>,
+            #[serde(default)]
+            validate_only: bool,
+            #[serde(default)]
+            use_remap_staging_blob: bool,
+        }
+
+        let wire: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/compatibility/wire/remap_manifest_split_phase/requests.json"
+        ))
+        .unwrap();
+        let requests: Vec<Instruction> = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&requests).unwrap(), wire);
+        let phases = [None, Some(SplitPhase::Base), Some(SplitPhase::Delta)];
+        assert_eq!(requests.len(), phases.len());
+        for (i, (request, phase)) in requests.into_iter().zip(phases).enumerate() {
+            let Instruction::RemapManifest(request) = request else {
+                panic!("expected remap manifest instruction");
+            };
+            assert_eq!(request.split_phase, phase);
+            let legacy: LegacyRemapManifest =
+                serde_json::from_value(wire[i]["RemapManifest"].clone()).unwrap();
+            // An older datanode reads every other field and takes the request for a plain remap.
+            let plain = RemapManifest {
+                region_id: legacy.region_id,
+                input_regions: legacy.input_regions,
+                region_mapping: legacy.region_mapping,
+                new_partition_exprs: legacy.new_partition_exprs,
+                validate_only: legacy.validate_only,
+                use_remap_staging_blob: legacy.use_remap_staging_blob,
+                split_phase: None,
+            };
+            assert_eq!(
+                plain,
+                RemapManifest {
+                    split_phase: None,
+                    ..request
+                }
+            );
+        }
     }
 
     #[test]
@@ -1648,6 +1659,7 @@ mod tests {
             )]),
             validate_only: true,
             use_remap_staging_blob: false,
+            split_phase: None,
         }))
         .unwrap();
         wire["RemapManifest"]
@@ -1672,6 +1684,7 @@ mod tests {
             new_partition_exprs: HashMap::new(),
             validate_only: true,
             use_remap_staging_blob: false,
+            split_phase: None,
         }))
         .unwrap();
         assert_eq!(
@@ -1774,17 +1787,18 @@ mod tests {
 
     #[test]
     fn test_serialize_instruction_reply() {
-        let downgrade_region_reply = InstructionReply::DowngradeRegions(
-            DowngradeRegionsReply::single(DowngradeRegionReply {
-                region_id: RegionId::new(1024, 1),
-                last_entry_id: None,
-                metadata_last_entry_id: None,
-                exists: true,
-                error: None,
-                has_skip_wal_writes: false,
-                write_fence_unconfirmed: false,
-            }),
-        );
+        let downgrade_region_reply =
+            InstructionReply::DowngradeRegions(DowngradeRegionsReply::new(vec![
+                DowngradeRegionReply {
+                    region_id: RegionId::new(1024, 1),
+                    last_entry_id: None,
+                    metadata_last_entry_id: None,
+                    exists: true,
+                    error: None,
+                    has_skip_wal_writes: false,
+                    write_fence_unconfirmed: false,
+                },
+            ]));
 
         let serialized = serde_json::to_string(&downgrade_region_reply).unwrap();
         assert_eq!(
@@ -1793,12 +1807,12 @@ mod tests {
         );
 
         let upgrade_region_reply =
-            InstructionReply::UpgradeRegions(UpgradeRegionsReply::single(UpgradeRegionReply {
+            InstructionReply::UpgradeRegions(UpgradeRegionsReply::new(vec![UpgradeRegionReply {
                 region_id: RegionId::new(1024, 1),
                 ready: true,
                 exists: true,
                 error: None,
-            }));
+            }]));
         let serialized = serde_json::to_string(&upgrade_region_reply).unwrap();
         assert_eq!(
             r#"{"type":"upgrade_regions","replies":[{"region_id":4398046511105,"ready":true,"exists":true,"error":null}]}"#,
@@ -1950,17 +1964,18 @@ mod tests {
         let downgrade_region_instruction_reply = r#"{"region_id":4398046511105,"last_entry_id":null,"metadata_last_entry_id":null,"exists":true,"error":null,"type":"downgrade_region"}"#;
         let downgrade_region_instruction_reply: InstructionReply =
             serde_json::from_str(downgrade_region_instruction_reply).unwrap();
-        let downgrade_region_reply = InstructionReply::DowngradeRegions(
-            DowngradeRegionsReply::single(DowngradeRegionReply {
-                region_id: RegionId::new(1024, 1),
-                last_entry_id: None,
-                metadata_last_entry_id: None,
-                exists: true,
-                error: None,
-                has_skip_wal_writes: false,
-                write_fence_unconfirmed: false,
-            }),
-        );
+        let downgrade_region_reply =
+            InstructionReply::DowngradeRegions(DowngradeRegionsReply::new(vec![
+                DowngradeRegionReply {
+                    region_id: RegionId::new(1024, 1),
+                    last_entry_id: None,
+                    metadata_last_entry_id: None,
+                    exists: true,
+                    error: None,
+                    has_skip_wal_writes: false,
+                    write_fence_unconfirmed: false,
+                },
+            ]));
         assert_eq!(downgrade_region_instruction_reply, downgrade_region_reply);
 
         // legacy upgrade region reply
@@ -1968,12 +1983,12 @@ mod tests {
         let upgrade_region_instruction_reply: InstructionReply =
             serde_json::from_str(upgrade_region_instruction_reply).unwrap();
         let upgrade_region_reply =
-            InstructionReply::UpgradeRegions(UpgradeRegionsReply::single(UpgradeRegionReply {
+            InstructionReply::UpgradeRegions(UpgradeRegionsReply::new(vec![UpgradeRegionReply {
                 region_id: RegionId::new(1024, 1),
                 ready: true,
                 exists: true,
                 error: None,
-            }));
+            }]));
         assert_eq!(upgrade_region_instruction_reply, upgrade_region_reply);
     }
 
@@ -2098,8 +2113,6 @@ mod tests {
         assert!(single_sync.is_sync());
         assert_eq!(single_sync.error_strategy, FlushErrorStrategy::FailFast);
         assert_eq!(single_sync.reason, None);
-        assert!(single_sync.is_single_region());
-        assert_eq!(single_sync.single_region_id(), Some(region_id));
 
         // Batch async flush (hint)
         let region_ids = vec![RegionId::new(1024, 1), RegionId::new(1024, 2)];
@@ -2110,8 +2123,6 @@ mod tests {
         assert!(!batch_async.is_sync());
         assert_eq!(batch_async.error_strategy, FlushErrorStrategy::TryAll);
         assert_eq!(batch_async.reason, None);
-        assert!(!batch_async.is_single_region());
-        assert_eq!(batch_async.single_region_id(), None);
 
         // Batch sync flush
         let batch_sync = FlushRegions::sync_batch(region_ids.clone(), FlushErrorStrategy::FailFast);
@@ -2182,12 +2193,6 @@ mod tests {
         let batch_reply = FlushRegionReply::from_results(results);
         assert!(!batch_reply.overall_success);
         assert_eq!(batch_reply.results.len(), 2);
-
-        // Conversion to SimpleReply
-        let simple_reply = batch_reply.to_simple_reply();
-        assert!(!simple_reply.result);
-        assert!(simple_reply.error.is_some());
-        assert!(simple_reply.error.unwrap().message.contains("flush failed"));
     }
 
     #[test]

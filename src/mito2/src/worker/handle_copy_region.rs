@@ -23,9 +23,9 @@ use store_api::region_engine::MitoCopyRegionFromResponse;
 use store_api::storage::{FileId, RegionId};
 
 use crate::error::{InvalidRequestSnafu, MissingManifestSnafu, Result};
-use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+use crate::manifest::action::RegionEdit;
 use crate::region::{
-    FileDescriptor, LeaderState, MitoRegionRef, RegionFileCopier, RegionMetadataLoader,
+    FileDescriptor, MitoRegionRef, RegionAction, RegionFileCopier, RegionMetadataLoader,
 };
 use crate::request::{
     BackgroundNotify, CopyRegionFromFinished, CopyRegionFromRequest, WorkerRequest,
@@ -87,7 +87,7 @@ impl<S> RegionWorkerLoop<S> {
         let region_id = request.region_id;
         let source_region_id = request.source_region_id;
         let sender = request.sender;
-        let region = match self.regions.writable_non_staging_region(region_id) {
+        let region = match self.get_region_for_action(region_id, RegionAction::Copy) {
             Ok(region) => region,
             Err(e) => {
                 let _ = sender.send(Err(e));
@@ -191,12 +191,11 @@ impl<S> RegionWorkerLoop<S> {
     ) {
         let region_id = request.region_id;
         let sender = request.sender;
-        let region = match self.regions.writable_region(region_id) {
-            Ok(region) => region,
-            Err(e) => {
-                let _ = sender.send(Err(e));
-                return;
-            }
+        // The manifest commit also accepts a downgrading leader, so install the edit in any
+        // state, as flush and compaction do.
+        let Some(region) = self.regions.get_region(region_id) else {
+            let _ = sender.send(crate::error::RegionNotFoundSnafu { region_id }.fail());
+            return;
         };
 
         let copied_file_ids = request
@@ -244,7 +243,7 @@ impl<S> RegionWorkerLoop<S> {
             }
         );
         let mut new_file_metas = vec![];
-        let target_region_manifest = region.manifest_ctx.manifest().await;
+        let target_region_manifest = region.region_ctx.manifest().await;
         let source_file_ids = source_region_manifest
             .files
             .keys()
@@ -342,11 +341,11 @@ impl<S> RegionWorkerLoop<S> {
             "Applying {:?} to region {target_region_id}, reason: CopyRegionFrom",
             edit
         );
-        region.manifest_ctx.intern_edit_partition_exprs(&mut edit);
-        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
+        region.region_ctx.intern_edit_partition_exprs(&mut edit);
         let version = region
-            .manifest_ctx
-            .update_committed(LeaderState::NORMAL, action_list)
+            .region_ctx
+            .manifest_writer()
+            .copy(edit.clone())
             .await?;
         info!(
             "Successfully update manifest version to {version}, region: {target_region_id}, reason: CopyRegionFrom"

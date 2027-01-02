@@ -21,12 +21,12 @@ use std::time::Instant;
 use api::v1::SemanticType;
 use common_procedure::{Context as ProcedureContext, ProcedureId, watcher};
 use common_telemetry::{error, warn};
-use datatypes::schema::{ColumnSchema, Schema};
+use datatypes::schema::{COMMENT_KEY, ColumnSchema, Schema};
 use futures::future::{join_all, try_join_all};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata};
 use store_api::storage::consts::ReservedColumnId;
-use store_api::storage::{RegionId, TableId};
+use store_api::storage::{ColumnId, RegionId, TableId};
 use table::metadata::{TableInfo, TableMeta};
 use table::table_name::TableName;
 use table::table_reference::TableReference;
@@ -358,6 +358,32 @@ pub(crate) fn check_column_metadata_invariants(
     Ok(())
 }
 
+/// Preserves catalog positions for existing columns and appends new region columns.
+/// SyncColumns may have reordered stored tags to match the region primary key.
+pub(crate) fn columns_in_table_order<'a>(
+    schema: &Schema,
+    columns: &'a [ColumnMetadata],
+    by_name: &HashMap<&str, &'a ColumnMetadata>,
+) -> Vec<&'a ColumnMetadata> {
+    schema
+        .column_schemas()
+        .iter()
+        .filter_map(|c| by_name.get(c.name.as_str()).copied())
+        .chain(
+            columns
+                .iter()
+                .filter(|c| !schema.contains_column(&c.column_schema.name)),
+        )
+        .collect()
+}
+
+/// Returns the ID after the largest non-reserved column ID, or zero if there is none.
+pub(crate) fn next_column_id(ids: impl Iterator<Item = ColumnId>) -> ColumnId {
+    ids.filter(|id| !ReservedColumnId::is_reserved(*id))
+        .max()
+        .map_or(0, |id| id + 1)
+}
+
 /// Builds a [`TableMeta`] from the provided [`ColumnMetadata`]s, preserving schema column order
 /// from `table_meta` and taking the primary key order from the input tags.
 ///
@@ -443,23 +469,11 @@ pub(crate) fn build_table_meta_from_column_metadatas(
         );
     }
 
-    let mut ordered_column_metadatas = Vec::with_capacity(column_metadata.len());
-    let mut existing_names = HashSet::with_capacity(column_schemas.len());
-
-    // Preserves the original table column order from `table_meta.schema`.
-    for col_schema in column_schemas {
-        if let Some(col) = column_in_column_metadata.get(col_schema.name.as_str()) {
-            ordered_column_metadatas.push(*col);
-            existing_names.insert(col_schema.name.as_str());
-        }
-    }
-
-    // Appends any newly added columns from `column_metadata`.
-    for col in column_metadata {
-        if !existing_names.contains(col.column_schema.name.as_str()) {
-            ordered_column_metadatas.push(col);
-        }
-    }
+    let ordered_column_metadatas = columns_in_table_order(
+        &table_meta.schema,
+        column_metadata,
+        &column_in_column_metadata,
+    );
 
     let mut new_raw_table_meta = table_meta.clone();
     let primary_key_indices = &mut new_raw_table_meta.primary_key_indices;
@@ -468,7 +482,6 @@ pub(crate) fn build_table_meta_from_column_metadatas(
     let mut columns = Vec::with_capacity(ordered_column_metadatas.len());
     let mut column_name_to_index = HashMap::with_capacity(ordered_column_metadatas.len());
     let column_ids = &mut new_raw_table_meta.column_ids;
-    let next_column_id = &mut new_raw_table_meta.next_column_id;
 
     column_ids.clear();
     value_indices.clear();
@@ -480,7 +493,27 @@ pub(crate) fn build_table_meta_from_column_metadatas(
             value_indices.push(idx);
         }
 
-        columns.push(col.column_schema.clone());
+        let mut column_schema = col.column_schema.clone();
+        // `COMMENT ON COLUMN` updates only the table info, so a region may still carry an
+        // older comment of the same column.
+        if let Some(stored_idx) = table_meta.schema.column_index_by_name(&column_schema.name)
+            && table_meta
+                .column_ids
+                .get(stored_idx)
+                .is_none_or(|id| *id == col.column_id)
+        {
+            match column_schemas[stored_idx].column_comment() {
+                Some(comment) => {
+                    column_schema
+                        .mut_metadata()
+                        .insert(COMMENT_KEY.to_string(), comment.clone());
+                }
+                None => {
+                    column_schema.mut_metadata().remove(COMMENT_KEY);
+                }
+            }
+        }
+        columns.push(column_schema);
         column_ids.push(col.column_id);
         column_name_to_index.insert(col.column_schema.name.as_str(), idx);
     }
@@ -518,13 +551,9 @@ pub(crate) fn build_table_meta_from_column_metadatas(
         partition_key_indices.push(new_idx);
     }
 
-    *next_column_id = column_ids
-        .iter()
-        .filter(|id| !ReservedColumnId::is_reserved(**id))
-        .max()
-        .map(|max| max + 1)
-        .unwrap_or(*next_column_id)
-        .max(*next_column_id);
+    new_raw_table_meta.next_column_id = new_raw_table_meta
+        .next_column_id
+        .max(next_column_id(column_ids.iter().copied()));
 
     new_raw_table_meta.schema = Arc::new(Schema::new_with_version(
         columns,
@@ -1445,6 +1474,87 @@ mod tests {
         assert_eq!(new_table_meta.primary_key_indices, vec![1, 2]);
         assert_eq!(new_table_meta.value_indices, vec![0, 3]);
         assert_eq!(new_table_meta.column_ids, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn test_build_table_meta_keeps_stored_column_comments() {
+        let (mut table_meta, name_to_ids) = new_test_q8_raw_table_info();
+        let mut stored_columns = table_meta.schema.column_schemas().to_vec();
+        assert_eq!(stored_columns[1].name, "a");
+        stored_columns[1]
+            .mut_metadata()
+            .insert(COMMENT_KEY.to_string(), "set by COMMENT ON".to_string());
+        // A dropped field whose name the region reuses for a new column.
+        let mut dropped = ColumnSchema::new("c", ConcreteDataType::int32_datatype(), true);
+        dropped
+            .mut_metadata()
+            .insert(COMMENT_KEY.to_string(), "dropped".to_string());
+        stored_columns.push(dropped);
+        table_meta.schema = Arc::new(Schema::new(stored_columns));
+        table_meta.column_ids.push(9);
+        let table_ref = TableReference::full("test_catalog", "test_schema", "test_table");
+
+        let with_comment = |name: &str, data_type, comment: &str| {
+            let mut column_schema = ColumnSchema::new(name, data_type, true);
+            column_schema
+                .mut_metadata()
+                .insert(COMMENT_KEY.to_string(), comment.to_string());
+            column_schema
+        };
+        let region_column_metadatas = vec![
+            ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 1,
+            },
+            ColumnMetadata {
+                column_schema: with_comment("a", ConcreteDataType::string_datatype(), "old"),
+                semantic_type: SemanticType::Tag,
+                column_id: 2,
+            },
+            ColumnMetadata {
+                column_schema: with_comment("b", ConcreteDataType::string_datatype(), "removed"),
+                semantic_type: SemanticType::Tag,
+                column_id: 3,
+            },
+            ColumnMetadata {
+                column_schema: with_comment("c", ConcreteDataType::int32_datatype(), "new"),
+                semantic_type: SemanticType::Field,
+                column_id: 4,
+            },
+        ];
+        let mut name_to_ids = name_to_ids;
+        name_to_ids.insert("c".to_string(), 4);
+
+        let new_table_meta = build_table_meta_from_column_metadatas(
+            100,
+            table_ref,
+            &table_meta,
+            Some(name_to_ids),
+            &region_column_metadatas,
+        )
+        .unwrap();
+
+        let comments = new_table_meta
+            .schema
+            .column_schemas()
+            .iter()
+            .map(|c| (c.name.as_str(), c.column_comment().map(String::as_str)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            comments,
+            vec![
+                ("ts", None),
+                ("a", Some("set by COMMENT ON")),
+                ("b", None),
+                ("c", Some("new")),
+            ]
+        );
     }
 
     #[test]

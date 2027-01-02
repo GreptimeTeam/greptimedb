@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use indexmap::IndexMap;
 use opentelemetry_proto::tonic::common::v1::any_value;
 use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use opentelemetry_proto::tonic::trace::v1::{Span, TracesData};
@@ -22,7 +23,7 @@ use serde_json::{Value, json};
 use crate::otlp::trace::KEY_SERVICE_NAME;
 
 pub fn summarize(traces: TracesData) -> Vec<Value> {
-    let mut by_trace: BTreeMap<&[u8], Vec<(&str, &Span)>> = BTreeMap::new();
+    let mut by_trace: IndexMap<&[u8], Vec<(&str, &Span)>> = IndexMap::new();
     for resource in &traces.resource_spans {
         let service = resource
             .resource
@@ -112,6 +113,20 @@ pub fn summarize(traces: TracesData) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_summaries_preserve_first_seen_order() {
+        let newer = "ffffffffffffffffffffffffffffffff";
+        let older = "00000000000000000000000000000001";
+        let traces = serde_json::from_value(json!({"resourceSpans":[{"scopeSpans":[{"spans":[
+            {"traceId": newer, "startTimeUnixNano":"20", "endTimeUnixNano":"30"},
+            {"traceId": older, "startTimeUnixNano":"10", "endTimeUnixNano":"15"}
+        ]}]}]}))
+        .unwrap();
+        let summaries = summarize(traces);
+        assert_eq!(summaries[0]["traceId"], newer);
+        assert_eq!(summaries[1]["traceId"], older);
+    }
 
     #[test]
     fn test_summary_roots_and_orphans() {
