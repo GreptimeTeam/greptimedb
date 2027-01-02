@@ -1541,8 +1541,13 @@ async fn test_skip_wal_updates_metadata_before_all_replicas() {
 async fn prepare_alter_table_procedure(
     node_manager: NodeManagerRef,
 ) -> (AlterTableProcedure, ProcedureId) {
+    prepare_alter_table_procedure_in_context(new_ddl_context(node_manager)).await
+}
+
+async fn prepare_alter_table_procedure_in_context(
+    ddl_context: DdlContext,
+) -> (AlterTableProcedure, ProcedureId) {
     common_telemetry::init_default_ut_logging();
-    let ddl_context = new_ddl_context(node_manager);
     let table_id = 1024;
     let table_name = "foo";
     let task = test_create_table_task(table_name, table_id);
@@ -1682,14 +1687,15 @@ async fn test_on_submit_alter_request_with_all_failure_retrybale() {
         .await
         .unwrap_err();
     assert!(err.is_retry_later());
-    assert!(err.need_clean_poisons());
+    // Potentially submitted errors must keep the poison in case a datanode applied the alter.
+    assert!(!err.need_clean_poisons());
     // submits again
     let err = procedure
         .submit_alter_region_requests(procedure_id, provider.as_ref())
         .await
         .unwrap_err();
     assert!(err.is_retry_later());
-    assert!(err.need_clean_poisons());
+    assert!(!err.need_clean_poisons());
 }
 
 #[tokio::test]
@@ -1706,7 +1712,7 @@ async fn test_on_submit_alter_request_with_all_failure_non_retrybale() {
         .unwrap_err();
     assert_matches!(err, Error::AbortProcedure { .. });
     assert!(!err.is_retry_later());
-    assert!(err.need_clean_poisons());
+    assert!(!err.need_clean_poisons());
 
     // submits again
     let err = procedure
@@ -1715,7 +1721,254 @@ async fn test_on_submit_alter_request_with_all_failure_non_retrybale() {
         .unwrap_err();
     assert_matches!(err, Error::AbortProcedure { .. });
     assert!(!err.is_retry_later());
-    assert!(err.need_clean_poisons());
+    assert!(!err.need_clean_poisons());
+}
+
+#[derive(Debug)]
+struct NotSubmittedError {
+    retryable: bool,
+    may_have_been_submitted: bool,
+}
+
+impl std::fmt::Display for NotSubmittedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "request not submitted")
+    }
+}
+
+impl std::error::Error for NotSubmittedError {}
+
+impl common_error::ext::StackError for NotSubmittedError {
+    fn debug_fmt(&self, _layer: usize, buf: &mut Vec<String>) {
+        buf.push(self.to_string());
+    }
+
+    fn next(&self) -> Option<&dyn common_error::ext::StackError> {
+        None
+    }
+}
+
+impl ErrorExt for NotSubmittedError {
+    fn status_code(&self) -> StatusCode {
+        if self.retryable {
+            StatusCode::Internal
+        } else {
+            StatusCode::InvalidArguments
+        }
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn retry_hint(&self) -> common_error::ext::RetryHint {
+        if self.retryable {
+            common_error::ext::RetryHint::Retryable
+        } else {
+            common_error::ext::RetryHint::NonRetryable
+        }
+    }
+
+    fn submission_disposition(&self) -> common_error::ext::SubmissionDisposition {
+        if self.may_have_been_submitted {
+            common_error::ext::SubmissionDisposition::PotentiallySubmitted
+        } else {
+            common_error::ext::SubmissionDisposition::NotSubmitted
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AllUnsubmittedDatanodeHandler {
+    retryable: bool,
+    first_attempt_uncertain: Option<Arc<AtomicBool>>,
+    /// When set, only this peer returns `NotSubmitted`; other peers return `PotentiallySubmitted`.
+    unsubmitted_peer_id: Option<u64>,
+}
+
+#[async_trait::async_trait]
+impl crate::test_util::MockDatanodeHandler for AllUnsubmittedDatanodeHandler {
+    async fn handle(&self, peer: &Peer, _request: RegionRequest) -> Result<RegionResponse> {
+        let may_have_been_submitted = self
+            .first_attempt_uncertain
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || self
+                .unsubmitted_peer_id
+                .is_some_and(|only_id| peer.id != only_id);
+        Err(Error::External {
+            source: common_error::ext::BoxedError::new(NotSubmittedError {
+                retryable: self.retryable,
+                may_have_been_submitted,
+            }),
+            location: snafu::Location::default(),
+        })
+    }
+
+    async fn handle_query(
+        &self,
+        _peer: &Peer,
+        _request: common_query::request::QueryRequest,
+    ) -> Result<common_recordbatch::SendableRecordBatchStream> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn test_on_submit_alter_request_all_unsubmitted_cleans_poisons() {
+    for retryable in [true, false] {
+        let node_manager = Arc::new(MockDatanodeManager::new(AllUnsubmittedDatanodeHandler {
+            retryable,
+            first_attempt_uncertain: None,
+            unsubmitted_peer_id: None,
+        }));
+        let provider = Arc::new(MockContextProvider::default());
+        let (mut procedure, procedure_id) = prepare_alter_table_procedure(node_manager).await;
+        let err = procedure
+            .submit_alter_region_requests(procedure_id, provider.as_ref())
+            .await
+            .unwrap_err();
+        assert_eq!(err.is_retry_later(), retryable);
+        assert!(err.need_clean_poisons());
+    }
+}
+
+#[tokio::test]
+async fn test_mixed_unsubmitted_and_potentially_submitted_keeps_poison() {
+    for retryable in [true, false] {
+        let node_manager = Arc::new(MockDatanodeManager::new(AllUnsubmittedDatanodeHandler {
+            retryable,
+            first_attempt_uncertain: None,
+            unsubmitted_peer_id: Some(1),
+        }));
+        let provider = Arc::new(MockContextProvider::default());
+        let (mut procedure, procedure_id) = prepare_alter_table_procedure(node_manager).await;
+        let err = procedure
+            .submit_alter_region_requests(procedure_id, provider.as_ref())
+            .await
+            .unwrap_err();
+        assert_eq!(err.is_retry_later(), retryable);
+        assert!(!err.need_clean_poisons());
+    }
+}
+
+#[tokio::test]
+async fn test_unsubmitted_retry_keeps_poison_after_ambiguous_dispatch() {
+    for retryable in [true, false] {
+        let uncertain = Arc::new(AtomicBool::new(true));
+        let node_manager = Arc::new(MockDatanodeManager::new(AllUnsubmittedDatanodeHandler {
+            retryable,
+            first_attempt_uncertain: Some(uncertain.clone()),
+            unsubmitted_peer_id: None,
+        }));
+        let ddl_context = new_ddl_context(node_manager);
+        let provider = MockContextProvider::default();
+        let (mut procedure, procedure_id) =
+            prepare_alter_table_procedure_in_context(ddl_context.clone()).await;
+
+        for _ in 0..2 {
+            let err = procedure
+                .submit_alter_region_requests(procedure_id, &provider)
+                .await
+                .unwrap_err();
+            assert_eq!(err.is_retry_later(), retryable);
+            assert!(!err.need_clean_poisons());
+            uncertain.store(false, Ordering::Relaxed);
+        }
+
+        let mut restored =
+            AlterTableProcedure::from_json(&procedure.dump().unwrap(), ddl_context).unwrap();
+        let err = restored
+            .submit_alter_region_requests(procedure_id, &provider)
+            .await
+            .unwrap_err();
+        assert_eq!(err.is_retry_later(), retryable);
+        assert!(!err.need_clean_poisons());
+    }
+}
+
+#[tokio::test]
+async fn test_region_first_alter_defers_poison_cleanup_until_metadata_commits() {
+    let node_manager = Arc::new(MockDatanodeManager::new(
+        crate::ddl::test_util::datanode_handler::NaiveDatanodeHandler,
+    ));
+    let provider = Arc::new(MockContextProvider::default());
+    let (mut procedure, procedure_id) = prepare_alter_table_procedure(node_manager).await;
+    let status = procedure
+        .submit_alter_region_requests(procedure_id, provider.as_ref())
+        .await
+        .unwrap();
+    assert_matches!(
+        status,
+        Status::Executing {
+            persist: true,
+            clean_poisons: false,
+        }
+    );
+    let status = procedure.on_update_metadata().await.unwrap();
+    assert_matches!(
+        status,
+        Status::Executing {
+            persist: true,
+            clean_poisons: true,
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_region_first_alter_keeps_poison_when_catalog_write_fails() {
+    use crate::kv_backend::memory::MemoryKvBackend;
+    use crate::kv_backend::read_only::ReadOnlyKvBackend;
+    use crate::test_util::new_ddl_context_with_kv_backend;
+
+    let nodes = Arc::new(MockDatanodeManager::new(
+        crate::ddl::test_util::datanode_handler::NaiveDatanodeHandler,
+    ));
+    let kv = Arc::new(MemoryKvBackend::new());
+    let writable = new_ddl_context_with_kv_backend(nodes.clone(), kv.clone());
+    let (mut procedure, procedure_id) =
+        prepare_alter_table_procedure_in_context(writable.clone()).await;
+    let before_dispatch = procedure.dump().unwrap();
+    let provider = MockContextProvider::default();
+    let status = procedure
+        .submit_alter_region_requests(procedure_id, &provider)
+        .await
+        .unwrap();
+    assert!(!status.need_clean_poisons());
+
+    let readonly = new_ddl_context_with_kv_backend(nodes, Arc::new(ReadOnlyKvBackend::new(kv)));
+    let mut restored =
+        AlterTableProcedure::from_json(&procedure.dump().unwrap(), readonly).unwrap();
+    let err = restored.on_update_metadata().await.unwrap_err();
+    assert_matches!(err, Error::ReadOnlyKvBackend { .. });
+    assert!(!err.need_clean_poisons());
+    let key = table_poison_key(1024).to_string();
+    assert_eq!(
+        provider.poison_manager().get_poison(&key).await.unwrap(),
+        Some(procedure_id.to_string())
+    );
+    let catalog = writable
+        .table_metadata_manager
+        .table_info_manager()
+        .get(1024)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        catalog
+            .table_info
+            .meta
+            .schema
+            .column_schema_by_name("cpu")
+            .is_some()
+    );
+
+    let mut competing = AlterTableProcedure::from_json(&before_dispatch, writable).unwrap();
+    let err = competing
+        .submit_alter_region_requests(ProcedureId::random(), &provider)
+        .await
+        .unwrap_err();
+    assert_matches!(err, Error::PutPoison { .. });
 }
 
 #[tokio::test]

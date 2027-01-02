@@ -199,13 +199,13 @@ impl AlterTableExecutor {
         Ok(())
     }
 
-    /// Alters regions on the datanode nodes.
+    /// Alters regions on the datanode nodes, returning whether every request was known to be unsubmitted.
     pub(crate) async fn on_alter_regions(
         &self,
         node_manager: &NodeManagerRef,
         region_routes: &[RegionRoute],
         kind: Option<alter_request::Kind>,
-    ) -> Vec<Result<RegionResponse>> {
+    ) -> (Vec<Result<RegionResponse>>, bool) {
         self.dispatch_alter_region_requests(node_manager, region_routes, kind, false)
             .await
     }
@@ -219,6 +219,7 @@ impl AlterTableExecutor {
     ) -> Vec<Result<RegionResponse>> {
         self.dispatch_alter_region_requests(node_manager, region_routes, kind, true)
             .await
+            .0
     }
 
     async fn dispatch_alter_region_requests(
@@ -227,7 +228,7 @@ impl AlterTableExecutor {
         region_routes: &[RegionRoute],
         kind: Option<alter_request::Kind>,
         include_followers: bool,
-    ) -> Vec<Result<RegionResponse>> {
+    ) -> (Vec<Result<RegionResponse>>, bool) {
         let region_distribution = region_distribution(region_routes);
         let mut peers = find_leaders(region_routes)
             .into_iter()
@@ -268,18 +269,26 @@ impl AlterTableExecutor {
                 let peer = peer.clone();
 
                 alter_region_tasks.push(async move {
-                    requester
-                        .handle(request)
-                        .await
-                        .map_err(add_peer_context_if_needed(peer))
+                    let result = requester.handle(request).await;
+                    let unsubmitted = matches!(
+                        &result,
+                        Err(err)
+                            if common_error::ext::ErrorExt::submission_disposition(err)
+                                == common_error::ext::SubmissionDisposition::NotSubmitted
+                    );
+                    (
+                        result.map_err(add_peer_context_if_needed(peer)),
+                        unsubmitted,
+                    )
                 });
             }
         }
 
-        future::join_all(alter_region_tasks)
-            .await
-            .into_iter()
-            .collect::<Vec<_>>()
+        let pairs = future::join_all(alter_region_tasks).await;
+        let all_unsubmitted =
+            !pairs.is_empty() && pairs.iter().all(|(_, unsubmitted)| *unsubmitted);
+        let results = pairs.into_iter().map(|(result, _)| result).collect();
+        (results, all_unsubmitted)
     }
 
     /// Invalidates cache for the table.
