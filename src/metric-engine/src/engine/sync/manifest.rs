@@ -26,12 +26,10 @@ use crate::error::{
 use crate::utils;
 
 impl MetricEngineInner {
-    /// Syncs the region from the given manifest information (leader-follower scenario).
+    /// Syncs a follower's data and metadata manifests and returns newly opened logical regions.
     ///
-    /// This operation:
-    /// 1. Syncs the metadata region manifest to the target version.
-    /// 2. Syncs the data region manifest to the target version.
-    /// 3. Recovers states and returns newly opened logical regions (if metadata was synced)
+    /// A retry recovers logical regions only when metadata advances. If the data
+    /// sync fails, the follower must still have its previous metadata version.
     pub async fn sync_region_from_manifest(
         &self,
         region_id: RegionId,
@@ -42,8 +40,19 @@ impl MetricEngineInner {
             MetricManifestInfoSnafu { region_id }
         );
 
+        let data_region_id = utils::to_data_region_id(region_id);
+        let data_manifest_version = manifest_info.data_manifest_version();
+        let data_flushed_entry_id = manifest_info.data_flushed_entry_id();
+        let data_region_manifest =
+            RegionManifestInfo::mito(data_manifest_version, data_flushed_entry_id, 0);
+        let data_synced = self
+            .mito
+            .sync_region(data_region_id, data_region_manifest.into())
+            .await
+            .context(MitoSyncOperationSnafu)?
+            .is_data_synced();
+
         let metadata_region_id = utils::to_metadata_region_id(region_id);
-        // checked by ensure above
         let metadata_manifest_version = manifest_info
             .metadata_manifest_version()
             .unwrap_or_default();
@@ -59,19 +68,6 @@ impl MetricEngineInner {
             .context(MitoSyncOperationSnafu)?
             .is_data_synced();
 
-        let data_region_id = utils::to_data_region_id(region_id);
-        let data_manifest_version = manifest_info.data_manifest_version();
-        let data_flushed_entry_id = manifest_info.data_flushed_entry_id();
-        let data_region_manifest =
-            RegionManifestInfo::mito(data_manifest_version, data_flushed_entry_id, 0);
-
-        let data_synced = self
-            .mito
-            .sync_region(data_region_id, data_region_manifest.into())
-            .await
-            .context(MitoSyncOperationSnafu)?
-            .is_data_synced();
-
         if !metadata_synced {
             return Ok(SyncRegionFromResponse::Metric {
                 metadata_synced,
@@ -81,8 +77,6 @@ impl MetricEngineInner {
         }
 
         let now = Instant::now();
-        // Recovers the states from the metadata region
-        // if the metadata manifest version is updated.
         let physical_region_options = *self
             .state
             .read()
@@ -114,20 +108,27 @@ impl MetricEngineInner {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::time::{Duration, Instant};
 
     use api::v1::SemanticType;
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use common_query::prelude::greptime_timestamp;
     use common_telemetry::info;
     use datatypes::data_type::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use store_api::metadata::ColumnMetadata;
-    use store_api::region_engine::{RegionEngine, RegionManifestInfo};
+    use store_api::region_engine::{
+        RegionEngine, RegionManifestInfo, RegionRole, SyncRegionFromResponse,
+    };
     use store_api::region_request::{
-        AddColumn, AlterKind, RegionAlterRequest, RegionFlushRequest, RegionRequest,
+        AddColumn, AlterKind, RegionAlterRequest, RegionCatchupRequest, RegionFlushRequest,
+        RegionRequest,
     };
     use store_api::storage::RegionId;
 
     use crate::test_util::TestEnv;
+    use crate::utils;
 
     #[tokio::test]
     async fn test_sync_region_with_new_created_logical_regions() {
@@ -173,6 +174,73 @@ mod tests {
         assert!(response.is_metric());
         let new_opened_logical_region_ids = response.new_opened_logical_region_ids().unwrap();
         assert!(new_opened_logical_region_ids.is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::data_busy(false)]
+    #[case::metadata_busy(true)]
+    #[tokio::test]
+    async fn test_sync_retry_registers_logical_region(#[case] metadata_busy: bool) {
+        let mut env = TestEnv::with_prefix("sync-retry").await;
+        let physical = env.default_physical_region_id();
+        let logical = env.default_logical_region_id();
+        env.create_physical_region(physical, &TestEnv::default_table_dir(), vec![])
+            .await;
+        let (mito, follower) = env.create_follower_engine().await;
+
+        // A demoted region still waiting for its first Leader lease refuses Sync.
+        let blocked = if metadata_busy {
+            utils::to_metadata_region_id(physical)
+        } else {
+            utils::to_data_region_id(physical)
+        };
+        mito.require_write_lease();
+        mito.renew_node_lease(Instant::now() + Duration::from_secs(60));
+        let catchup = RegionCatchupRequest {
+            set_writable: true,
+            ..Default::default()
+        };
+        mito.handle_request(blocked, RegionRequest::Catchup(catchup))
+            .await
+            .unwrap();
+        mito.set_region_role(blocked, RegionRole::Follower).unwrap();
+
+        // Adding the first tag changes the data schema as well as the logical metadata.
+        env.create_logical_region(physical, logical).await;
+        let leader = env.metric();
+        leader
+            .handle_request(
+                physical,
+                RegionRequest::Flush(RegionFlushRequest::default()),
+            )
+            .await
+            .unwrap();
+        let target = leader.region_statistic(physical).unwrap().manifest;
+        let sync = || follower.sync_region(physical, target.clone().into());
+
+        let err = sync().await.unwrap_err();
+        assert_eq!(StatusCode::RegionBusy, err.status_code());
+        assert!(!follower.is_logical_region(logical));
+
+        // Confirm the promotion and return to Follower before retrying the same versions.
+        mito.set_region_role(blocked, RegionRole::Leader).unwrap();
+        mito.set_region_role(blocked, RegionRole::Follower).unwrap();
+        let SyncRegionFromResponse::Metric {
+            metadata_synced,
+            data_synced,
+            new_opened_logical_region_ids,
+        } = sync().await.unwrap()
+        else {
+            panic!("expected a metric sync response");
+        };
+        assert_eq!(vec![logical], new_opened_logical_region_ids);
+        assert!(follower.is_logical_region(logical));
+        assert!(metadata_synced);
+        // When metadata was busy, data already reached its target on the first attempt.
+        assert_eq!(!metadata_busy, data_synced);
+
+        let repeated = sync().await.unwrap();
+        assert_eq!(Some(vec![]), repeated.new_opened_logical_region_ids());
     }
 
     fn test_alter_logical_region_request() -> RegionAlterRequest {

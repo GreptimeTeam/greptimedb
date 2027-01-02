@@ -156,6 +156,19 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         let original_manifest_version = region.region_ctx.manifest_version().await;
+        let version = region.version();
+        // A demotion or WAL replay can leave a Follower with unflushed rows.
+        // Sync builds an empty memtable, so refuse an advance before installing
+        // any part of the new manifest. A satisfied request needs no replacement.
+        if !version.memtables.is_empty() {
+            let result = if request.manifest_version <= original_manifest_version {
+                Ok((original_manifest_version, false))
+            } else {
+                RegionBusySnafu { region_id }.fail()
+            };
+            let _ = sender.send(result);
+            return;
+        }
         let manifest = match region
             .region_ctx
             .install_manifest_to(request.manifest_version)
@@ -167,18 +180,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return;
             }
         };
-        let version = region.version();
         let mut region_options = version.options.clone();
         let old_format = region_options.sst_format.unwrap_or_default();
         // Updates the region options with the manifest.
         sanitize_region_options(&manifest, &mut region_options);
-        if !version.memtables.is_empty() {
-            let current = region.version_control.current();
-            warn!(
-                "Region {} memtables is not empty, which should not happen, manifest version: {}, last entry id: {}",
-                region.region_id, manifest.manifest_version, current.last_entry_id
-            );
-        }
 
         // We should sanitize the region options before creating a new memtable.
         let memtable_builder = if old_format != region_options.sst_format.unwrap_or_default() {
