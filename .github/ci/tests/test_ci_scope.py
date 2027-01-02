@@ -236,6 +236,11 @@ class UncoveredChangeTests(ScopeTestCase):
         self.assertTrue(plan["suites"]["export-import-v2"]["run"])
         self.assertTrue(plan["suites"]["fuzz-chaos/migration"]["run"])
 
+    def test_secure_fs_changes_run_export_import_suite(self):
+        plan = self.plan([file_entry("src/opendal-secure-fs/src/lib.rs")])
+        self.assertFalse(plan["full"])
+        self.assertTrue(plan["suites"]["export-import-v2"]["run"])
+
     def test_exempt_trees_do_not_widen(self):
         plan = self.plan(
             [file_entry("src/promql/src/lib.rs"), file_entry("src/flow/src/lib.rs")]
