@@ -1086,6 +1086,53 @@ async fn test_node_lease_fences_wal_and_renews_without_region_grants() {
     engine.stop().await.unwrap();
 }
 
+/// A region that closed while its acknowledged rows were not durable yet opens again with them,
+/// and does not open if they cannot become durable.
+#[rstest]
+#[case::durable(false)]
+#[case::lost(true)]
+#[tokio::test]
+async fn test_reopened_region_waits_for_acknowledged_rows(#[case] lost: bool) {
+    let mut env = TestEnv::with_prefix("reopen-waits-for-rows").await;
+    let (engine, log_store) = env
+        .create_engine_with_object_store_wal(MitoConfig::default(), &held_wal_config())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let table_dir = create_region_with_rows(&engine, region_id, 0, 3).await;
+    close_region(&engine, region_id).await;
+
+    let open = RegionRequest::Open(open_request(table_dir));
+    let mut open = std::pin::pin!(engine.handle_request(region_id, open));
+    tokio::select! {
+        biased;
+        opened = &mut open => {
+            opened.unwrap();
+            let rows = count_rows(&engine, region_id).await;
+            panic!("the region opened with {rows} rows before they were durable");
+        }
+        waiting = tokio::time::timeout(Duration::from_secs(10), log_store.wait_for_durability_waits(1)) => {
+            waiting.unwrap().unwrap()
+        }
+    }
+    if lost {
+        log_store.crash().await;
+        let error = open.await.unwrap_err();
+        assert!(
+            matches!(
+                error.as_any().downcast_ref::<Error>(),
+                Some(Error::OpenRegion { source, .. })
+                    if matches!(source.as_ref(), Error::WaitWalDurable { .. })
+            ),
+            "{error:?}"
+        );
+        assert!(engine.get_region(region_id).is_none());
+        return;
+    }
+    log_store.seal_open_batch().await.unwrap();
+    open.await.unwrap();
+    assert_eq!(3, count_rows(&engine, region_id).await);
+}
+
 #[tokio::test]
 async fn test_wait_region_durable() {
     let mut env = TestEnv::with_prefix("wait-region-durable").await;
@@ -2814,8 +2861,13 @@ async fn test_region_change_during_reload_drops_reloaded_instance(#[case] reopen
 
     close_region(&engine, region_id).await;
     let reopened = if reopen {
-        let open = RegionRequest::Open(open_request(table_dir));
-        engine.handle_request(region_id, open).await.unwrap();
+        let mut open = open_request(table_dir);
+        // A replay would wait for the batch that holds the reload.
+        open.skip_wal_replay = true;
+        engine
+            .handle_request(region_id, RegionRequest::Open(open))
+            .await
+            .unwrap();
         engine.get_region(region_id)
     } else {
         None

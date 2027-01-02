@@ -675,6 +675,11 @@ impl RegionOpener {
             .max(flushed_entry_id);
         let topic_latest_entry_id = if !self.skip_wal_replay {
             check_wal_history(wal, &provider, &version_control.current().version).await?;
+            // The replay reads only what the log store has made durable. A region that closed in
+            // this process may have acknowledged entries that are not durable yet.
+            wal.durability_barrier(region_id, &provider)
+                .wait(EntryId::MAX)
+                .await?;
             let node_id = self.file_ref_manager.node_id();
             let replay_start = replay_from_entry_id.max(manifest.wal_replay_start(node_id));
             info!(
