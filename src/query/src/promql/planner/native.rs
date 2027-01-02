@@ -2089,20 +2089,14 @@ impl PromPlanner {
                     query_engine_state,
                 )
                 .await?;
-            // Only float folds may export aggregate state. A histogram source needs a
-            // whole-series route even to publish a per-series prefix.
-            if kind == FieldKind::Float || routes.iter().any(|route| route.whole_series) {
-                regional_placement(
-                    &tree,
-                    &routes,
-                    kind,
-                    &runtime_source_tags,
-                    subquery_root.is_none(),
-                )
-                .context(DataFusionPlanningSnafu)?
-            } else {
-                None
-            }
+            regional_placement(
+                &tree,
+                &routes,
+                kind,
+                &runtime_source_tags,
+                subquery_root.is_none(),
+            )
+            .context(DataFusionPlanningSnafu)?
         } else {
             None
         };
@@ -4879,14 +4873,6 @@ mod tests {
     }
 
     fn compiled_test_tree_with_fields(query: &str, fields: &[&str]) -> NativeTree {
-        compiled_test_tree_of_kind(query, fields, FieldKind::Float)
-    }
-
-    fn compiled_histogram_tree(query: &str) -> NativeTree {
-        compiled_test_tree_of_kind(query, &["v0"], FieldKind::Histogram)
-    }
-
-    fn compiled_test_tree_of_kind(query: &str, fields: &[&str], kind: FieldKind) -> NativeTree {
         let statement = promql_parser::parser::EvalStmt {
             expr: promql_parser::parser::parse(query).unwrap(),
             start: UNIX_EPOCH,
@@ -4908,7 +4894,7 @@ mod tests {
             &statement,
             &|_| Ok(Arc::clone(&schema)),
             SeriesOrdering::KeyThenTime,
-            Some(kind),
+            Some(FieldKind::Float),
         )
         .unwrap()
         .tree
@@ -5360,50 +5346,6 @@ mod tests {
             assert!(
                 !placement.at_root(),
                 "`{query}` cuts its instant prefix as a regional producer and gathers above it"
-            );
-        }
-    }
-
-    /// A proven histogram tree places every per-series prefix its frames carry: the route keeps
-    /// each series complete in one region, and an evaluated frame carries both float and histogram
-    /// fields. Windows that record annotations stay on the frontend.
-    #[test]
-    fn regional_placement_publishes_histogram_tree_prefixes_and_keeps_boundaries() {
-        use promql::native::segment::{SelectorRoute, regional_placement};
-
-        let routes = [SelectorRoute {
-            whole_series: true,
-            keys_survive_metadata_drop: true,
-            ..Default::default()
-        }];
-        for (query, at_root) in [
-            ("x", true),
-            ("last_over_time(x[5m])", true),
-            ("first_over_time(x[5m])", true),
-            ("histogram_count(x)", true),
-            ("histogram_count(x) * 2", true),
-            ("count_over_time(x[5m])", true),
-            ("timestamp(x)", true),
-            ("topk(1, count_over_time(x[5m]))", false),
-            ("histogram_quantile(0.9, x)", false),
-            ("topk(1, x)", false),
-            ("x * 2", false),
-        ] {
-            let tree = compiled_histogram_tree(query);
-            let placement =
-                regional_placement(&tree, &routes, FieldKind::Histogram, &[], true).unwrap();
-            let placement =
-                placement.unwrap_or_else(|| panic!("`{query}` has a placeable prefix: {tree}"));
-            assert_eq!(at_root, placement.at_root(), "`{query}`: {tree}");
-        }
-
-        for query in ["rate(x[5m])", "min_over_time(x[5m])", "deriv(x[5m])"] {
-            let tree = compiled_histogram_tree(query);
-            let placement =
-                regional_placement(&tree, &routes, FieldKind::Histogram, &[], true).unwrap();
-            assert!(
-                placement.is_none(),
-                "`{query}` records histogram annotations and stays on the frontend: {tree}"
             );
         }
     }

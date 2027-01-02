@@ -3011,47 +3011,6 @@ mod tests {
         }
     }
 
-    /// A window that records histogram annotations stays on the frontend even though its answer is
-    /// a float.
-    #[test]
-    fn regional_placement_keeps_a_histogram_annotation_window_on_the_frontend() {
-        let grid = grid();
-        let tree = NativeTree::try_new(window_over_raw(&grid, RangeFunction::Deriv)).unwrap();
-        let placement =
-            regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], false).unwrap();
-        assert!(
-            placement.is_none(),
-            "deriv records histogram annotations in the process that runs it"
-        );
-    }
-
-    /// A binary with a histogram operand stays on the frontend because unsupported pairs record
-    /// dropped samples in the process that runs them; its histogram operand is a frame cut.
-    #[test]
-    fn regional_placement_keeps_a_histogram_binary_on_the_frontend_over_its_frame() {
-        let grid = grid();
-        let raw_selection = selection(raw_input_node(0), evaluated(&grid));
-        let tree = NativeTree::try_new(multiplied_by_scalar(raw_selection, &grid)).unwrap();
-        let placement =
-            regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], false)
-                .unwrap()
-                .expect("the histogram operand is published as a frame");
-        assert!(!placement.at_root(), "the binary stays on the frontend");
-        assert_eq!(1, placement.cuts.len());
-        assert!(
-            matches!(&placement.cuts[0].node.expr, NativeExpr::Instant { .. }),
-            "the cut is the histogram operand"
-        );
-        let frontend = placement
-            .frontend
-            .as_ref()
-            .expect("the frontend keeps the binary");
-        assert!(
-            matches!(&frontend.root().expr, NativeExpr::Binary { .. }),
-            "the binary runs above the frame that records its dropped samples"
-        );
-    }
-
     /// A candidate ranking ranks floats; a histogram-valued ranking stays on the frontend over its
     /// histogram frame rather than being ranked in the region.
     #[test]

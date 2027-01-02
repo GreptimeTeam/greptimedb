@@ -2607,6 +2607,8 @@ mod tests {
                 "10",
             ),
             ("hist_metric", "Instant:", None, "10"),
+            ("timestamp(hist_metric)", " timestamp", None, "10"),
+            ("histogram_count(hist_metric) * 2", "Binary: *", None, "10"),
             (
                 "topk(1, hist_metric)",
                 "Instant:",
@@ -2702,6 +2704,12 @@ mod tests {
                 producer.tree().to_string().contains(prefix),
                 "{query}: the regional producer evaluates `{prefix}`: {display}"
             );
+            if query == "topk(1, hist_metric)" {
+                assert!(
+                    topk_candidates(&plan).is_empty(),
+                    "{query}: a histogram ranking is not a regional candidate: {display}"
+                );
+            }
             if let Some(consumer) = consumer {
                 let rows = fused
                     .iter()
@@ -2715,27 +2723,6 @@ mod tests {
                 );
             }
         }
-
-        // A histogram-valued ranking is not a regional candidate: the frontend keeps the ranking
-        // over the histogram frame the region publishes.
-        let query = "topk(1, hist_metric)";
-        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
-        let display = plan.display_indent().to_string();
-        assert!(
-            topk_candidates(&plan).is_empty(),
-            "{query}: a histogram ranking is not a regional candidate: {display}"
-        );
-        let producer = fused_series_nodes(&plan)
-            .into_iter()
-            .find(|node| {
-                node.format() == promql::extension_plan::FusedOutputFormat::SeriesFrame
-                    && matches!(node.children(), [LogicalPlan::TableScan(_)])
-            })
-            .unwrap_or_else(|| panic!("{query}: the histogram prefix producer: {display}"));
-        assert!(
-            !producer.tree().to_string().contains("Vector: topk"),
-            "{query}: the ranking stays on the frontend: {display}"
-        );
 
         // An annotated histogram window stays on the frontend, and a consumer above it reads the
         // raw source instead of evaluating the window in the regions.

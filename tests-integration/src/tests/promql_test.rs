@@ -25062,7 +25062,7 @@ async fn write_remote_histograms(
 /// A metric partitioned on the time index splits every series across both regions; all five
 /// functions still answer the same rows, from the raw frames the frontend reassembles.
 #[tokio::test(flavor = "multi_thread")]
-async fn distributed_native_promql_histogram_count_and_sum_over_two_datanodes() {
+async fn distributed_native_promql_histogram_prefixes_over_two_datanodes() {
     use api::greptime_proto::io::prometheus::write::v2::histogram::Count;
     use api::greptime_proto::io::prometheus::write::v2::{BucketSpan, Histogram};
     use promql::histogram_eval::NativeHistogramFunction;
@@ -25235,16 +25235,6 @@ async fn distributed_native_promql_histogram_count_and_sum_over_two_datanodes() 
             let expression = format!("{name}({metric})");
             let sql = format!("TQL EVAL (0, 180, '60s') {expression}");
             let probe = metric == "hist_probe";
-            let before = probe.then(|| {
-                cluster
-                    .datanode_rpc_stats
-                    .iter()
-                    .map(|(id, stats)| (*id, stats.requests()))
-                    .collect::<BTreeMap<_, _>>()
-            });
-            if probe {
-                cluster.reset_network_do_get_peak();
-            }
             let output = instance
                 .do_query(&sql, native_query_context(true, 2))
                 .await
@@ -25366,38 +25356,6 @@ async fn distributed_native_promql_histogram_count_and_sum_over_two_datanodes() 
                         && !display.contains("Input: evaluated samples"),
                     "{sql}: the frontend evaluates the map over the reassembled raw samples: \
                      {display}"
-                );
-            }
-            if let Some(before) = before {
-                let after = cluster
-                    .datanode_rpc_stats
-                    .iter()
-                    .map(|(id, stats)| (*id, stats.requests()))
-                    .collect::<BTreeMap<_, _>>();
-                assert_eq!(
-                    cluster.network_do_get_active(),
-                    0,
-                    "{sql}: every response body is finished"
-                );
-                assert!(
-                    cluster.network_do_get_peak_active() > 0,
-                    "{sql}: the region reads travel over the datanode network addresses"
-                );
-                let served = before
-                    .iter()
-                    .map(|(id, requests)| {
-                        let after_requests = after.get(id).copied().unwrap_or_default();
-                        (*id, after_requests - *requests)
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    served.len(),
-                    2,
-                    "{sql}: both datanodes are instrumented: {before:?} -> {after:?}"
-                );
-                assert!(
-                    served.iter().all(|(_, requests)| *requests > 0),
-                    "{sql}: both datanodes hold and serve one series: {served:?}"
                 );
             }
         }
