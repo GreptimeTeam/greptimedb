@@ -237,14 +237,19 @@ fn deduce_json_type(expr: &Expr) -> Result<Option<(&Column, JsonNativeType)>> {
         .args
         .get(2)
         .and_then(|expr| expr.as_literal())
-        .map(|x| x.data_type())
-        .map(|with_type| {
-            JsonNativeType::try_from(&with_type).map_err(|e| plan_datafusion_err!("{e:?}"))
-        })
-        .transpose()?
-        .unwrap_or(JsonNativeType::String);
+        .map(|x| x.data_type());
 
-    let mut root = with_type;
+    // JSON2 has no Float32 leaf, so a Float32 target would read the value as Float64 and round
+    // it twice. Reading the value as Variant defers the only rounding to the requested type.
+    let leaf_type = match with_type {
+        Some(DataType::Float32) => JsonNativeType::Variant,
+        Some(with_type) => {
+            JsonNativeType::try_from(&with_type).map_err(|e| plan_datafusion_err!("{e:?}"))?
+        }
+        None => JsonNativeType::String,
+    };
+
+    let mut root = leaf_type;
     for segment in json_path.paths.into_iter().rev() {
         let name = match segment {
             Path::Root => continue,
@@ -725,6 +730,24 @@ mod tests {
     }
 
     #[test]
+    fn test_float32_target_keeps_leaf_raw() -> Result<()> {
+        let exprs = vec![
+            json_get_expr(col("j"), path_expr("num"), Some(DataType::Float32))?.alias("num_f"),
+            json_get_expr(col("j"), path_expr("count"), Some(DataType::Int64))?.alias("count"),
+        ];
+        let (_, plan) = build_json2_plan(exprs)?;
+
+        let hints = scan_hints(plan)?;
+
+        let expected = JsonNativeType::Object(JsonObjectType::from([
+            ("num".to_string(), JsonNativeType::Variant),
+            ("count".to_string(), JsonNativeType::i64()),
+        ]));
+        assert_eq!(Some(&expected), hints[0].get("j"));
+        Ok(())
+    }
+
+    #[test]
     fn test_deduce_json_type_object_paths() -> Result<()> {
         for paths in [
             ["a.b", r#"$."a"."b""#, r#"["a"]["b"]"#],
@@ -913,6 +936,31 @@ mod tests {
         )]));
 
         assert_eq!(Some((&Column::new_unqualified("k0"), expected)), deduced);
+        Ok(())
+    }
+
+    #[test]
+    fn test_deduce_json_type_float_targets() -> Result<()> {
+        let deduce = |target: DataType| {
+            let expr = json_get_expr(
+                Expr::Column(Column::new_unqualified("k0")),
+                path_expr("num"),
+                Some(target),
+            )?;
+            deduce_json_type(&expr).map(|deduced| deduced.map(|(_, ty)| ty))
+        };
+        let expected = |leaf| {
+            Some(JsonNativeType::Object(JsonObjectType::from([(
+                "num".to_string(),
+                leaf,
+            )])))
+        };
+
+        assert_eq!(
+            expected(JsonNativeType::Variant),
+            deduce(DataType::Float32)?
+        );
+        assert_eq!(expected(JsonNativeType::f64()), deduce(DataType::Float64)?);
         Ok(())
     }
 }

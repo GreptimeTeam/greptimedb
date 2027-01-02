@@ -9024,15 +9024,15 @@ mod tests {
         json_leaf_get(path, Some(ScalarValue::Float32(None)))
     }
 
-    fn two_json_narrow_float_read_columns(sst: &WrittenJsonLeafSst) -> ReadColumns {
+    fn two_json_narrow_float_read_columns(
+        sst: &WrittenJsonLeafSst,
+        leaf: JsonNativeType,
+    ) -> ReadColumns {
         let ts = sst.metadata.time_index_column().column_id;
         ReadColumns::new(vec![0, 1, ts]).with_json_target_types(BTreeMap::from([
             (
                 0,
-                JsonNativeType::Object(JsonObjectType::from([(
-                    "num".to_string(),
-                    JsonNativeType::f64(),
-                )])),
+                JsonNativeType::Object(JsonObjectType::from([("num".to_string(), leaf)])),
             ),
             (1, JsonNativeType::Variant),
         ]))
@@ -9441,17 +9441,22 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::float32_target(JsonNativeType::Variant, vec![0, 2, 3, 5, 7])]
+    #[case::float64_intermediate(JsonNativeType::f64(), vec![0, 3, 5, 7])]
     #[tokio::test]
-    async fn test_json_remainder_narrow_read_rounds_like_the_query() {
+    async fn test_json_remainder_narrow_read_rounds_like_the_query(
+        #[case] leaf: JsonNativeType,
+        #[case] expected: Vec<i64>,
+    ) {
         let sst = two_json_leaf_no_stats_sst().await;
-        let read_cols = two_json_narrow_float_read_columns(&sst);
+        let read_cols = two_json_narrow_float_read_columns(&sst, leaf);
         let metadata_leaf = two_json_remainder_leaf(&sst, "j", "metadata");
         let value_leaf = two_json_remainder_leaf(&sst, "j", "value");
         let status_leaf = two_json_leaf_index(&sst, &["j", "status"]);
         let region_leaf = two_json_leaf_index(&sst, &["j", "region"]);
 
-        // `1.0000000596046448` is below the next `Float32` value on its own, but the nearest
-        // `Float64` is exactly the midpoint and rounds back to `1.0` above the reader.
+        // Row 2 rounds up directly to Float32, but via Float64 it hits the midpoint and rounds down.
         let expr = json_leaf_f32("num").gt(lit(ScalarValue::Float32(Some(1.0))));
         assert_two_json_prefilter(
             &sst,
@@ -9466,7 +9471,7 @@ mod tests {
             read_json_objects(&sst, Predicate::new(vec![expr.clone()]), read_cols.clone()).await;
         let reference = read_json_objects_filtered_above(&sst, expr, read_cols).await;
         assert_eq!(
-            vec![0, 3, 5, 7],
+            expected,
             reference.iter().map(|row| row.0).collect::<Vec<_>>(),
             "the original predicate keeps the rows whose j.num is above one"
         );
