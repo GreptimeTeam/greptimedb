@@ -31,7 +31,7 @@ use datatypes::arrow::datatypes::{DataType, Field, Schema, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::ColumnSchema;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
@@ -3003,6 +3003,40 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
     .await;
     let bytes = store.read(&part_path(&v2, 0)).await.unwrap().to_vec();
     put_part(&store, &v2, &dir, bytes).await;
+    // Chain separate blocks into a single ordered stream. Later occurrences
+    // of the first ID extend both ends, without changing the second ID.
+    let repeated = reader
+        .read_key_rows((ms(10), ms(20)), None)
+        .take(1)
+        .chain(reader.read_key_rows((ms(-10), ms(0)), None).take(1))
+        .chain(reader.read_key_rows((ms(50), ms(70)), None))
+        .boxed();
+    let merged_rows = crate::access_layer::merge_narthex_keys_with_bounds(vec![repeated])
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        merged_rows,
+        [
+            (k1.clone(), (ms(-10), ms(70))),
+            (k2.clone(), (ms(50), ms(70)))
+        ]
+    );
+    // The streaming merge keeps both extrema, even for disjoint lifetimes.
+    let bounded = crate::access_layer::merge_narthex_keys_with_bounds(vec![
+        reader.read_key_rows((ms(50), ms(70)), None),
+        reader.read_key_rows((ms(-10), ms(20)), None),
+    ])
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    assert_eq!(
+        bounded,
+        [
+            (k1.clone(), (ms(-10), ms(70))),
+            (k2.clone(), (ms(-10), ms(70)))
+        ]
+    );
     let merged = narthex::write_series(&layer, None, meta.clone(), &[v1, v2])
         .await
         .unwrap();
