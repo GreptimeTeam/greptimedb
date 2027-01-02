@@ -291,6 +291,9 @@ impl StatementWindowExecutor<'_> {
         let query_id = generate_remote_query_id();
         let collector = promql_annotation_collector(&query_id);
         let mut query_ctx = (*self.query_ctx).clone();
+        if let Some(request_id) = self.query_ctx.remote_query_id() {
+            query_ctx.set_extension(session::hints::PROFILE_QUERY_ID, request_id);
+        }
         query_ctx.set_extension(REMOTE_QUERY_ID_EXTENSION_KEY, query_id);
         (Arc::new(query_ctx), Some(collector))
     }

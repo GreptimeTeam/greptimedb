@@ -12,9 +12,47 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pprof"))]
 pub mod nix;
 
+pub mod token;
+
+enum Attribution {
+    Disabled,
+    Redacted,
+    Unredacted,
+}
+
+static QUERY_ATTRIBUTION: std::sync::OnceLock<Attribution> = std::sync::OnceLock::new();
+
+/// Initialize once when a query engine installs its process-wide task tracer.
+pub fn init_query_attribution(unredacted: bool, install: impl FnOnce() -> bool) {
+    QUERY_ATTRIBUTION.get_or_init(|| {
+        // Darwin can allocate on first TLS access inside SIGPROF.
+        if !cfg!(all(target_os = "linux", feature = "pprof")) || !install() {
+            Attribution::Disabled
+        } else if unredacted {
+            Attribution::Unredacted
+        } else {
+            Attribution::Redacted
+        }
+    });
+}
+
+/// Whether the SQL task tracer is installed in this process.
+pub fn query_attribution_enabled() -> bool {
+    matches!(
+        QUERY_ATTRIBUTION.get(),
+        Some(Attribution::Redacted | Attribution::Unredacted)
+    )
+}
+
+/// Whether this process explicitly opted in to exposing unredacted plans.
+pub fn unredacted_plan_enabled() -> bool {
+    matches!(QUERY_ATTRIBUTION.get(), Some(Attribution::Unredacted))
+}
+
+#[cfg(feature = "pprof")]
 pub mod error {
     use std::any::Any;
 
@@ -36,6 +74,15 @@ pub mod error {
             location: Location,
         },
 
+        #[cfg(unix)]
+        #[snafu(display("Failed to join CPU report generation"))]
+        ReportJoin {
+            #[snafu(source)]
+            error: tokio::task::JoinError,
+            #[snafu(implicit)]
+            location: Location,
+        },
+
         #[snafu(display("Pprof is unsupported on this platform"))]
         Unsupported {
             #[snafu(implicit)]
@@ -49,7 +96,7 @@ pub mod error {
         fn status_code(&self) -> StatusCode {
             match self {
                 #[cfg(unix)]
-                Error::Pprof { .. } => StatusCode::Unexpected,
+                Error::Pprof { .. } | Error::ReportJoin { .. } => StatusCode::Unexpected,
                 Error::Unsupported { .. } => StatusCode::Unsupported,
             }
         }
@@ -60,7 +107,7 @@ pub mod error {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), feature = "pprof"))]
 pub mod dummy {
     use std::time::Duration;
 
@@ -93,7 +140,7 @@ pub mod dummy {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), feature = "pprof"))]
 pub use dummy::Profiling;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pprof"))]
 pub use nix::Profiling;

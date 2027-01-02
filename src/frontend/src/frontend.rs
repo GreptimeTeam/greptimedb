@@ -22,6 +22,7 @@ use common_event_recorder::EventRecorderOptions;
 use common_memory_manager::OnExhaustedPolicy;
 use common_options::datanode::DatanodeClientOptions;
 use common_options::memory::MemoryOptions;
+use common_options::profiling::ProfilingOptions;
 use common_telemetry::logging::{LoggingOptions, SlowQueryOptions, TracingOptions};
 use common_time::timestamp::TimeUnit;
 use meta_client::{MetaClientOptions, MetaClientRef};
@@ -101,6 +102,8 @@ pub struct FrontendOptions {
     pub query: QueryOptions,
     pub slow_query: SlowQueryOptions,
     pub memory: MemoryOptions,
+    /// The profiling options.
+    pub profiling: ProfilingOptions,
     /// The pipeline options.
     pub pipeline: PipelineOptions,
     /// The event recorder options.
@@ -141,6 +144,7 @@ impl Default for FrontendOptions {
             query: QueryOptions::default(),
             slow_query: SlowQueryOptions::default(),
             memory: MemoryOptions::default(),
+            profiling: ProfilingOptions::default(),
             pipeline: PipelineOptions::default(),
             event_recorder: EventRecorderOptions::default(),
             promql_rollup_cache: PromqlRollupCacheOptions::default(),

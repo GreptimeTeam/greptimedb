@@ -8,7 +8,7 @@ license.workspace = true
 default = []
 enterprise = ["operator/enterprise", "sql/enterprise"]
 mem-prof = ["dep:common-mem-prof"]
-pprof = ["dep:common-pprof"]
+pprof = ["common-pprof/pprof"]
 testing = ["catalog/testing", "common-meta/testing", "dep:moka", "operator/testing", "table/testing"]
 
 [lints]

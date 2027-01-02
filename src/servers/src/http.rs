@@ -904,6 +904,36 @@ impl HttpServerBuilder {
     }
 }
 
+#[cfg(feature = "pprof")]
+async fn attach_query_id_header(req: Request, next: Next) -> Response {
+    let id = req
+        .extensions()
+        .get::<QueryContext>()
+        .and_then(QueryContext::remote_query_id_value);
+    let mut response = next.run(req).await;
+    if let Some(id) = id
+        && let Ok(value) = HeaderValue::from_str(&id.to_string())
+    {
+        response
+            .headers_mut()
+            .insert(header::constants::GREPTIME_QUERY_ID, value);
+    }
+    response
+}
+
+fn with_query_id_header<S>(route: routing::MethodRouter<S>) -> routing::MethodRouter<S>
+where
+    S: Clone + 'static,
+{
+    #[cfg(feature = "pprof")]
+    {
+        if common_pprof::query_attribution_enabled() {
+            return route.layer::<_, Infallible>(middleware::from_fn(attach_query_id_header));
+        }
+    }
+    route
+}
+
 impl HttpServer {
     /// Builds the complete route registry shared by every HTTP server: all the
     /// `v1` protocol routes, the root/health/status/metrics/config interfaces,
@@ -1365,6 +1395,7 @@ impl HttpServer {
         let hostname = hostname::get()
             .ok()
             .and_then(|name| HeaderValue::from_str(&name.to_string_lossy()).ok());
+        let sql = with_query_id_header(routing::get(handler::sql).post(handler::sql));
         Router::new()
             .route(
                 "/capabilities",
@@ -1384,17 +1415,15 @@ impl HttpServer {
             )
             .route(
                 "/sql",
-                routing::get(handler::sql)
-                    .post(handler::sql)
-                    .layer::<_, Infallible>(middleware::from_fn_with_state(
-                        BatchingProtocol::HttpSql,
-                        set_http_write_batching,
-                    ))
-                    // Tells clients behind a load balancer whose logs to read.
-                    .layer(SetResponseHeaderLayer::overriding(
-                        header::GREPTIME_DB_HEADER_HOSTNAME.clone(),
-                        hostname,
-                    )),
+                sql.layer::<_, Infallible>(middleware::from_fn_with_state(
+                    BatchingProtocol::HttpSql,
+                    set_http_write_batching,
+                ))
+                // Tells clients behind a load balancer whose logs to read.
+                .layer(SetResponseHeaderLayer::overriding(
+                    header::GREPTIME_DB_HEADER_HOSTNAME.clone(),
+                    hostname,
+                )),
             )
             .route(
                 "/sql/parse",
@@ -1406,9 +1435,11 @@ impl HttpServer {
             )
             .route(
                 "/promql",
-                routing::get(handler::promql)
-                    .post(handler::promql)
-                    .route_layer(middleware::from_fn(authorize::bind_schema_scope)),
+                with_query_id_header(
+                    routing::get(handler::promql)
+                        .post(handler::promql)
+                        .route_layer(middleware::from_fn(authorize::bind_schema_scope)),
+                ),
             )
             .route(
                 "/sql/analyze/stream",
@@ -1428,14 +1459,16 @@ impl HttpServer {
     ///
     /// [HTTP API]: https://prometheus.io/docs/prometheus/latest/querying/api/
     pub fn route_prometheus<S>(prometheus_handler: PrometheusHandlerRef) -> Router<S> {
+        let instant = with_query_id_header(routing::post(instant_query).get(instant_query));
+        let range = with_query_id_header(routing::post(range_query).get(range_query));
         Router::new()
             .route(
                 "/format_query",
                 routing::post(format_query).get(format_query),
             )
             .route("/status/buildinfo", routing::get(build_info_query))
-            .route("/query", routing::post(instant_query).get(instant_query))
-            .route("/query_range", routing::post(range_query).get(range_query))
+            .route("/query", instant)
+            .route("/query_range", range)
             .route(
                 "/query_exemplars",
                 routing::post(query_exemplars).get(query_exemplars),

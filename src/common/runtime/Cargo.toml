@@ -20,6 +20,7 @@ catio.workspace = true
 clap.workspace = true
 common-error.workspace = true
 common-macro.workspace = true
+common-pprof.workspace = true
 common-telemetry.workspace = true
 futures.workspace = true
 lazy_static.workspace = true

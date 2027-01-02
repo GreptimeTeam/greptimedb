@@ -87,7 +87,7 @@ use crate::error::{OtherSnafu, Result, StartFlownodeSnafu};
 use crate::options::{GlobalOptions, GreptimeOptions};
 use crate::{
     BuiltinApp, create_resource_limit_metrics, error, log_versions, maybe_activate_heap_profile,
-    maybe_enable_jemalloc_background_threads,
+    maybe_enable_jemalloc_background_threads, maybe_init_query_attribution,
 };
 
 pub const APP_NAME: &str = "greptime-standalone";
@@ -509,6 +509,7 @@ impl StartCommand {
         log_versions(verbose_version(), short_version(), APP_NAME);
         maybe_enable_jemalloc_background_threads();
         maybe_activate_heap_profile(&opts.component.memory);
+        maybe_init_query_attribution(&opts.component.profiling);
         create_resource_limit_metrics(APP_NAME);
 
         info!("Standalone start command: {:#?}", self);

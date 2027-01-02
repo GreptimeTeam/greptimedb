@@ -9,7 +9,7 @@ default = []
 dashboard = ["dep:rust-embed"]
 enterprise = ["servers-api/enterprise", "sql/enterprise"]
 mem-prof = ["servers-api/mem-prof", "dep:common-mem-prof"]
-pprof = ["servers-api/pprof", "dep:common-pprof"]
+pprof = ["servers-api/pprof", "common-pprof/pprof"]
 testing = ["servers-api/testing"]
 
 [lints]

@@ -61,7 +61,7 @@ use crate::error::{self, OtherSnafu, Result};
 use crate::options::{GlobalOptions, GreptimeOptions};
 use crate::{
     BuiltinApp, create_resource_limit_metrics, log_versions, maybe_activate_heap_profile,
-    maybe_enable_jemalloc_background_threads,
+    maybe_enable_jemalloc_background_threads, maybe_init_query_attribution,
 };
 
 type FrontendOptions = GreptimeOptions<frontend::frontend::FrontendOptions>;
@@ -395,6 +395,7 @@ impl StartCommand {
         log_versions(verbose_version(), short_version(), APP_NAME);
         maybe_enable_jemalloc_background_threads();
         maybe_activate_heap_profile(&opts.component.memory);
+        maybe_init_query_attribution(&opts.component.profiling);
         create_resource_limit_metrics(APP_NAME);
 
         info!("Frontend start command: {:#?}", self);

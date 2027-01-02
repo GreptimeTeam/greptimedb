@@ -364,7 +364,8 @@ impl RegionServer {
         request: api::v1::region::QueryRequest,
         query_ctx: QueryContextRef,
     ) -> Result<SendableRecordBatchStream> {
-        self.handle_remote_read_inner(request, query_ctx).await
+        let execute = |ctx| self.handle_remote_read_inner(request, ctx);
+        query::query_cpu::profile_region(query_ctx, execute).await
     }
 
     async fn handle_remote_read_inner(
@@ -433,16 +434,6 @@ impl RegionServer {
 
     #[tracing::instrument(skip_all)]
     pub async fn handle_read(&self, request: QueryRequest) -> Result<SendableRecordBatchStream> {
-        self.handle_read_inner(request).await
-    }
-
-    async fn handle_read_inner(&self, request: QueryRequest) -> Result<SendableRecordBatchStream> {
-        let permit = if let Some(p) = &self.inner.parallelism {
-            Some(p.acquire().await?)
-        } else {
-            None
-        };
-
         let ctx = request
             .header
             .as_ref()
@@ -455,6 +446,20 @@ impl RegionServer {
                 .build()
             })?;
         let query_ctx = Arc::new(ctx.unwrap_or_else(|| QueryContextBuilder::default().build()));
+        let execute = |ctx| self.handle_read_inner(request, ctx);
+        query::query_cpu::profile_region(query_ctx, execute).await
+    }
+
+    async fn handle_read_inner(
+        &self,
+        request: QueryRequest,
+        query_ctx: QueryContextRef,
+    ) -> Result<SendableRecordBatchStream> {
+        let permit = if let Some(p) = &self.inner.parallelism {
+            Some(p.acquire().await?)
+        } else {
+            None
+        };
 
         let region_id = request.region_id;
         let injector_builder = NameAwareDataSourceInjectorBuilder::from_plan(&request.plan)
@@ -5387,6 +5392,98 @@ mod tests {
             .unwrap();
         for region_id in [physical, ready, deregistering, registering] {
             assert!(region_map.get(&region_id).is_none(), "{region_id}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn handle_read_drains_stream_under_region_token() {
+        use common_pprof::token::Token;
+        use common_query::Output;
+        use common_recordbatch::RecordBatchStreamWrapper;
+        use common_runtime::runtime::{BuilderBuild, RuntimeTrait};
+        use datafusion_expr::LogicalPlanBuilder;
+
+        use crate::event_listener::NoopRegionServerEventListener;
+        use crate::tests::MockQueryEngine;
+
+        // Isolate the process-wide DataFusion tracer and runtime flag.
+        const CHILD: &str = "GREPTIME_REGION_READ_ATTRIBUTION_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = std::thread::current().name().unwrap().to_owned();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+
+        query::query_cpu::init(true);
+        assert!(common_pprof::unredacted_plan_enabled());
+        fn execute() -> Output {
+            let region = Token::current();
+            assert_ne!(region, Token(0));
+            let mut inner = single_value_stream();
+            let schema = inner.schema();
+            // A separate spawn_query task drives this stream after execute returns.
+            let stream = futures_util::stream::poll_fn(move |cx| {
+                assert_eq!(Token::current(), region);
+                inner.as_mut().poll_next(cx)
+            });
+            Output::new_with_stream(Box::pin(RecordBatchStreamWrapper::new(schema, stream)))
+        }
+
+        let server = RegionServer::new(
+            Arc::new(MockQueryEngine {
+                execute: Some(execute),
+                engine_context: Some(|ctx| {
+                    let marked = ctx
+                        .extension(session::hints::PROFILE_STATEMENT_NUMBER)
+                        .is_some();
+                    assert_eq!(Token::current() != Token(0), marked);
+                    let state = datafusion::execution::SessionStateBuilder::new()
+                        .with_default_features()
+                        .build();
+                    query::QueryEngineContext::new(state, ctx)
+                }),
+            }),
+            Runtime::builder().build().unwrap(),
+            Box::new(NoopRegionServerEventListener),
+            FlightCompression::default(),
+        );
+        let mut ctx = QueryContext::arc();
+        Arc::make_mut(&mut ctx).set_extension(session::hints::PROFILE_STATEMENT_NUMBER, "1");
+        let request = QueryRequest {
+            header: Some(api::v1::region::RegionRequestHeader {
+                query_context: Some(ctx.as_ref().into()),
+                ..Default::default()
+            }),
+            region_id: RegionId::new(1, 1),
+            plan: LogicalPlanBuilder::empty(true).build().unwrap(),
+            prepared_plan: None,
+        };
+        let mut stream = server.handle_read(request).await.unwrap();
+        assert_eq!(Token::current(), Token(0));
+        assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 1);
+        assert!(stream.next().await.is_none());
+
+        // Remote requests must already carry a token when setting up Substrait
+        // decoding, before RegionServerInner::handle_read can be reached.
+        for context in [ctx, QueryContext::arc()] {
+            let request = api::v1::region::QueryRequest {
+                region_id: RegionId::new(1, 1).as_u64(),
+                plan: vec![0xff],
+                ..Default::default()
+            };
+            let result = server.handle_remote_read(request, context).await;
+            assert_matches!(result.err(), Some(error::Error::DecodeLogicalPlan { .. }));
+            assert_eq!(Token::current(), Token(0));
         }
     }
 }

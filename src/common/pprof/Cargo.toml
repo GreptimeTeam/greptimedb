@@ -9,9 +9,10 @@ common-error.workspace = true
 common-macro.workspace = true
 snafu.workspace = true
 tokio.workspace = true
+uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-pprof = { version = "0.15", features = [
+pprof = { version = "0.15", optional = true, features = [
     "flamegraph",
     "prost-codec",
     "protobuf",
@@ -21,7 +22,7 @@ pprof = { version = "0.15", features = [
 # Enabling it on other targets (e.g. riscv64) would disable the
 # backtrace-rs fallback without providing a TraceImpl, breaking the build.
 [target.'cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64"), any(target_os = "linux", target_os = "macos")))'.dependencies]
-pprof = { version = "0.15", features = ["framehop-unwinder"] }
+pprof = { version = "0.15", optional = true, features = ["framehop-unwinder"] }
 
 [lints]
 workspace = true

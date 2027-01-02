@@ -361,6 +361,9 @@ mod tests {
 
         // The predicate should be a PreCompiledMatchesTermExpr
         assert!(predicate.is::<PreCompiledMatchesTermExpr>());
+        let profile = crate::query_cpu::display_plan(optimized_filter);
+        assert!(profile.contains("MatchesConstTerm(text@0, ?)"), "{profile}");
+        assert!(!profile.contains("hello"));
     }
 
     #[test]

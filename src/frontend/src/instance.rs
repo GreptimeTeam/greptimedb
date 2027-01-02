@@ -85,6 +85,7 @@ use promql_parser::util::ExprVisitor;
 use query::QueryEngineRef;
 use query::metrics::OnDone;
 use query::parser::{PromQuery, QueryStatement};
+use query::query_cpu;
 use query::query_engine::DescribeResult;
 use query::query_engine::options::{QueryOptions, validate_catalog_and_schema};
 use servers_api::batcher::logical_table::LogicalTablePendingRowsBatcher;
@@ -1167,7 +1168,13 @@ impl Instance {
                         }
                     };
 
-                    match self.query_statement(stmt.clone(), stmt_ctx).await {
+                    let execution = |ctx| self.query_statement(stmt.clone(), ctx);
+                    let result = if query_ctx.channel() == Channel::HttpSql {
+                        query_cpu::profile(stmt_ctx, results.len() + 1, execution).await
+                    } else {
+                        execution(stmt_ctx).await
+                    };
+                    match result {
                         Ok(output) => {
                             let output_result =
                                 query_interceptor.post_execute(output, query_ctx.clone());
@@ -2136,30 +2143,8 @@ impl Instance {
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)
     }
-}
 
-#[async_trait]
-impl PrometheusHandler for Instance {
-    async fn query_exemplars(
-        &self,
-        query: servers_api::exemplar::query::Query,
-        ctx: QueryContextRef,
-    ) -> server_error::Result<Vec<servers_api::exemplar::query::Series>> {
-        self.query_exemplars_inner(query, ctx).await
-    }
-
-    #[tracing::instrument(skip_all)]
-    async fn do_query(
-        &self,
-        query: &PromQuery,
-        query_ctx: QueryContextRef,
-    ) -> server_error::Result<Output> {
-        let query = ParsedPromQuery::parse(query.clone(), &query_ctx)?;
-        self.do_query_parsed(query, query_ctx).await
-    }
-
-    #[tracing::instrument(skip_all)]
-    async fn do_query_parsed(
+    async fn execute_parsed_promql(
         &self,
         query: ParsedPromQuery,
         query_ctx: QueryContextRef,
@@ -2286,7 +2271,39 @@ impl PrometheusHandler for Instance {
             other => other,
         };
         let output = Output { data, meta };
-        Ok(interceptor.post_execute(output, query_ctx)?)
+        interceptor.post_execute(output, query_ctx)
+    }
+}
+
+#[async_trait]
+impl PrometheusHandler for Instance {
+    async fn query_exemplars(
+        &self,
+        query: servers_api::exemplar::query::Query,
+        ctx: QueryContextRef,
+    ) -> server_error::Result<Vec<servers_api::exemplar::query::Series>> {
+        self.query_exemplars_inner(query, ctx).await
+    }
+
+    #[tracing::instrument(skip_all)]
+    async fn do_query(
+        &self,
+        query: &PromQuery,
+        query_ctx: QueryContextRef,
+    ) -> server_error::Result<Output> {
+        let query = ParsedPromQuery::parse(query.clone(), &query_ctx)?;
+        self.do_query_parsed(query, query_ctx).await
+    }
+
+    #[tracing::instrument(skip_all)]
+    async fn do_query_parsed(
+        &self,
+        query: ParsedPromQuery,
+        query_ctx: QueryContextRef,
+    ) -> server_error::Result<Output> {
+        // Metric expansion can execute several plans for one PromQL statement.
+        // Each invocation gets its own profile, not a new statement number.
+        query_cpu::profile(query_ctx, 1, |ctx| self.execute_parsed_promql(query, ctx)).await
     }
 
     async fn pre_execute_unplanned(
