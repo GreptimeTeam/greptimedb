@@ -615,7 +615,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Download prebuilt fuzz binaries
-        uses: actions/download-artifact@v4
+        uses: zipline-ci/download-artifact@68e04d6daa3c7530dad1eda8536ef685fe597844 # v4.0.0
         with:
           name: fuzz-target-binaries
           path: ${{ runner.temp }}
@@ -678,7 +678,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Download prebuilt fuzz binaries
-        uses: actions/download-artifact@v4
+        uses: zipline-ci/download-artifact@68e04d6daa3c7530dad1eda8536ef685fe597844 # v4.0.0
         with:
           name: fuzz-target-binaries
           path: ${{ runner.temp }}
@@ -883,7 +883,7 @@ jobs:
             printf -- '- Dependency cache: `%s`\n' "${{ steps.kafka-wal-helper-cache.outputs.cache-hit }}"
           } >>"${GITHUB_STEP_SUMMARY}"
       - name: Download prebuilt fuzz binaries
-        uses: actions/download-artifact@v4
+        uses: zipline-ci/download-artifact@68e04d6daa3c7530dad1eda8536ef685fe597844 # v4.0.0
         with:
           name: fuzz-target-binaries
           path: ${{ runner.temp }}
@@ -1092,7 +1092,7 @@ jobs:
       - name: Setup Etcd cluster
         uses: ./.github/actions/setup-etcd-cluster
       - name: Download prebuilt fuzz binaries
-        uses: actions/download-artifact@v4
+        uses: zipline-ci/download-artifact@68e04d6daa3c7530dad1eda8536ef685fe597844 # v4.0.0
         with:
           name: fuzz-target-binaries
           path: ${{ runner.temp }}
