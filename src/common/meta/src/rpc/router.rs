@@ -237,13 +237,27 @@ pub enum WriteRoutePolicy {
     Normal,
     /// Ignores all writes for this region.
     ///
-    /// This policy is typically used during region merge operations, such as repartitioning.
-    /// For example, when merging Region A and Region B into just Region B,
-    /// writes to Region A are ignored, while Region B accepts all writes originating from both regions.
+    /// Repartition uses this policy for retiring merge sources and for new split
+    /// targets while the source expression still covers their ranges.
     IgnoreAllWrites,
 }
 
 impl RegionRoute {
+    /// Returns whether this datanode currently hosts the leader.
+    pub fn is_leader(&self, id: DatanodeId) -> bool {
+        self.leader_peer.as_ref().is_some_and(|peer| peer.id == id)
+    }
+
+    /// Returns whether this datanode hosts a follower.
+    pub fn is_follower(&self, id: DatanodeId) -> bool {
+        self.follower_peers.iter().any(|peer| peer.id == id)
+    }
+
+    /// Returns whether either replica role is assigned to this datanode.
+    pub fn contains_peer(&self, id: DatanodeId) -> bool {
+        self.is_leader(id) || self.is_follower(id)
+    }
+
     /// Returns true if the region should ignore all writes.
     pub fn is_ignore_all_writes(&self) -> bool {
         matches!(

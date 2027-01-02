@@ -26,8 +26,10 @@ use datafusion_expr::{Expr, Operator};
 use datafusion_physical_expr::{PhysicalExpr, conjunction};
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
 use datafusion_physical_plan::ExecutionPlan;
+use datafusion_physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 use datafusion_physical_plan::expressions::Column;
 use datafusion_physical_plan::filter::FilterExec;
+use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::union::UnionExec;
@@ -81,7 +83,46 @@ impl TermSelectionRule {
         Self::rewrite(plan, Some(filters)).data()
     }
 
+    /// Also splits `projection -> limits -> filter`: without an order, a limit
+    /// may keep any rows, so the limits stay above the union.
     fn rewrite(
+        plan: Arc<dyn ExecutionPlan>,
+        filters: Option<&[Expr]>,
+    ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+        let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
+            return Self::rewrite_filter(plan, filters);
+        };
+        let mut limits = Vec::new();
+        let mut child = projection.input();
+        while child.is::<GlobalLimitExec>() || child.is::<LocalLimitExec>() {
+            limits.push(child.clone());
+            let [next] = child.children()[..] else {
+                return Ok(Transformed::no(plan));
+            };
+            child = next;
+        }
+        if limits.is_empty() || !child.is::<FilterExec>() {
+            return Self::rewrite_filter(plan, filters);
+        }
+        let below = Arc::new(ProjectionExec::try_new(
+            projection.expr().to_vec(),
+            child.clone(),
+        )?);
+        let split = Self::rewrite_filter(below, filters)?;
+        if !split.transformed {
+            return Ok(Transformed::no(plan));
+        }
+        let mut rewritten = split.data;
+        for limit in limits.into_iter().rev() {
+            rewritten = limit.replace_children(
+                vec![rewritten],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?;
+        }
+        Ok(Transformed::yes(rewritten))
+    }
+
+    fn rewrite_filter(
         plan: Arc<dyn ExecutionPlan>,
         filters: Option<&[Expr]>,
     ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {

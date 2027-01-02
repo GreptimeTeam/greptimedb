@@ -17,13 +17,13 @@ use std::net::SocketAddr;
 use std::string::FromUtf8Error;
 use std::sync::Arc;
 
-use axum::http::StatusCode as HttpStatusCode;
+use axum::http::{HeaderValue, StatusCode as HttpStatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, http};
 use base64::DecodeError;
-use common_error::define_into_tonic_status;
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
+use common_error::{GREPTIME_DB_HEADER_ERROR_RETRY_HINT, define_into_tonic_status};
 use common_macro::stack_trace_debug;
 use common_telemetry::{error, warn};
 use datafusion::error::DataFusionError;
@@ -71,7 +71,7 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Write rejected: {error}"))]
+    #[snafu(display("Write rejected"))]
     WriteRejected {
         #[snafu(source)]
         error: meter_core::collect::WriteRejected,
@@ -420,6 +420,13 @@ pub enum Error {
         source: common_mem_prof::error::Error,
     },
 
+    #[snafu(display("Prepared statement cache is full, max capacity: {max_capacity}"))]
+    PreparedStatementCacheFull {
+        max_capacity: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Invalid prepare statement: {}", err_msg))]
     InvalidPrepareStatement {
         err_msg: String,
@@ -639,9 +646,10 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to handle otel-arrow request, error message: {}", err_msg))]
+    #[snafu(display("Failed to handle OTel Arrow request"))]
     HandleOtelArrowRequest {
-        err_msg: String,
+        #[snafu(source)]
+        error: otel_arrow_rust::error::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -820,7 +828,11 @@ impl ErrorExt for Error {
 
             ConvertScalarValue { source, .. } => source.status_code(),
 
-            ToJson { .. } | DataFusion { .. } => StatusCode::Internal,
+            ToJson { .. } => StatusCode::Internal,
+            DataFusion { error, .. } => common_query::error::datafusion_status_code::<Self>(
+                error,
+                Some(StatusCode::Internal),
+            ),
 
             ConvertSqlValue { source, .. } => source.status_code(),
 
@@ -830,6 +842,7 @@ impl ErrorExt for Error {
 
             Suspended { .. } => StatusCode::Suspended,
 
+            PreparedStatementCacheFull { .. } => StatusCode::RuntimeResourcesExhausted,
             MemoryLimitExceeded { .. } | WriteRejected { .. } | UnreadPutResponses { .. } => {
                 StatusCode::RateLimited
             }
@@ -844,6 +857,9 @@ impl ErrorExt for Error {
     fn retry_hint(&self) -> RetryHint {
         use Error::*;
         match self {
+            Self::DataFusion { error, .. } => {
+                common_query::error::datafusion_retry_hint::<Self>(error)
+            }
             ExecuteQuery { source, .. }
             | ExecutePlan { source, .. }
             | ExecuteGrpcQuery { source, .. }
@@ -907,13 +923,19 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let error_msg = self.output_msg();
         let status = status_code_to_http_status(&self.status_code());
+        let retry_hint = self.retry_hint();
 
         log_error_if_necessary(&self);
 
         let body = Json(json!({
             "error": error_msg,
         }));
-        (status, body).into_response()
+        let mut resp = (status, body).into_response();
+        resp.headers_mut().insert(
+            GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
+            HeaderValue::from_static(retry_hint.as_str()),
+        );
+        resp
     }
 }
 
@@ -980,9 +1002,9 @@ pub fn status_code_to_http_status(status_code: &StatusCode) -> HttpStatusCode {
 
 #[cfg(test)]
 mod tests {
+    use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
     use common_error::ext::PlainError;
     use common_error::mock::MockError;
-    use common_error::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
 
     use super::*;
 
@@ -1011,33 +1033,52 @@ mod tests {
     }
 
     #[test]
-    fn collect_recordbatch_preserves_poll_stream_status_in_tonic_status() {
+    fn datafusion_preserves_external_retry_hint() {
+        use snafu::IntoError;
+        let source = MockError::new(StatusCode::RegionNotFound)
+            .with_retry_hint(RetryHint::RetryAfterRouteRefresh);
+        let error = DataFusionSnafu
+            .into_error(DataFusionError::External(Box::new(BoxedError::new(source))));
+        assert_eq!(error.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+    }
+
+    #[test]
+    fn datafusion_and_collect_recordbatch_preserve_tonic_status() {
         for (code, expected) in [
             (StatusCode::RequestOutdated, "5001"),
             (StatusCode::SchemaTypeMismatch, "1011"),
         ] {
-            let error = Error::CollectRecordbatch {
-                source: common_recordbatch::error::Error::PollStream {
-                    error: DataFusionError::External(Box::new(BoxedError::new(PlainError::new(
-                        "neutral error".to_string(),
-                        code,
-                    )))),
+            let source = || {
+                DataFusionError::External(Box::new(BoxedError::new(PlainError::new(
+                    "neutral error".to_string(),
+                    code,
+                ))))
+            };
+            for error in [
+                Error::DataFusion {
+                    error: source(),
                     location: Location::default(),
                 },
-                location: Location::default(),
-            };
-
-            let status: tonic::Status = error.into();
-            assert_eq!(status.code(), tonic::Code::InvalidArgument);
-            assert_eq!(
-                status
-                    .metadata()
-                    .get(GREPTIME_DB_HEADER_ERROR_CODE)
-                    .unwrap()
-                    .to_str()
-                    .unwrap(),
-                expected,
-            );
+                Error::CollectRecordbatch {
+                    source: common_recordbatch::error::Error::PollStream {
+                        error: source(),
+                        location: Location::default(),
+                    },
+                    location: Location::default(),
+                },
+            ] {
+                let status: tonic::Status = error.into();
+                assert_eq!(status.code(), tonic::Code::InvalidArgument);
+                assert_eq!(
+                    status
+                        .metadata()
+                        .get(GREPTIME_DB_HEADER_ERROR_CODE)
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    expected,
+                );
+            }
         }
     }
 
@@ -1075,6 +1116,34 @@ mod tests {
                     .unwrap(),
                 hint.as_str()
             );
+        }
+    }
+
+    #[test]
+    fn test_into_response_sets_retry_hint_header() {
+        for (hint, expected) in [
+            (RetryHint::NonRetryable, "non_retryable"),
+            (RetryHint::Retryable, "retryable"),
+            (
+                RetryHint::RetryAfterRouteRefresh,
+                "retry_after_route_refresh",
+            ),
+        ] {
+            let error = Error::ExecuteGrpcRequest {
+                source: BoxedError::new(
+                    MockError::new(StatusCode::RequestOutdated).with_retry_hint(hint),
+                ),
+                location: Location::default(),
+            };
+            let response = error.into_response();
+            assert_eq!(response.status(), HttpStatusCode::SERVICE_UNAVAILABLE);
+            let got = response
+                .headers()
+                .get(GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
+                .expect("x-greptime-err-retry-hint header should be set")
+                .to_str()
+                .unwrap();
+            assert_eq!(got, expected);
         }
     }
 }

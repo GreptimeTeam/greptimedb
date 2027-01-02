@@ -332,7 +332,7 @@ impl MitoRegion {
     /// Catchup installs its edit before promoting the follower. A separate role
     /// check could pair the pre-catchup version with the new leader role.
     fn leader_read_version(&self) -> Result<VersionControlData> {
-        let (current, state) = self.version_control.current_with_state(&self.manifest_ctx);
+        let (current, state) = self.current_with_state();
         ensure!(
             state.reported_role() == RegionRole::Leader,
             StaleLeaderViewSnafu {

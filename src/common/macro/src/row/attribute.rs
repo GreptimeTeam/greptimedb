@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
-
-use once_cell::sync::Lazy;
 use syn::meta::ParseNestedMeta;
 use syn::spanned::Spanned;
 use syn::{Attribute, LitStr, Meta, Result};
@@ -63,18 +60,6 @@ pub(crate) fn parse_column_attribute(attr: &Attribute) -> Result<ColumnAttribute
     }
 }
 
-type ParseColumnAttributeField = fn(&ParseNestedMeta, &mut ColumnAttribute) -> Result<()>;
-
-static PARSE_COLUMN_ATTRIBUTE_FIELDS: Lazy<HashMap<&str, ParseColumnAttributeField>> =
-    Lazy::new(|| {
-        HashMap::from([
-            (META_KEY_NAME, parse_name_field as _),
-            (META_KEY_DATATYPE, parse_datatype_field as _),
-            (META_KEY_SEMANTIC, parse_semantic_field as _),
-            (META_KEY_SKIP, parse_skip_field as _),
-        ])
-    });
-
 fn parse_name_field(meta: &ParseNestedMeta<'_>, attribute: &mut ColumnAttribute) -> Result<()> {
     let value = meta.value()?;
     let s: LitStr = value.parse()?;
@@ -116,11 +101,11 @@ fn parse_column_attribute_field(
     let Some(ident) = meta.path.get_ident() else {
         return Err(meta.error(format!("expected `{META_KEY_COL}({META_KEY_NAME} = \"...\", {META_KEY_DATATYPE} = \"...\", {META_KEY_SEMANTIC} = \"...\")`")));
     };
-    let Some(parse_column_attribute) =
-        PARSE_COLUMN_ATTRIBUTE_FIELDS.get(ident.to_string().as_str())
-    else {
-        return Err(meta.error(format!("unexpected attribute: {ident}")));
-    };
-
-    parse_column_attribute(meta, attribute)
+    match ident.to_string().as_str() {
+        META_KEY_NAME => parse_name_field(meta, attribute),
+        META_KEY_DATATYPE => parse_datatype_field(meta, attribute),
+        META_KEY_SEMANTIC => parse_semantic_field(meta, attribute),
+        META_KEY_SKIP => parse_skip_field(meta, attribute),
+        _ => Err(meta.error(format!("unexpected attribute: {ident}"))),
+    }
 }

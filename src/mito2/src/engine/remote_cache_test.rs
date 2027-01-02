@@ -95,7 +95,7 @@ async fn test_remote_cache_parquet_flush(
     let engine = env
         .create_engine_with_plugins(
             MitoConfig {
-                enable_write_cache: staged,
+                enable_write_cache: Some(staged),
                 page_cache_size: ReadableSize(0),
                 sst_meta_cache_size: if cache_metadata {
                     ReadableSize::mb(8)
@@ -253,7 +253,7 @@ async fn create_flushed_region(
         .create_engine_with_plugins(
             MitoConfig {
                 // Keep repeated reads observable behind the local caches.
-                enable_write_cache: false,
+                enable_write_cache: Some(false),
                 page_cache_size: ReadableSize(0),
                 sst_meta_cache_size: ReadableSize(0),
                 ..Default::default()

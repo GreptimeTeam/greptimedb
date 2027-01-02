@@ -31,6 +31,7 @@ use crate::cache::remote_cache::RemoteWriteContext;
 use crate::cache::remote_write::RemoteSstBypass;
 use crate::cache::write_cache::{UploadOptions, WriteCache};
 use crate::error::{OpenDalSnafu, Result};
+use crate::region::WriteGuardRegistry;
 use crate::series_index::samples::metadata::{Block, Column};
 use crate::series_index::samples::{MemoryArtifact, MemorySamplePart, ValueColumn};
 use crate::series_index::samples::{NarthexFlushOutputs, NarthexFlushOutputsHandle};
@@ -106,6 +107,17 @@ impl NarthexBulkPart {
             .flush_outputs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outputs);
+    }
+
+    pub(crate) fn ensure_write_guard(&self, registry: &WriteGuardRegistry) {
+        let mut guard = self
+            .0
+            .write_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(registry.guard(self.0.file_id));
+        }
     }
 
     /// Uploads every part of this encoded file.

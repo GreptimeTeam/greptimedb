@@ -295,7 +295,7 @@ async fn test_engine_add_json2_format_validation(
     let expected_metadata = region.metadata();
     assert_eq!(
         expected_metadata,
-        region.manifest_ctx.manifest().await.metadata
+        region.region_ctx.manifest().await.metadata
     );
     reopen_region(&engine, region_id, request.table_dir, true, request.options).await;
     assert_eq!(
@@ -335,7 +335,7 @@ async fn test_engine_rejects_json2_primary_key_format_change(
         put_rows(&engine, region_id, json_rows(1)).await;
     }
     let region = engine.get_region(region_id).unwrap();
-    let manifest_version = region.manifest_ctx.manifest_version().await;
+    let manifest_version = region.region_ctx.manifest_version().await;
     let err = engine
         .handle_request(
             region_id,
@@ -355,13 +355,10 @@ async fn test_engine_rejects_json2_primary_key_format_change(
     assert_eq!(Some(FormatType::Flat), region.version().options.sst_format);
     assert_eq!(
         FormatType::Flat,
-        region.manifest_ctx.manifest().await.sst_format
+        region.region_ctx.manifest().await.sst_format
     );
     if !write_before_alter {
-        assert_eq!(
-            manifest_version,
-            region.manifest_ctx.manifest_version().await
-        );
+        assert_eq!(manifest_version, region.region_ctx.manifest_version().await);
     }
     put_rows(&engine, region_id, json_rows(2)).await;
     let batches = RecordBatches::try_collect(
@@ -457,8 +454,11 @@ fn assert_column_metadatas(column_name: &[(&str, ColumnId)], column_metadatas: &
 
 #[tokio::test]
 async fn test_sync_columns_preserves_primary_key_order() {
-    test_sync_columns_preserves_primary_key_order_with_format(false).await;
-    test_sync_columns_preserves_primary_key_order_with_format(true).await;
+    for flat_format in [false, true] {
+        for explicit_primary_key in [false, true] {
+            check_sync_columns_primary_key_order(flat_format, explicit_primary_key).await;
+        }
+    }
 }
 
 async fn assert_sync_columns_readable(
@@ -494,7 +494,7 @@ async fn assert_sync_columns_readable(
     );
 }
 
-async fn test_sync_columns_preserves_primary_key_order_with_format(flat_format: bool) {
+async fn check_sync_columns_primary_key_order(flat_format: bool, explicit_primary_key: bool) {
     let mut env = TestEnv::new().await;
     let engine = env
         .create_engine(MitoConfig {
@@ -558,18 +558,39 @@ async fn test_sync_columns_preserves_primary_key_order_with_format(flat_format: 
         semantic_type: SemanticType::Field,
         column_id: 4,
     });
-    let tags = metadata.primary_key_columns().cloned().collect::<Vec<_>>();
-    let mut tags = tags.into_iter();
-    for column in &mut columns {
-        if column.semantic_type == SemanticType::Tag {
-            *column = tags.next().unwrap();
+    let primary_key = if explicit_primary_key {
+        let err = engine
+            .handle_request(
+                region_id,
+                RegionRequest::Alter(RegionAlterRequest {
+                    kind: AlterKind::SyncColumns {
+                        column_metadatas: metadata.column_metadatas.clone(),
+                        primary_key: vec![3, 0],
+                    },
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code());
+        assert_sync_columns_readable(&engine, region_id, &metadata, &before).await;
+
+        metadata.primary_key.clone()
+    } else {
+        let tags = metadata.primary_key_columns().cloned().collect::<Vec<_>>();
+        let mut tags = tags.into_iter();
+        for column in &mut columns {
+            if column.semantic_type == SemanticType::Tag {
+                *column = tags.next().unwrap();
+            }
         }
-    }
+        vec![]
+    };
     engine
         .handle_request(
             region_id,
             RegionRequest::Alter(RegionAlterRequest {
                 kind: AlterKind::SyncColumns {
+                    primary_key,
                     column_metadatas: columns,
                 },
             }),

@@ -50,8 +50,8 @@ use store_api::mito_engine_options::{
     TWCS_TRIGGER_FILE_NUM, is_mito_engine_option_key, normalize_option_value,
     normalize_twcs_trigger_options,
 };
+use store_api::region_request::{PRIVATE_SPLIT_OPTION, SetRegionOption, UnsetRegionOption};
 pub use store_api::region_request::{SetIndexOption, UnsetIndexOption};
-use store_api::region_request::{SetRegionOption, UnsetRegionOption};
 
 use crate::error::{
     ConflictingTableOptionsSnafu, DuplicateOptionSnafu, ParseTableOptionSnafu,
@@ -136,7 +136,7 @@ impl std::fmt::Debug for RelationalOptions {
     }
 }
 
-pub const TABLE_DATA_MODEL: &str = "table_data_model";
+pub use common_catalog::consts::TABLE_DATA_MODEL;
 pub const TABLE_DATA_MODEL_TRACE_V1: &str = "greptime_trace_v1";
 /// Table data model used by the JSON2-based OTLP trace pipeline.
 pub const TABLE_DATA_MODEL_TRACE_V2: &str = "greptime_trace_v2";
@@ -156,8 +156,7 @@ pub fn is_trace_table(table_info: &crate::metadata::TableInfo) -> bool {
     )
 }
 
-/// Retained table metadata; OTLP metrics always use Prometheus-compatible conversion.
-pub const OTLP_METRIC_COMPAT_KEY: &str = "otlp_metric_compat";
+pub use common_catalog::consts::OTLP_METRIC_COMPAT_KEY;
 pub const OTLP_METRIC_COMPAT_PROM: &str = "prom";
 
 pub const VALID_TABLE_OPTION_KEYS: [&str; 17] = [
@@ -390,7 +389,7 @@ pub fn validate_database_option_value(
 fn is_reserved_table_option(key: &str) -> bool {
     matches!(
         key,
-        METRIC_INTERNAL_KLL_KEY | METRIC_ASSIGNED_COLUMN_IDS_KEY
+        METRIC_INTERNAL_KLL_KEY | METRIC_ASSIGNED_COLUMN_IDS_KEY | PRIVATE_SPLIT_OPTION
     )
 }
 
@@ -1323,7 +1322,11 @@ mod tests {
 
     #[test]
     fn test_reserved_table_options() {
-        for marker in [METRIC_INTERNAL_KLL_KEY, METRIC_ASSIGNED_COLUMN_IDS_KEY] {
+        for marker in [
+            METRIC_INTERNAL_KLL_KEY,
+            METRIC_ASSIGNED_COLUMN_IDS_KEY,
+            PRIVATE_SPLIT_OPTION,
+        ] {
             assert!(!validate_table_option(marker));
             let err = TableOptions::try_from_iter([(marker, "true")]).unwrap_err();
             assert!(

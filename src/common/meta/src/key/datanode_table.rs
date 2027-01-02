@@ -19,9 +19,10 @@ use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use snafu::OptionExt;
 use store_api::storage::RegionNumber;
-use table::metadata::TableId;
+use table::metadata::{TableId, TableInfo};
 
 use crate::DatanodeId;
+use crate::ddl::utils::region_storage_path;
 use crate::error::{DatanodeTableInfoNotFoundSnafu, InvalidMetadataSnafu, Result};
 use crate::key::table_route::PhysicalTableRouteValue;
 use crate::key::{
@@ -55,6 +56,20 @@ pub struct RegionInfo {
     #[serde(default)]
     #[serde(with = "region_wal_options_serde")]
     pub region_wal_options: RegionWalOptions,
+}
+
+impl RegionInfo {
+    pub(crate) fn new(table_info: &TableInfo, region_wal_options: RegionWalOptions) -> Self {
+        Self {
+            engine: table_info.meta.engine.clone(),
+            region_storage_path: region_storage_path(
+                &table_info.catalog_name,
+                &table_info.schema_name,
+            ),
+            region_options: table_info.to_region_options(),
+            region_wal_options,
+        }
+    }
 }
 
 /// The key mapping {datanode_id} to {table_id}

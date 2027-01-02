@@ -19,6 +19,7 @@ pub(crate) mod columnar;
 
 pub(crate) mod file_cache;
 pub(crate) mod index;
+mod inspect;
 mod local;
 pub(crate) mod manifest_cache;
 pub(crate) mod preload;
@@ -50,7 +51,6 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::Expr;
 use datatypes::arrow::buffer::BooleanBuffer;
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::types::json_type::JsonNativeType;
 use datatypes::value::Value;
 use datatypes::vectors::VectorRef;
 use index::bloom_filter_index::{BloomFilterIndexCache, BloomFilterIndexCacheRef};
@@ -91,7 +91,7 @@ use crate::metrics::{
 };
 use crate::read::Batch;
 use crate::read::range_cache::RangeScanCacheKey;
-use crate::read::read_columns::JsonTargetTypes;
+use crate::read::read_columns::{JsonReadTarget, JsonTargetTypes};
 use crate::sst::file::{RegionFileId, RegionIndexId};
 use crate::sst::parquet::PARQUET_METADATA_KEY;
 use crate::sst::parquet::read_columns::ParquetReadColumns;
@@ -693,18 +693,18 @@ impl PrefilterKey {
             bytes += self.filter_exprs.capacity() * mem::size_of::<Arc<Expr>>();
         }
         for predicate in &self.filter_exprs {
-            bytes += 2 * mem::size_of::<usize>() + prefilter_expr_size(predicate);
+            bytes += 2 * mem::size_of::<usize>() + predicate_expr_size(predicate);
         }
         if let Some(block) = &self.narthex_block {
             for predicate in block.predicates.iter() {
-                bytes += prefilter_expr_size(predicate);
+                bytes += predicate_expr_size(predicate);
             }
         }
         bytes
     }
 }
 
-fn prefilter_expr_size(predicate: &Expr) -> usize {
+pub(crate) fn predicate_expr_size(predicate: &Expr) -> usize {
     let mut bytes = 0;
     predicate
         .apply(|node| {
@@ -1273,12 +1273,16 @@ impl CacheStrategy {
         }
     }
 
-    /// Triggers download if the strategy is [CacheStrategy::EnableAll] and write cache is available.
+    /// Returns whether [Self::maybe_download_background] can download.
     ///
     /// Like [CacheStrategy::Compaction], [CacheStrategy::BulkOnce] populates the SST metadata
     /// cache without queueing background downloads so one-shot exports do not thrash local disk
-    /// cache; a subsequent [CacheStrategy::EnableAll] scan hitting that cached metadata will
-    /// therefore skip refill until the metadata entry is evicted.
+    /// cache; the next [CacheStrategy::EnableAll] read of the data downloads the file instead.
+    pub(crate) fn downloads_in_background(&self) -> bool {
+        matches!(self, CacheStrategy::EnableAll(manager) if manager.write_cache().is_some())
+    }
+
+    /// Triggers download if the strategy is [CacheStrategy::EnableAll] and write cache is available.
     pub fn maybe_download_background(
         &self,
         index_key: IndexKey,
@@ -1352,6 +1356,63 @@ pub struct CacheManager {
 }
 
 pub type CacheManagerRef = Arc<CacheManager>;
+
+const _: fn(&CacheManager) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let CacheManager {
+        sst_meta_cache,
+        _sst_meta_size_registration,
+        sst_meta_preload_lock,
+        disable_sst_meta_cache_on_write,
+        sst_decoded_meta_cache,
+        decoded_meta_usage,
+        _decoded_meta_usage_registrations,
+        narthex_load_pool,
+        columnar_load_metrics,
+        vector_cache,
+        page_cache,
+        write_cache,
+        inverted_index_cache,
+        bloom_filter_index_cache,
+        puffin_metadata_cache,
+        selector_result_cache,
+        range_result_cache,
+        #[cfg(test)]
+        range_result_cache_size,
+        index_result_cache,
+        prefilter_result_cache,
+        #[cfg(feature = "enterprise")]
+        remote_cache,
+    } = this;
+    assert_send_sync(sst_meta_cache);
+    assert_send_sync(_sst_meta_size_registration);
+    assert_send_sync(sst_meta_preload_lock);
+    assert_send_sync(disable_sst_meta_cache_on_write);
+    assert_send_sync(sst_decoded_meta_cache);
+    assert_send_sync(decoded_meta_usage);
+    assert_send_sync(_decoded_meta_usage_registrations);
+    assert_send_sync(narthex_load_pool);
+    assert_send_sync(columnar_load_metrics);
+    assert_send_sync(vector_cache);
+    assert_send_sync(page_cache);
+    assert_send_sync(write_cache);
+    assert_send_sync(inverted_index_cache);
+    assert_send_sync(bloom_filter_index_cache);
+    assert_send_sync(puffin_metadata_cache);
+    assert_send_sync(selector_result_cache);
+    assert_send_sync(range_result_cache);
+    #[cfg(test)]
+    assert_send_sync(range_result_cache_size);
+    assert_send_sync(index_result_cache);
+    assert_send_sync(prefilter_result_cache);
+    #[cfg(feature = "enterprise")]
+    assert_send_sync(remote_cache);
+};
+
+// SAFETY: Every field of `CacheManager` is verified `Send + Sync` by the exhaustive
+// destructuring above.
+unsafe impl Send for CacheManager {}
+unsafe impl Sync for CacheManager {}
 
 /// Default number of Narthex cache loads that run at once.
 const DEFAULT_NARTHEX_LOAD_WORKERS: NonZeroUsize = NonZeroUsize::new(384).unwrap();
@@ -2259,7 +2320,7 @@ impl SelectorResultValue {
             SelectorResult::Flat(batches) => batches.iter().map(record_batch_estimated_size).sum(),
         };
         result_size
-            + self.json_target_types.len() * (size_of::<ColumnId>() + size_of::<JsonNativeType>())
+            + self.json_target_types.len() * (size_of::<ColumnId>() + size_of::<JsonReadTarget>())
     }
 }
 
@@ -2544,6 +2605,28 @@ type VectorCache = Cache<(ConcreteDataType, Value), VectorRef>;
 type SelectorResultCache = Cache<SelectorResultKey, Arc<SelectorResultValue>>;
 /// Maps partition-range scan key to cached flat batches.
 type RangeResultCacheRef = Arc<range_cache::RangeResultCache>;
+
+/// Drains disk evictions, including expired entries that Moka hides from iterators.
+/// Publishers take a shared lock so new fills cannot prolong the drain.
+async fn invalidate_disk_cache<K, V>(
+    cache: &moka::future::Cache<K, V>,
+    publication: &tokio::sync::RwLock<()>,
+) where
+    K: std::hash::Hash + Eq + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    let _clear = publication.write().await;
+    loop {
+        // Slow file deletions can exhaust a single maintenance pass before all
+        // eviction listeners have run. Refresh the cutoff on each pass.
+        cache.invalidate_all();
+        cache.run_pending_tasks().await;
+        if cache.entry_count() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -3603,6 +3686,27 @@ mod tests {
         assert_eq!(u32::MAX, decoded_meta_cache_weight(&key, &value));
     }
 
+    #[tokio::test]
+    async fn test_clear_cache_respects_vector_target() {
+        use store_api::cache_inspect::CacheTarget;
+
+        let cache = CacheManager::builder().vector_cache_size(4096).build();
+        let value = Value::Int64(10);
+        let vector: VectorRef = Arc::new(Int64Vector::from_slice([10, 10]));
+        let read = || cache.get_repeated_vector(&ConcreteDataType::int64_datatype(), &value);
+        for target in [CacheTarget::Vector, CacheTarget::Memory, CacheTarget::All] {
+            cache.put_repeated_vector(value.clone(), vector.clone());
+            let vectors = cache.vector_cache.as_ref().unwrap();
+            vectors.run_pending_tasks();
+            cache.clear_cache(CacheTarget::Disk).await;
+            assert_eq!(vectors.entry_count(), 1);
+            assert_eq!(read().unwrap(), vector);
+            cache.clear_cache(target).await;
+            assert_eq!(vectors.entry_count(), 0);
+            assert!(read().is_none());
+        }
+    }
+
     #[test]
     fn test_repeated_vector_cache() {
         let cache = CacheManager::builder().vector_cache_size(4096).build();
@@ -3795,7 +3899,7 @@ mod tests {
             scan: ScanRequestFingerprintBuilder {
                 read_columns: ReadColumns::new(std::iter::empty()),
                 read_column_types: vec![],
-                filters: vec!["tag_0 = 1".to_string()],
+                filters: vec![col("tag_0").eq(lit(1))],
                 time_filters: vec![],
                 series_row_selector: None,
                 append_mode: false,
@@ -3931,7 +4035,7 @@ mod tests {
             scan: ScanRequestFingerprintBuilder {
                 read_columns: ReadColumns::new(std::iter::empty()),
                 read_column_types: vec![],
-                filters: vec!["tag_0 = 1".to_string()],
+                filters: vec![col("tag_0").eq(lit(1))],
                 time_filters: vec![],
                 series_row_selector: None,
                 append_mode: false,

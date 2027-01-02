@@ -21,6 +21,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
+use common_base::term_token::has_whole_edge_tokens;
 use common_telemetry::{debug, warn};
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
@@ -326,15 +327,8 @@ pub(crate) struct TermDecision {
     /// The decision of each of `files`. Kept for the whole scan and not
     /// charged to its memory; a roaring bitmap takes at most about one bit per
     /// row of its file.
-    rows: HashMap<FileId, OnceCell<FileDecision>>,
-}
-
-struct FileDecision {
-    /// The proven rows, or `None` if the residual part reads the file.
-    rows: Option<Arc<RoaringBitmap>>,
-    /// Whether the footer read for the decision missed the metadata cache,
-    /// so the part reading the file still downloads it.
-    footer_cache_miss: bool,
+    /// Per file, the proven rows, or `None` if the residual part reads it.
+    rows: HashMap<FileId, OnceCell<Option<Arc<RoaringBitmap>>>>,
 }
 
 impl TermDecision {
@@ -395,10 +389,10 @@ impl TermDecision {
     /// contradicts its manifest bounds.
     #[cfg(test)]
     pub(crate) async fn rows(&self, file: &FileHandle) -> Option<Arc<RoaringBitmap>> {
-        self.decide(file).await?.rows.clone()
+        self.decide(file).await?.clone()
     }
 
-    async fn decide(&self, file: &FileHandle) -> Option<&FileDecision> {
+    async fn decide(&self, file: &FileHandle) -> Option<&Option<Arc<RoaringBitmap>>> {
         let cell = self.rows.get(&file.file_id().file_id())?;
         let decision = cell
             .get_or_init(|| async {
@@ -412,19 +406,13 @@ impl TermDecision {
                 let reader = reader.remote_read(self.remote_read.clone());
                 let footer = reader
                     .page_index_policy(PageIndexPolicy::Optional)
-                    .read_statistics_with_miss()
+                    .read_statistics()
                     .await;
                 match footer {
-                    Ok((sst, footer_cache_miss)) => FileDecision {
-                        rows: self.proven_rows(file, &sst).await,
-                        footer_cache_miss,
-                    },
+                    Ok(sst) => self.proven_rows(file, &sst).await,
                     Err(err) => {
                         warn!(err; "Failed to read footer of {}", file.file_id());
-                        FileDecision {
-                            rows: None,
-                            footer_cache_miss: false,
-                        }
+                        None
                     }
                 }
             })
@@ -519,19 +507,16 @@ impl TimeTopKRows {
             false => None,
         };
         let Some(decision) = decision else {
-            return FileSelection::Read {
-                rows: None,
-                footer_cache_miss: false,
-            };
+            return FileSelection::Read { rows: None };
         };
-        match &decision.rows {
+        match decision {
             Some(rows) => metrics.record_proven(rows),
             None => metrics.files_undecided += 1,
         }
-        if decision.rows.as_ref().is_some_and(|rows| rows.is_empty()) {
+        if decision.as_ref().is_some_and(|rows| rows.is_empty()) {
             return FileSelection::Skip;
         }
-        let rows = match &decision.rows {
+        let rows = match decision {
             Some(rows) if rows.len() > self.fetch as u64 => {
                 Some(ProvenRows::TimeTopK(TimeTopKSelection {
                     rows: rows.clone(),
@@ -548,10 +533,7 @@ impl TimeTopKRows {
             // single words, and keeps read-ahead and the lazy page index.
             _ => None,
         };
-        FileSelection::Read {
-            rows,
-            footer_cache_miss: decision.footer_cache_miss,
-        }
+        FileSelection::Read { rows }
     }
 }
 
@@ -574,8 +556,6 @@ pub(crate) enum FileSelection {
     Read {
         /// The rows to read, or `None` for all of them.
         rows: Option<ProvenRows>,
-        /// Whether a footer read before the scan missed the metadata cache.
-        footer_cache_miss: bool,
     },
 }
 
@@ -590,28 +570,21 @@ impl FileRows {
     ) -> FileSelection {
         match self {
             FileRows::Proven(decision) => match decision.decide(file).await {
-                Some(FileDecision {
-                    rows: Some(rows),
-                    footer_cache_miss,
-                }) => {
+                Some(Some(rows)) => {
                     metrics.record_proven(rows);
                     FileSelection::Read {
                         rows: Some(ProvenRows::Exact(rows.clone())),
-                        footer_cache_miss: *footer_cache_miss,
                     }
                 }
                 _ => FileSelection::Skip,
             },
             FileRows::Residual(decision) => match decision.decide(file).await {
-                Some(FileDecision { rows: Some(_), .. }) => FileSelection::Skip,
+                Some(Some(_)) => FileSelection::Skip,
                 decision => {
                     if decision.is_some() {
                         metrics.files_undecided += 1;
                     }
-                    FileSelection::Read {
-                        rows: None,
-                        footer_cache_miss: decision.is_some_and(|d| d.footer_cache_miss),
-                    }
+                    FileSelection::Read { rows: None }
                 }
             },
             FileRows::TimeTopK(topk) => topk.select(file, metrics).await,
@@ -1340,12 +1313,11 @@ fn term_clause(expr: &Expr) -> Option<TermClause<'_>> {
     })
 }
 
-/// Parses `matches_term(lower(column), 'term')` where the term is ASCII
-/// without uppercase letters and starts and ends with a letter or digit,
-/// returning the column and the term. Such a term made of letters and digits
-/// only matches where the lowercased text has it as a whole token, so its
-/// native posting holds exactly the matching rows; any other is a phrase that
-/// native positions decide.
+/// Parses `matches_term(lower(column), 'term')` where the term has no
+/// uppercase letters and its edges are whole tokens of every matching text
+/// (see [`has_whole_edge_tokens`]), returning the column and the term. A term
+/// that is one native token has exactly the matching rows in its posting; any
+/// other is a phrase that native positions decide.
 fn term_call(expr: &Expr) -> Option<(&str, &str)> {
     let Expr::ScalarFunction(func) = expr else {
         return None;
@@ -1365,15 +1337,12 @@ fn term_call(expr: &Expr) -> Option<(&str, &str)> {
     let [Expr::Column(column)] = lower.args.as_slice() else {
         return None;
     };
-    let bytes = term.as_bytes();
     // `TermFormula` reads an empty column name as no term clause at all.
     (func.name() == "matches_term"
         && lower.name() == "lower"
         && !column.name.is_empty()
-        && term.is_ascii()
-        && !bytes.iter().any(u8::is_ascii_uppercase)
-        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && !term.chars().any(char::is_uppercase)
+        && has_whole_edge_tokens(term)
         // Also limits a whole phrase, which the scan then answers instead.
         && index::fulltext_index::native::is_indexed_term(term))
     .then_some((column.name.as_str(), term.as_str()))
@@ -2401,6 +2370,8 @@ mod tests {
             ]),
             terms(&[&["a", "b", "c"]], &["d", "e"])
         );
+        assert_eq!(parse(vec![term("k0", "中文")]), terms(&[&["中文"]], &[]));
+        assert_eq!(parse(vec![term("k0", "エラ")]), terms(&[&["エラ"]], &[]));
         assert_eq!(parse(vec![col("k0").eq(lit("x"))]), Some(None));
         for filters in [
             // The complement of a posting also holds NULL text.
@@ -2415,6 +2386,11 @@ mod tests {
             vec![term("k0", "a b-")],
             vec![term("k0", "-a")],
             vec![term("k0", "naïve x")],
+            // A term with CJK characters matches as a substring, so an edge
+            // may be part of a longer token.
+            vec![term("k0", "中")],
+            vec![term("k0", "a中文")],
+            vec![term("k0", "エ")],
             // A phrase needs positions.
             vec![term("k0", "a"), term("k0", "a b")],
             vec![term("k0", "a"), not(term("k0", "a_b"))],

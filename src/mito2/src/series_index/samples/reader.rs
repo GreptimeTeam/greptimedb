@@ -87,12 +87,10 @@ fn decode_float_column(
     rows: usize,
     nulls: u32,
     selected: Range<usize>,
-) -> Result<ArrayRef> {
+) -> Result<(ArrayRef, usize)> {
     if nulls == 0 {
-        return Ok(Arc::new(Float64Array::new(
-            decode_nonnull_float_column(bytes, encoding, rows, selected)?,
-            None,
-        )));
+        let (values, decoded_rows) = decode_nonnull_float_column(bytes, encoding, rows, selected)?;
+        return Ok((Arc::new(Float64Array::new(values, None)), decoded_rows));
     }
     require(
         !is_dense_float(encoding),
@@ -102,9 +100,12 @@ fn decode_float_column(
         return Err(unsupported("samples Float64 encoding"));
     }
     let values = codec::decode_float(bytes, rows, nulls)?;
-    Ok(Arc::new(Float64Array::from_iter(
-        selected.map(|i| values[i].map(f64::from_bits)),
-    )))
+    Ok((
+        Arc::new(Float64Array::from_iter(
+            selected.map(|i| values[i].map(f64::from_bits)),
+        )),
+        rows,
+    ))
 }
 
 fn decode_nonnull_float_column(
@@ -112,17 +113,28 @@ fn decode_nonnull_float_column(
     encoding: u16,
     rows: usize,
     selected: Range<usize>,
-) -> Result<ScalarBuffer<f64>> {
+) -> Result<(ScalarBuffer<f64>, usize)> {
     match encoding {
         SHUFFLED_FLOAT64_ENCODING => {
-            Ok(codec::decode_shuffled_float(bytes, rows, selected)?.into())
+            let values = codec::decode_shuffled_float(bytes, rows, selected)?;
+            let decoded_rows = values.len();
+            Ok((values.into(), decoded_rows))
         }
-        DECIMAL_FLOAT64_ENCODING => Ok(codec::decode_decimal_float(bytes, rows, selected)?.into()),
-        DECIMAL_PLANES_ENCODING => Ok(codec::decode_decimal_planes(bytes, rows, selected)?.into()),
-        FLOAT64_ENCODING => Ok(
+        DECIMAL_FLOAT64_ENCODING => {
+            let (values, decoded_rows) = codec::decode_decimal_float(bytes, rows, selected)?;
+            Ok((values.into(), decoded_rows))
+        }
+        DECIMAL_PLANES_ENCODING => {
+            let end = selected.end;
+            let values = codec::decode_decimal_planes(bytes, rows, selected)?;
+            let decoded_rows = rows.min(end.div_ceil(codec::DECIMAL_RUN) * codec::DECIMAL_RUN);
+            Ok((values.into(), decoded_rows))
+        }
+        FLOAT64_ENCODING => Ok((
             ScalarBuffer::from(codec::decode_nonnull_float(bytes, rows)?)
                 .slice(selected.start, selected.len()),
-        ),
+            rows,
+        )),
         _ => Err(unsupported("samples Float64 encoding")),
     }
 }
@@ -291,6 +303,7 @@ fn decode_block(
                 )?)),
                 _ if *ty == DataType::Float64 => {
                     decode_float_column(&bytes, payload.encoding, rows, col.nulls, 0..rows)
+                        .map(|(array, _)| array)
                 }
                 _ => Ok(Arc::new(histogram::decode(&bytes, ty, rows, col.nulls)?)),
             }
@@ -313,13 +326,14 @@ pub(crate) struct SamplesReader {
     prefix: Arc<str>,
 }
 impl SamplesReader {
-    /// A foreign file belongs to a different sequence domain. A local file's sequence is
-    /// normally only an upper bound; substitute it only when the producer opted in.
+    /// A foreign file belongs to a different sequence domain, unless the target took it over
+    /// from its split source. The sequence of any other file is normally only an upper bound;
+    /// substitute it only when the producer opted in.
     /// A copied file has no sequence of its own and keeps the one it was read at.
     pub(crate) fn sequence_override(&self, target: RegionId) -> Option<SequenceNumber> {
         let file = self.handle.meta_ref();
-        let admitted =
-            file.region_id != target || (!file.preserve_row_sequence && self.use_file_sequence);
+        let admitted = !file.uses_local_sequence(target)
+            || (!file.preserve_row_sequence && self.use_file_sequence);
         file.sequence
             .filter(|_| admitted)
             .or(file.copied_row_sequence)
@@ -443,6 +457,7 @@ impl SamplesReader {
         let mut directories = Vec::with_capacity(samples.parts.len());
         let mut readers = Vec::with_capacity(samples.parts.len());
         let mut reporter = SamplesReadMetrics::for_scan(reporter);
+        let io = reporter.source_io();
         let metrics = &mut reporter.data;
         for (index, part) in samples.parts.iter().enumerate() {
             let tail_size = part.tail_size;
@@ -469,7 +484,8 @@ impl SamplesReader {
                 &path,
                 part.file_size,
             )
-            .await?;
+            .await?
+            .with_io(io.clone());
             metrics.samples_part_reader += started.elapsed();
             let started = Instant::now();
             let tail = reader
@@ -522,7 +538,7 @@ impl SamplesReader {
                 manifest = Some(descriptor);
             }
             directories.push(directory);
-            readers.push(OnceCell::new_with(Some(reader)));
+            readers.push(OnceCell::new_with(Some(reader.with_io(None))));
             metrics.samples_part_index_decode += started.elapsed();
         }
         let manifest = manifest.ok_or_else(|| invalid("missing sample part tail"))?;
@@ -617,6 +633,7 @@ impl SamplesFormatReader for SamplesReader {
                     request.memory_pool.as_ref().map(|pool| MemoryConsumer::new(name).register(pool))
                 };
                 let mut reporter = SamplesReadMetrics::for_scan(request.metrics.as_ref());
+                let io = reporter.source_io();
                 let metrics = &mut reporter.data;
                 for part in &manifest.files {
                     let bounds = Bounds { first: part.first, last: part.last, min: part.min_timestamp, max: part.max_timestamp };
@@ -629,7 +646,7 @@ impl SamplesFormatReader for SamplesReader {
                         metrics.samples_part_reader += part_open_started.elapsed();
                         result
                     }).await?;
-                    let reader = reader.clone().with_refill();
+                    let reader = reader.clone().with_io(io.clone()).with_refill();
                     let object = NarthexPartKey { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
                     let descriptor = part.clone();
                     let meta = &samples.parts[part.part_id as usize];
@@ -728,6 +745,7 @@ impl SamplesFormatReader for SamplesReader {
         }
         Ok(Box::pin(async_stream::try_stream! {
             let mut reporter = SamplesReadMetrics::for_scan(request.metrics.as_ref());
+            let io = reporter.source_io();
             let metrics = &mut reporter.data;
             if empty { return; }
             let ids = request.selection.ids();
@@ -778,6 +796,7 @@ impl SamplesFormatReader for SamplesReader {
                 let reader = parts[part.part_id as usize].get_or_try_init(|| async {
                     ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(part.part_id), &store, &path, samples.parts[part.part_id as usize].file_size).await
                 }).await?;
+                let reader = &reader.clone().with_io(io.clone());
                 let object = NarthexPartKey { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
                 let metadata_started = Instant::now();
                 let directories = tail_groups.clone();
@@ -2067,6 +2086,7 @@ async fn read_block(
     let strict_put_tail = last_row_tail_request && put_block;
     if strict_put_tail {
         selected = (selected.end - 2)..selected.end;
+        metrics.last_row_tail_blocks += 1;
     }
     if float_put_request
         && put_block
@@ -2092,8 +2112,11 @@ async fn read_block(
             PutSequence::PerRow(values)
         };
         let payload = load_column_chunk(&scratch.buffers, value, decoder)?;
-        let values =
+        let (values, decoded_rows) =
             decode_nonnull_float_column(payload, value.payload.encoding, rows, selected.clone())?;
+        if strict_put_tail {
+            metrics.last_row_tail_value_decoded_rows += decoded_rows as u64;
+        }
         let time = match (
             strict_put_tail,
             times.ok_or_else(|| invalid("missing decoded sample time"))?,
@@ -2250,13 +2273,17 @@ async fn read_block(
                             }
                         }
                     } else if let Some(column) = column {
-                        decode_float_column(
+                        let (array, decoded_rows) = decode_float_column(
                             load_column_chunk(&scratch.buffers, column, decoder)?,
                             column.payload.encoding,
                             block.rows as usize,
                             column.nulls,
                             selected.clone(),
-                        )?
+                        )?;
+                        if strict_put_tail {
+                            metrics.last_row_tail_value_decoded_rows += decoded_rows as u64;
+                        }
+                        array
                     } else {
                         Arc::new(Float64Array::from(vec![None::<f64>; selected.len()]))
                     }

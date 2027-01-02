@@ -26,20 +26,19 @@ use common_telemetry::tracing_context::TracingContext;
 use common_telemetry::{debug, error};
 use common_wal::options::WalOptions;
 use futures::future::join_all;
-use snafu::ensure;
+use snafu::{ResultExt, ensure};
 use store_api::storage::{RegionId, RegionNumber};
-use table::metadata::{TableId, TableInfo};
+use table::metadata::TableId;
 use table::table_name::TableName;
 
 use crate::cache_invalidator::Context;
-use crate::ddl::utils::{
-    add_peer_context_if_needed, convert_region_routes_to_detecting_regions, region_storage_path,
-};
-use crate::ddl::{CreateRequestBuilder, DdlContext, build_template_from_raw_table_info};
+use crate::ddl::DdlContext;
+use crate::ddl::utils::{add_peer_context_if_needed, convert_region_routes_to_detecting_regions};
 use crate::error::{self, Result};
 use crate::instruction::CacheIdent;
 #[cfg(feature = "enterprise")]
 use crate::key::DroppedTableLifecycle;
+use crate::key::datanode_table::RegionInfo;
 use crate::key::table_name::TableNameKey;
 use crate::key::table_route::TableRouteValue;
 use crate::node_manager::NodeManagerRef;
@@ -48,6 +47,7 @@ use crate::rpc::router::{
     RegionRoute, find_follower_regions, find_followers, find_leader_regions, find_leaders,
     operating_leader_regions,
 };
+use crate::wal_provider::serialize_wal_options;
 
 /// [Control] indicated to the caller whether to go to the next step.
 #[derive(Debug)]
@@ -400,14 +400,9 @@ impl DropTableExecutor {
         &self,
         node_manager: &NodeManagerRef,
         leader_region_registry: &LeaderRegionRegistryRef,
-        table_info: &TableInfo,
         region_routes: &[RegionRoute],
-        region_wal_options: &HashMap<RegionNumber, WalOptions>,
+        region_info: &RegionInfo,
     ) -> Result<()> {
-        let template = build_template_from_raw_table_info(table_info)?;
-        let builder = CreateRequestBuilder::new(template, None);
-        let storage_path = region_storage_path(&self.table.catalog_name, &self.table.schema_name);
-
         let leaders = find_leaders(region_routes);
         let mut cleanup_region_tasks = Vec::with_capacity(leaders.len());
         let table_id = self.table_id;
@@ -421,22 +416,19 @@ impl DropTableExecutor {
 
             for region_id in region_ids {
                 debug!("Cleaning region {region_id} offline on Datanode {datanode:?}");
-                let create_request = builder.build_one(
-                    region_id,
-                    storage_path.clone(),
-                    region_wal_options,
-                    &HashMap::new(),
-                )?;
+                let mut options = region_info.region_options.clone();
+                serialize_wal_options(&mut options, region_id, &region_info.region_wal_options)
+                    .context(error::SerializeWalOptionsSnafu { region_id })?;
                 let request = RegionRequest {
                     header: Some(RegionRequestHeader {
                         tracing_context: TracingContext::from_current_span().to_w3c(),
                         ..Default::default()
                     }),
                     body: Some(region_request::Body::CleanUp(PbCleanUpRequest {
-                        region_id: create_request.region_id,
-                        engine: create_request.engine,
-                        path: create_request.path,
-                        options: create_request.options,
+                        region_id: region_id.as_u64(),
+                        engine: region_info.engine.clone(),
+                        path: region_info.region_storage_path.clone(),
+                        options,
                     })),
                 };
                 let datanode = datanode.clone();

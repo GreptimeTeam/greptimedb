@@ -34,9 +34,8 @@ DESC TABLE t1;
 DESC TABLE t2;
 
 -- should be failed
--- SQLNESS REPLACE (region\s\d+\(\d+\,\s\d+\)) region
 DROP TABLE phy;
--- metadata should be restored
+-- metadata should be kept
 DESC TABLE phy;
 
 DROP TABLE t1;

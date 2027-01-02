@@ -186,6 +186,10 @@ pub trait EventListener: Send + Sync {
     /// handled any completion the task reported before.
     async fn on_index_build_stopped(&self, _region_file_id: RegionFileId) {}
 
+    /// Reports the number of result senders attached to an index build.
+    #[cfg(test)]
+    fn on_index_build_scheduled(&self, _waiters: usize) {}
+
     /// Notifies the listener after the final source check and before manifest publication.
     async fn on_index_build_before_manifest_commit(&self, _region_file_id: RegionFileId) {}
 

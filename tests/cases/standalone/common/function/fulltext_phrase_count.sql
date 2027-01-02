@@ -101,3 +101,66 @@ SELECT host, count(*) AS c FROM ft_phrase_plain WHERE matches_term(lower(msg), '
 DROP TABLE ft_phrase_idx;
 
 DROP TABLE ft_phrase_plain;
+
+-- Terms with CJK characters match as substrings. Two CJK characters and
+-- phrases that start and end with two of them are decided by the postings.
+CREATE TABLE ft_han_idx (
+    host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, msg STRING FULLTEXT INDEX WITH (backend = 'inverted', positions = 'true')
+) ENGINE=mito WITH (append_mode = 'true');
+
+CREATE TABLE ft_han_plain (
+    host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, msg STRING
+) ENGINE=mito WITH (append_mode = 'true');
+
+INSERT INTO ft_han_idx VALUES ('a', 1, '登录手机号18888888888的动态key'), ('a', 2, '手机，号码'), ('b', 3, '旧手机'), ('b', 4, '手'), ('a', 5, 'iPhone手机'), ('b', 6, '手机号码 手机'), ('a', 7, NULL), ('a', 8, 'サーバーエラー発生'), ('b', 9, 'エラ'), ('a', 10, '오류가 발생'), ('b', 11, 'ユーザーJoséがログイン');
+
+ADMIN FLUSH_TABLE('ft_han_idx');
+
+INSERT INTO ft_han_plain VALUES ('a', 1, '登录手机号18888888888的动态key'), ('a', 2, '手机，号码'), ('b', 3, '旧手机'), ('b', 4, '手'), ('a', 5, 'iPhone手机'), ('b', 6, '手机号码 手机'), ('a', 7, NULL), ('a', 8, 'サーバーエラー発生'), ('b', 9, 'エラ'), ('a', 10, '오류가 발생'), ('b', 11, 'ユーザーJoséがログイン');
+
+SELECT count(*) FROM ft_han_idx WHERE matches_term(lower(msg), '手机');
+
+SELECT count(*) FROM ft_han_plain WHERE matches_term(lower(msg), '手机');
+
+SELECT host, ts FROM ft_han_idx WHERE matches_term(lower(msg), '手机号') ORDER BY host, ts;
+
+SELECT host, ts FROM ft_han_plain WHERE matches_term(lower(msg), '手机号') ORDER BY host, ts;
+
+SELECT count(*) FROM ft_han_idx WHERE matches_term(lower(msg), '手机，号码');
+
+SELECT count(*) FROM ft_han_plain WHERE matches_term(lower(msg), '手机，号码');
+
+SELECT count(*) FROM ft_han_idx WHERE matches_term(lower(msg), '手');
+
+SELECT count(*) FROM ft_han_plain WHERE matches_term(lower(msg), '手');
+
+-- SQLNESS REPLACE (?s).*("term_count":\{[^}]*\}).* ${1}
+EXPLAIN ANALYZE VERBOSE SELECT count(*) FROM ft_han_idx WHERE matches_term(lower(msg), '手机号');
+
+-- Kana and Hangul are split like Han characters.
+SELECT host, ts FROM ft_han_idx WHERE matches_term(lower(msg), 'エラ') ORDER BY host, ts;
+
+SELECT host, ts FROM ft_han_plain WHERE matches_term(lower(msg), 'エラ') ORDER BY host, ts;
+
+SELECT count(*) FROM ft_han_idx WHERE matches_term(lower(msg), 'エラー');
+
+SELECT count(*) FROM ft_han_plain WHERE matches_term(lower(msg), 'エラー');
+
+SELECT count(*) FROM ft_han_idx WHERE matches_term(lower(msg), '오류');
+
+SELECT count(*) FROM ft_han_plain WHERE matches_term(lower(msg), '오류');
+
+SELECT count(*) FROM ft_han_idx WHERE matches_term(lower(msg), '류가 발생');
+
+SELECT count(*) FROM ft_han_plain WHERE matches_term(lower(msg), '류가 발생');
+
+SELECT host, ts FROM ft_han_idx WHERE matches_term(lower(msg), 'josé') ORDER BY host, ts;
+
+SELECT host, ts FROM ft_han_plain WHERE matches_term(lower(msg), 'josé') ORDER BY host, ts;
+
+-- SQLNESS REPLACE (?s).*("term_count":\{[^}]*\}).* ${1}
+EXPLAIN ANALYZE VERBOSE SELECT count(*) FROM ft_han_idx WHERE matches_term(lower(msg), 'エラー');
+
+DROP TABLE ft_han_idx;
+
+DROP TABLE ft_han_plain;

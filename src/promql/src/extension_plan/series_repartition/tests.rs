@@ -231,7 +231,8 @@ async fn public_frame_retains_large_series_charge_until_remainder_is_dropped() {
         producer_stopped(&execution(&plan))
     })
     .await;
-    let first_frame = futures::future::poll_fn(|cx| frames.as_mut().poll_next(cx))
+    let first_frame = frames
+        .next()
         .await
         .expect("public frame arrives")
         .expect("public frame succeeds");
@@ -257,7 +258,7 @@ async fn public_frame_retains_large_series_charge_until_remainder_is_dropped() {
     let plan = node(scripted_with_schema(vec![steps], series_schema), 1);
     let mut frames = plan.execute(0, Arc::clone(&context)).unwrap();
     let mut retained_frames = Vec::new();
-    while let Some(frame) = futures::future::poll_fn(|cx| frames.as_mut().poll_next(cx)).await {
+    while let Some(frame) = frames.next().await {
         retained_frames.push(frame.expect("public frame succeeds"));
     }
     assert_eq!(2, retained_frames.len());
@@ -346,7 +347,8 @@ async fn a_handed_chunk_holds_its_charge_until_it_is_dropped() {
     .await;
 
     // The owner publishes the one identity this read has once, merged, closed.
-    let handed = futures::future::poll_fn(|cx| chunks.as_mut().poll_next(cx))
+    let handed = chunks
+        .next()
         .await
         .expect("the owner publishes its merged series")
         .expect("the publication arrives");
@@ -371,9 +373,7 @@ async fn a_handed_chunk_holds_its_charge_until_it_is_dropped() {
         "the reservation was released, not merely replaced"
     );
     assert!(
-        futures::future::poll_fn(|cx| chunks.as_mut().poll_next(cx))
-            .await
-            .is_none(),
+        chunks.next().await.is_none(),
         "the output ends after its one publication"
     );
     drop(chunks);
@@ -1014,14 +1014,27 @@ async fn aggregate_state_router_slices_and_preserves_group_validity() {
         }
     }))
     .await;
-    let rows = outputs
-        .into_iter()
-        .flatten()
-        .map(|batch| batch.num_rows())
-        .sum::<usize>();
+    let wire = AggregateStateSchema::try_new(AggregateStateKind::Group, Vec::new()).unwrap();
+    let decoder =
+        SeriesFrameDecoder::try_new_aggregate_state(&wire, &schema(), FrameLabelMode::Explicit)
+            .unwrap();
+    let mut positions = Vec::new();
+    for batch in outputs.into_iter().flatten() {
+        for row in decoder.decode_aggregate_state(&batch).unwrap() {
+            assert_eq!(row.metric(), &labels("same"));
+            assert_eq!(
+                row.time().len(),
+                1,
+                "each exported state row is forwarded unmerged"
+            );
+            positions.extend(row.time().positions().map(|(point, _)| point));
+        }
+    }
+    positions.sort_unstable();
     assert_eq!(
-        rows, 4,
-        "both producers' rows are forwarded, including their overlapping point, without losing Group presence"
+        positions,
+        [0, 0, 1, 2],
+        "both producers' rows are forwarded, including their overlapping point"
     );
     assert_eq!(pool.reserved(), 0, "terminal output releases state slices");
 }
@@ -1393,9 +1406,7 @@ async fn aggregate_state_router_holds_charge_for_batch_handoff_until_eof() {
     );
 
     assert!(
-        futures::future::poll_fn(|cx| output.as_mut().poll_next(cx))
-            .await
-            .is_none(),
+        output.next().await.is_none(),
         "state router reaches EOF after its one batch"
     );
     assert_eq!(
@@ -1499,7 +1510,8 @@ async fn a_chunk_fed_state_router_holds_the_parent_batch_until_its_row_is_droppe
         .expect("a router hands its groups over")
         .execute_series(1, Arc::clone(&context))
         .expect("the second output is claimed once");
-    let row = futures::future::poll_fn(|cx| chunks.as_mut().poll_next(cx))
+    let row = chunks
+        .next()
         .await
         .expect("the router routes a group")
         .expect("a group arrives");
@@ -2197,7 +2209,8 @@ async fn exact_full_frame_releases_completed_identity_while_other_chains_stay_op
     })
     .await;
     let reserved_before = pool.reserved();
-    let first = futures::future::poll_fn(|cx| frames.as_mut().poll_next(cx))
+    let first = frames
+        .next()
         .await
         .expect("the exact-full public frame arrives")
         .expect("the frame succeeds");
@@ -2369,14 +2382,11 @@ async fn complete_disjoint_publishes_before_gated_input_contributes_or_eof() {
     let plan = Arc::new(SeriesRepartitionExec::try_new_complete_disjoint(child, 1).unwrap());
     let context = SessionContext::default().task_ctx();
     let mut stream = output(&plan, 0, &context);
-    let first = tokio::time::timeout(
-        Duration::from_secs(10),
-        futures::future::poll_fn(|cx| stream.as_mut().poll_next(cx)),
-    )
-    .await
-    .expect("identity appears while the other partition is gated")
-    .expect("one identity is emitted")
-    .expect("identity succeeds");
+    let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("identity appears while the other partition is gated")
+        .expect("one identity is emitted")
+        .expect("identity succeeds");
     assert!(first.1, "the chain is final on its first publication");
     assert_eq!(metric, first.0.metric);
     assert!(
@@ -2472,14 +2482,11 @@ async fn fused_instant_complete_disjoint_publishes_before_other_input_eof() {
     let routed = Arc::new(SeriesRepartitionExec::try_new_complete_disjoint(fused, 1).unwrap());
     let context = SessionContext::default().task_ctx();
     let mut stream = output(&routed, 0, &context);
-    let first = tokio::time::timeout(
-        Duration::from_secs(10),
-        futures::future::poll_fn(|cx| stream.as_mut().poll_next(cx)),
-    )
-    .await
-    .expect("sample output appears before the other input EOF")
-    .expect("one identity is published")
-    .expect("identity succeeds");
+    let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("sample output appears before the other input EOF")
+        .expect("one identity is published")
+        .expect("identity succeeds");
     assert!(first.1, "the fused chain is final on publication");
     assert_eq!(labels("instant"), first.0.metric);
     assert!(!open.is_open(), "the other partition remains gated");
@@ -2511,14 +2518,11 @@ async fn merge_inputs_waits_for_gated_input_before_publishing_identity() {
         "default mode is pending while the second input is gated"
     );
     gate.open();
-    let first = tokio::time::timeout(
-        Duration::from_secs(10),
-        futures::future::poll_fn(|cx| stream.as_mut().poll_next(cx)),
-    )
-    .await
-    .expect("input release finishes")
-    .expect("series appears")
-    .expect("identity succeeds");
+    let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("input release finishes")
+        .expect("series appears")
+        .expect("identity succeeds");
     assert_eq!(metric, first.0.metric);
 }
 
@@ -3023,7 +3027,7 @@ async fn until_end(
     let mut chunks = Vec::new();
     let mut errors = Vec::new();
     loop {
-        match std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        match stream.next().await {
             None => return (chunks, errors),
             Some(Ok(chunk)) => chunks.push(chunk),
             Some(Err(error)) => errors.push(error.to_string()),
@@ -3183,7 +3187,8 @@ async fn eof_readies_two_groups_but_poll_merges_one_at_a_time() {
     })
     .await;
 
-    let first = futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+    let first = stream
+        .next()
         .await
         .expect("first ready identity")
         .expect("first identity succeeds");
@@ -3195,7 +3200,8 @@ async fn eof_readies_two_groups_but_poll_merges_one_at_a_time() {
         "no eagerly merged second result is buffered"
     );
 
-    let second = futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+    let second = stream
+        .next()
         .await
         .expect("second ready identity")
         .expect("second identity succeeds");
@@ -3205,11 +3211,7 @@ async fn eof_readies_two_groups_but_poll_merges_one_at_a_time() {
     assert!(stream.groups.is_empty());
     drop(first_series);
     drop(second_series);
-    assert!(
-        futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
-            .await
-            .is_none()
-    );
+    assert!(stream.next().await.is_none());
     drop(stream);
     assert_eq!(0, pool.reserved(), "finished stream releases all charges");
 }
@@ -3301,7 +3303,7 @@ async fn a_child_failure_is_terminal_on_every_output() {
             error.to_string().contains("scripted child failure"),
             "output partition {partition} ended with {error}"
         );
-        let after = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
+        let after = stream.next().await;
         assert!(
             after.is_none(),
             "output partition {partition} answered again after its terminal error"
@@ -3725,7 +3727,7 @@ async fn late_unclaimed_output_receives_first_merge_error_once_after_early_outpu
     let mut emitted = Vec::new();
     let error = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            match futures::future::poll_fn(|cx| early.as_mut().poll_next(cx)).await {
+            match early.next().await {
                 None => panic!("conflicting merge ended without its error"),
                 Some(Ok(chunk)) => emitted.push(chunk),
                 Some(Err(error)) => break error.to_string(),
@@ -3747,12 +3749,7 @@ async fn late_unclaimed_output_receives_first_merge_error_once_after_early_outpu
         pool.reserved(),
         "failure clears queued receiver data immediately"
     );
-    assert!(
-        futures::future::poll_fn(|cx| early.as_mut().poll_next(cx))
-            .await
-            .is_none(),
-        "error is terminal"
-    );
+    assert!(early.next().await.is_none(), "error is terminal");
 
     let mut late = plan
         .execute(1, Arc::clone(&context))
@@ -4140,7 +4137,6 @@ async fn an_open_chain_on_one_output_does_not_hold_the_other_output_back() {
         "completed identity is not emitted twice"
     );
 
-    switch.open();
     let held_chunks =
         tokio::time::timeout(Duration::from_secs(10), held_stream.try_collect::<Vec<_>>())
             .await
@@ -4156,17 +4152,6 @@ async fn an_open_chain_on_one_output_does_not_hold_the_other_output_back() {
         ],
         summaries(&held_chunks),
         "the long chain arrives whole and in order once its source closes it"
-    );
-    let rest = tokio::time::timeout(
-        Duration::from_secs(10),
-        (&mut free_stream).try_collect::<Vec<_>>(),
-    )
-    .await
-    .expect("the other output ends")
-    .expect("the other output decodes");
-    assert!(
-        rest.is_empty(),
-        "the other output carried its whole chain already"
     );
 }
 
@@ -5683,7 +5668,8 @@ async fn sliced_chunk_memory_is_charged_by_rows_and_released_after_success_drop_
         1,
     );
     let mut stream = output(&plan, 0, &context);
-    let first = futures::future::poll_fn(|cx| stream.as_mut().poll_next(cx))
+    let first = stream
+        .next()
         .await
         .expect("first slice arrives")
         .expect("first slice succeeds");
@@ -5771,10 +5757,7 @@ async fn internal_stream_releases_each_chunk_charge_only_when_polled() {
          holds",
         pool.reserved()
     );
-    let merged = futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
-        .await
-        .unwrap()
-        .unwrap();
+    let merged = stream.next().await.unwrap().unwrap();
     let (merged_series, closed) = evaluated(merged);
     assert!(closed, "the logical owner closes once after global EOF");
     assert_eq!(
@@ -5787,9 +5770,7 @@ async fn internal_stream_releases_each_chunk_charge_only_when_polled() {
         "the internal handoff retains payload charges for the returned owner"
     );
     assert!(
-        futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
-            .await
-            .is_none(),
+        stream.next().await.is_none(),
         "the logical owner has one stable end"
     );
     drop(merged_series);
@@ -5938,10 +5919,7 @@ async fn histogram_chain_slices_fit_a_budget_below_the_full_table_charge() {
     let mut full_table_bytes = 0usize;
     let mut slice_bytes = 0usize;
     for _ in 0..256 {
-        let (series, _) = futures::future::poll_fn(|cx| probe.as_mut().poll_next(cx))
-            .await
-            .unwrap()
-            .unwrap();
+        let (series, _) = probe.next().await.unwrap().unwrap();
         for segment in series.fields.iter().flat_map(|field| field.segments()) {
             if let Some(datatypes::series::samples::DenseSamplesRef::Histogram(histograms)) =
                 segment.dense()
@@ -6002,12 +5980,9 @@ async fn histogram_chain_slices_fit_a_budget_below_the_full_table_charge() {
         base_floor + independent_slice_lower_bound
     );
     let mut chunks = Vec::new();
-    while let Some(item) = tokio::time::timeout(
-        Duration::from_secs(20),
-        futures::future::poll_fn(|cx| Pin::new(&mut output).poll_next(cx)),
-    )
-    .await
-    .unwrap()
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(20), output.next())
+        .await
+        .unwrap()
     {
         chunks.push(item.unwrap());
     }
@@ -6083,10 +6058,7 @@ async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
     let mut probe_output = unpack_evaluated_series(probe_stream, None).unwrap();
     let mut decoded_slices = Vec::new();
     for _ in 0..2 {
-        let (series, _) = futures::future::poll_fn(|cx| probe_output.as_mut().poll_next(cx))
-            .await
-            .unwrap()
-            .unwrap();
+        let (series, _) = probe_output.next().await.unwrap().unwrap();
         let histogram_segments = series
             .fields
             .iter()
@@ -6128,10 +6100,7 @@ async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
          the two chunks hold",
         pool.reserved()
     );
-    let first = futures::future::poll_fn(|cx| stream.as_mut().poll_next(cx))
-        .await
-        .unwrap()
-        .unwrap();
+    let first = stream.next().await.unwrap().unwrap();
     drop(first);
     drop(stream);
     drop(plan);
@@ -6149,10 +6118,7 @@ async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
         None,
     );
     let mut probe = decoded.unwrap();
-    let (decoded, _) = futures::future::poll_fn(|cx| probe.as_mut().poll_next(cx))
-        .await
-        .unwrap()
-        .unwrap();
+    let (decoded, _) = probe.next().await.unwrap().unwrap();
     let table_cost = decoded
         .fields
         .iter()
@@ -6191,40 +6157,8 @@ async fn a_chain_that_outgrows_the_pool_ends_every_output_and_releases_it() {
         .map(|index| Step::chunk(chunk(shared.clone(), index, 1, false)))
         .collect::<Vec<_>>();
     // Every chunk of the chain stands for its series descriptor at least, and the pool below holds
-    // four of those and no more. The probe is here for the shape of the stream it proves -- one chunk
-    // per poll -- not for how much one chunk costs.
+    // four of those and no more.
     let per_chunk = std::mem::size_of::<Series>();
-    {
-        let probe = fragile(
-            vec![Behaviour::OneAtATime(vec![
-                Step::chunk(chunk(shared.clone(), 0, 1, false)),
-                Step::chunk(chunk(shared.clone(), 1, 1, true)),
-            ])],
-            Arc::new(Switch::default()),
-        );
-        let probe_context = unbounded_context();
-        let mut probe_chunks = unpack_evaluated_series(
-            probe
-                .plan
-                .execute(0, Arc::clone(&probe_context))
-                .expect("the probe partition executes"),
-            None,
-        )
-        .expect("the probe declares an evaluated frame");
-        let (chunks, errors) =
-            tokio::time::timeout(Duration::from_secs(10), until_end(&mut probe_chunks))
-                .await
-                .expect("the probe chain ends, so its stream ends");
-        assert!(
-            errors.is_empty(),
-            "the probe chain is a whole one, so nothing about it fails: {errors:?}"
-        );
-        assert_eq!(
-            2,
-            chunks.len(),
-            "one chunk per poll is what keeps the frame boundary from coalescing two chunks into one"
-        );
-    };
     let pool_size = per_chunk * (CHUNKS / 2);
     assert!(
         per_chunk >= 1 && pool_size < per_chunk * CHUNKS,

@@ -14,7 +14,7 @@
 
 //! A cache for files.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,7 +41,7 @@ use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 
 use crate::access_layer::TempFileCleaner;
 use crate::cache::cache_size::{disk_cache_bytes_per_unit, disk_cache_weight};
-use crate::cache::preload::{EditPreloadPermit, PACED_PRELOAD_CHUNK};
+use crate::cache::preload::{PACED_PRELOAD_CHUNK, PreloadObject, PreloadPermit};
 use crate::cache::{
     CachedSstMeta, FILE_TYPE, INDEX_TYPE, SstMetaPreparation, decode_sst_meta, prepare_sst_meta,
 };
@@ -116,12 +116,15 @@ struct DownloadRequest<'a> {
     remote_store: &'a ObjectStore,
     file_size: u64,
     concurrency: usize,
-    pace: Option<&'a EditPreloadPermit>,
+    pace: Option<&'a PreloadPermit>,
 }
 
 struct FileCacheIndex {
     cache: Cache<IndexKey, IndexValue>,
     bytes_per_unit: u64,
+    /// Publishers share the lock. Exclusive operations serialize with publication,
+    /// never with the download itself.
+    publication: tokio::sync::RwLock<()>,
     /// Bytes the entries of this index hold, reported while the instance is alive.
     bytes: Arc<AtomicU64>,
     /// Withdraws this instance's contribution when it is dropped.
@@ -139,6 +142,18 @@ impl std::fmt::Debug for FileCacheIndex {
 }
 
 impl FileCacheIndex {
+    async fn invalidate_all(&self) {
+        crate::cache::invalidate_disk_cache(&self.cache, &self.publication).await;
+    }
+
+    fn stats(&self) -> common_cache::CacheStats {
+        common_cache::CacheStats {
+            capacity: self.cache.policy().max_capacity().unwrap_or_default() * self.bytes_per_unit,
+            used: self.bytes.load(Ordering::Relaxed),
+            entries: self.cache.entry_count(),
+        }
+    }
+
     fn can_fit(&self, size: u64, used_weight: u64) -> bool {
         let capacity = self.cache.policy().max_capacity().unwrap_or(0);
         capacity != 0
@@ -198,6 +213,7 @@ impl FileCacheInner {
     /// Registers a file already written to its final cache path.
     async fn put(&self, key: IndexKey, value: IndexValue) {
         let index = self.index(key.file_type);
+        let _publish = index.publication.read().await;
         index
             .insert(key, value, &self.local_store, self.ledger.as_ref())
             .await;
@@ -263,6 +279,7 @@ impl FileCacheInner {
                 }
                 continue;
             }
+            let _publish = index.publication.read().await;
             index
                 .insert(
                     key,
@@ -300,7 +317,7 @@ impl FileCacheInner {
         remote_store: &ObjectStore,
         file_size: u64,
         concurrency: usize,
-        pace: Option<&EditPreloadPermit>,
+        pace: Option<&PreloadPermit>,
     ) -> Result<()> {
         let file_type = index_key.file_type;
         let timer = WRITE_CACHE_DOWNLOAD_ELAPSED
@@ -325,6 +342,16 @@ impl FileCacheInner {
             .into_futures_async_read(0..file_size)
             .await
             .context(error::OpenDalSnafu)?;
+
+        if pace.is_some_and(|p| p.manual) {
+            let cache = self.memory_index(file_type);
+            if cache.policy().time_to_idle().is_some() {
+                // A miss can hide an expired entry. Retire it and wait for any
+                // in-flight maintenance deleting this path before reusing it.
+                cache.invalidate(&index_key).await;
+                cache.run_pending_tasks().await;
+            }
+        }
 
         let cache_path = self.cache_file_path(index_key);
         let mut writer = self
@@ -369,7 +396,33 @@ impl FileCacheInner {
         );
 
         let index_value = IndexValue::new(bytes_written);
-        self.put(index_key, index_value).await;
+        if pace.is_some_and(|p| p.manual) {
+            let index = self.index(file_type);
+            let _publish = index.publication.write().await;
+            index.cache.run_pending_tasks().await;
+            // A foreground fill may have consumed the space during the transfer.
+            if !index.can_fit(bytes_written, index.cache.weighted_size()) {
+                delete_cached_file(
+                    &self.local_store,
+                    index_key,
+                    index_value,
+                    self.ledger.as_ref(),
+                )
+                .await;
+                return Ok(());
+            }
+            index
+                .insert(
+                    index_key,
+                    index_value,
+                    &self.local_store,
+                    self.ledger.as_ref(),
+                )
+                .await;
+            index.cache.run_pending_tasks().await;
+        } else {
+            self.put(index_key, index_value).await;
+        }
         Ok(())
     }
 
@@ -481,6 +534,8 @@ pub(crate) trait FileCacheLedger: std::fmt::Debug + Send + Sync {
 pub(crate) struct FileCache {
     /// Inner cache state shared with background worker.
     inner: Arc<FileCacheInner>,
+    /// Held across the startup scan so a clear cannot drain a partial index.
+    recovery: Arc<tokio::sync::Mutex<()>>,
     /// Channel for background download tasks. None if background worker is disabled.
     download_task_tx: Option<Sender<DownloadTask>>,
 }
@@ -488,6 +543,23 @@ pub(crate) struct FileCache {
 pub(crate) type FileCacheRef = Arc<FileCache>;
 
 impl FileCache {
+    pub(crate) async fn invalidate_all(&self, data: bool, index: bool) {
+        let _guard = self.recovery.lock().await;
+        if data {
+            self.inner.parquet_index.invalidate_all().await;
+        }
+        if index {
+            self.inner.puffin_index.invalidate_all().await;
+        }
+    }
+
+    pub(crate) fn stats(&self) -> (common_cache::CacheStats, common_cache::CacheStats) {
+        (
+            self.inner.parquet_index.stats(),
+            self.inner.puffin_index.stats(),
+        )
+    }
+
     /// Splits the configured total capacity between parquet and puffin caches
     /// without exceeding the requested overall budget.
     fn split_cache_capacities(total_capacity: u64, index_percent: u8) -> (u64, u64) {
@@ -582,6 +654,7 @@ impl FileCache {
 
         FileCache {
             inner,
+            recovery: Arc::default(),
             download_task_tx,
         }
     }
@@ -659,6 +732,7 @@ impl FileCache {
                 ledger: Some(ledger),
                 shared_budget: true,
             }),
+            recovery: Arc::default(),
             download_task_tx: None,
         }
     }
@@ -716,6 +790,7 @@ impl FileCache {
             builder = builder.time_to_idle(ttl);
         }
         FileCacheIndex {
+            publication: tokio::sync::RwLock::new(()),
             cache: builder.build(),
             bytes_per_unit,
             bytes,
@@ -891,11 +966,14 @@ impl FileCache {
         // Capture the cutoff before serving writes. Leave room for filesystems
         // that round modification timestamps down (FAT has two-second resolution).
         let modified_before = (!sync).then(|| SystemTime::now() - Duration::from_secs(2));
+        // Reserve the scan before spawning it, even if the task has yet to run.
+        let recovery = self.recovery.clone().lock_owned().await;
         let moved_self = self.clone();
         let handle = tokio::spawn(async move {
             if let Err(err) = moved_self.inner.recover(modified_before).await {
                 error!(err; "Failed to recover file cache.")
             }
+            drop(recovery);
 
             // Spawns background task to process region load cache tasks after recovery.
             // So it won't block the recovery when `sync` is true.
@@ -1046,6 +1124,36 @@ impl FileCache {
         self.inner.index(key.file_type).can_fit(size, 0)
     }
 
+    /// All objects of a single artifact use the same budget. Charge each missing
+    /// part separately because each Moka weight rounds up independently.
+    pub(crate) fn can_warmup(
+        &self,
+        objects: &[PreloadObject],
+        pending: &HashMap<IndexKey, u64>,
+    ) -> bool {
+        let Some(first) = objects.first() else {
+            return true;
+        };
+        let index = self.inner.index(first.index_key.file_type);
+        // Sibling regions can reference the same physical file. Charge it only once,
+        // even if another reader has published it since we queued the download.
+        let missing = objects
+            .iter()
+            .filter(|o| !pending.contains_key(&o.index_key))
+            .map(|o| (&o.index_key, &o.file_size));
+        let mut used = index.cache.weighted_size();
+        for (key, &size) in pending.iter().chain(missing) {
+            if self.contains_key(key) {
+                continue;
+            }
+            if !index.can_fit(size, used) {
+                return false;
+            }
+            used += u64::from(disk_cache_weight(size, index.bytes_per_unit));
+        }
+        true
+    }
+
     /// Checks whether a preload fits without evicting an existing entry.
     pub(crate) fn can_preload(&self, key: IndexKey, size: u64) -> bool {
         let index = self.inner.index(key.file_type);
@@ -1054,10 +1162,8 @@ impl FileCache {
 
     /// Downloads a file into the write cache as a preload.
     ///
-    /// Reads one 8 MiB range at a time so many regions opening at once do not multiply their
-    /// in-flight object store requests. A permit adds bandwidth pacing and cancellation, which
-    /// switches to one 1 MiB paced read at a time; without one the transfer is unpaced. Cached,
-    /// oversized and already in-flight files are skipped so a best-effort preload never waits.
+    /// Manual warmup can read multiple ranges per object. A bandwidth limit forces
+    /// one paced read at a time. Skip cached, oversized and already in-flight objects.
     ///
     /// Returns whether this call performed the download.
     pub(crate) async fn download_preload(
@@ -1066,7 +1172,7 @@ impl FileCache {
         remote_path: &str,
         remote_store: &ObjectStore,
         file_size: u64,
-        permit: Option<&EditPreloadPermit>,
+        permit: Option<&PreloadPermit>,
     ) -> Result<bool> {
         if self.contains_key(&index_key) {
             return Ok(false);
@@ -1078,7 +1184,11 @@ impl FileCache {
                 remote_path,
                 remote_store,
                 file_size,
-                concurrency: PRELOAD_READ_CONCURRENCY,
+                concurrency: if permit.is_some_and(|p| p.manual) {
+                    WARMUP_READ_CONCURRENCY
+                } else {
+                    PRELOAD_READ_CONCURRENCY
+                },
                 pace: permit,
             })
             .await
@@ -1156,6 +1266,9 @@ impl FileCache {
     }
 }
 
+/// Maximum parallel range reads per unpaced manual warmup object.
+const WARMUP_READ_CONCURRENCY: usize = 8;
+
 /// Reader concurrency used by edit preloads when no bandwidth limit is set.
 ///
 /// Preloads keep the larger range chunks of a normal download so their request count does not
@@ -1189,7 +1302,7 @@ fn cancelled_download_io_error() -> std::io::Error {
 async fn copy_paced<R, W>(
     mut reader: R,
     writer: &mut W,
-    permit: &EditPreloadPermit,
+    permit: &PreloadPermit,
     file_size: u64,
 ) -> std::io::Result<u64>
 where
@@ -1560,6 +1673,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_clear_cache_waits_for_slow_disk_evictions() {
+        use object_store::layers::mock;
+
+        struct SlowDelete(mock::Deleter);
+
+        impl mock::Delete for SlowDelete {
+            async fn delete(&mut self, path: &str, args: mock::OpDelete) -> mock::Result<()> {
+                // Exceed Moka's maintenance deadline in the first batch.
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                self.0.delete(path, args).await
+            }
+
+            async fn close(&mut self) -> mock::Result<()> {
+                self.0.close().await
+            }
+        }
+
+        for ttl in [None, Some(Duration::from_secs(1))] {
+            let deletes = Arc::new(AtomicUsize::new(0));
+            let counter = deletes.clone();
+            let layer = MockLayerBuilder::default()
+                .deleter_factory(Arc::new(move |inner| {
+                    if counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                        Box::new(SlowDelete(inner))
+                    } else {
+                        inner
+                    }
+                }))
+                .build()
+                .unwrap();
+            let store = ObjectStore::new(object_store::services::Memory::default())
+                .unwrap()
+                .layer(layer);
+            let capacity = ReadableSize::mb(10);
+            let cache = FileCache::new(store.clone(), capacity, ttl, None, false);
+            for i in 0..1536 {
+                let key =
+                    IndexKey::new(RegionId::new(2000, i), FileId::random(), FileType::Parquet);
+                store.write(&cache.cache_file_path(key), "x").await.unwrap();
+            }
+            cache.recover(true, None).await;
+            assert_eq!(cache.stats().0.entries, 1536);
+            if ttl.is_some() {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while cache.inner.parquet_index.cache.iter().next().is_some() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(deletes.load(Ordering::Relaxed), 0);
+            }
+            cache.invalidate_all(true, false).await;
+            assert_eq!(deletes.load(Ordering::Relaxed), 1536);
+            assert_eq!(cache.stats().0.entries, 0);
+            drop(cache);
+
+            let recovered = FileCache::new(store, capacity, None, None, false);
+            recovered.recover(true, None).await;
+            assert_eq!(recovered.stats().0.entries, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_clear_cache_waits_for_file_recovery() {
+        let dir = create_temp_dir("");
+        let faults = crate::test_util::DeltaFaults::default();
+        let store = new_fs_store(dir.path().to_str().unwrap()).layer(faults.layer());
+        let capacity = ReadableSize::mb(10);
+        let cache = FileCache::new(store.clone(), capacity, None, None, false);
+        let key = IndexKey::new(RegionId::new(1, 1), FileId::random(), FileType::Parquet);
+        let path = cache.cache_file_path(key);
+        store.write(&path, "old").await.unwrap();
+        // Async recovery ignores files written close to startup.
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(&path))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+
+        faults.list_gate.arm();
+        cache.recover(false, None).await;
+        faults.list_gate.wait_entered().await;
+        let mut clear = std::pin::pin!(cache.invalidate_all(true, false));
+        assert!(futures::poll!(&mut clear).is_pending());
+        faults.list_gate.release();
+        tokio::time::timeout(Duration::from_secs(5), clear)
+            .await
+            .unwrap();
+        assert!(!store.exists(&path).await.unwrap());
+        let reopened = FileCache::new(store, capacity, None, None, false);
+        reopened.recover(true, None).await;
+        assert_eq!(reopened.stats().0.entries, 0);
+    }
+
+    #[tokio::test]
+    async fn test_clear_cache_preserves_unselected_files() {
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let cache = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
+        let region = RegionId::new(2000, 0);
+        for (data, index) in [(true, false), (false, true), (true, true)] {
+            let file = FileId::random();
+            let keys = [
+                IndexKey::new(region, file, FileType::Parquet),
+                IndexKey::new(region, file, FileType::Puffin(3)),
+            ];
+            for key in keys {
+                store
+                    .write(&cache.cache_file_path(key), b"hello".as_slice())
+                    .await
+                    .unwrap();
+                cache.put(key, IndexValue::new(5)).await;
+            }
+            cache.invalidate_all(data, index).await;
+            for (key, cleared) in keys.into_iter().zip([data, index]) {
+                assert_eq!(cache.get(key).await.is_some(), !cleared);
+                assert_eq!(
+                    store.exists(&cache.cache_file_path(key)).await.unwrap(),
+                    !cleared
+                );
+            }
+        }
+        drop(cache);
+        let recovered = FileCache::new(store, ReadableSize::mb(10), None, None, false);
+        recovered.recover(true, None).await;
+        let (data, index) = recovered.stats();
+        assert_eq!((data.entries, index.entries), (0, 0));
+    }
+
+    #[tokio::test]
     async fn test_file_cache_file_removed() {
         let dir = create_temp_dir("");
         let local_store = new_fs_store(dir.path().to_str().unwrap());
@@ -1767,7 +2012,7 @@ mod tests {
 
         // One MiB per second with a one MiB bucket: the first chunk is free and each later
         // chunk costs a second.
-        let permit = EditPreloadPermit::paced_for_test(ReadableSize::mb(1));
+        let permit = PreloadPermit::paced_for_test(ReadableSize::mb(1));
         let start = tokio::time::Instant::now();
         assert!(
             cache
@@ -1779,6 +2024,109 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_secs(3));
         let cached = cache.reader(key).await.unwrap().read(..).await.unwrap();
         assert_eq!(data, cached.to_vec());
+    }
+
+    #[tokio::test]
+    async fn test_warmup_reserves_missing_parts_once() {
+        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let cache = FileCache::new(store, ReadableSize(20), None, Some(50), false);
+        let id = FileId::random();
+        let part = |n, file_size| PreloadObject {
+            index_key: IndexKey::new(RegionId::new(1, 1), id, FileType::Samples(n)),
+            remote_path: String::new(),
+            file_size,
+        };
+        let parts = [part(0, 6), part(1, 4), part(2, 1)];
+        let key = parts[0].index_key;
+        let pending = HashMap::from([(key, 6)]);
+        // A sibling references the same first part. Only four bytes remain.
+        assert!(cache.can_warmup(&parts[..2], &pending));
+        assert!(!cache.can_warmup(&parts[1..], &pending));
+        // Publication can precede our observation of the download's completion.
+        cache.put(key, IndexValue::new(6)).await;
+        cache.run_pending_tasks().await;
+        assert!(cache.can_warmup(&parts[..2], &pending));
+        assert!(!cache.can_warmup(&parts[1..], &pending));
+    }
+
+    #[tokio::test]
+    async fn test_warmup_replaces_expired_file() {
+        let remote = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        remote.write("candidate", "new").await.unwrap();
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let cache = FileCache::new(
+            store.clone(),
+            ReadableSize::mb(10),
+            Some(Duration::from_millis(100)),
+            None,
+            false,
+        );
+        let key = IndexKey::new(RegionId::new(1, 1), FileId::random(), FileType::Parquet);
+        let path = cache.cache_file_path(key);
+        store.write(&path, "old").await.unwrap();
+        cache.put(key, IndexValue::new(3)).await;
+        cache.run_pending_tasks().await;
+        assert!(cache.contains_key(&key));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cache.contains_key(&key) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(store.exists(&path).await.unwrap());
+
+        let mut permit = PreloadPermit::unthrottled_for_test();
+        permit.manual = true;
+        assert!(
+            cache
+                .download_preload(key, "candidate", &remote, 3, Some(&permit))
+                .await
+                .unwrap()
+        );
+        cache.run_pending_tasks().await;
+        assert!(cache.contains_key(&key));
+        assert_eq!(store.read(&path).await.unwrap().to_vec(), b"new");
+    }
+
+    #[tokio::test]
+    async fn test_warmup_rechecks_capacity_at_publication() {
+        let remote = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let local = create_temp_dir("");
+        let cache = FileCache::new(
+            new_fs_store(local.path().to_str().unwrap()),
+            ReadableSize(20),
+            None,
+            None,
+            false,
+        );
+        let key = |id| {
+            IndexKey::new(
+                RegionId::new(1, 1),
+                FileId::from_bytes([id; 16]),
+                FileType::Parquet,
+            )
+        };
+        remote.write("candidate", vec![0; 6]).await.unwrap();
+        assert!(cache.can_preload(key(1), 6));
+        // Simulate an intervening foreground fill after selection and before publication.
+        cache.put(key(2), IndexValue::new(5)).await;
+        let mut permit = PreloadPermit::unthrottled_for_test();
+        permit.manual = true;
+        cache
+            .download_preload(key(1), "candidate", &remote, 6, Some(&permit))
+            .await
+            .unwrap();
+        assert!(cache.contains_key(&key(2)));
+        assert!(!cache.contains_key(&key(1)));
+        assert!(
+            !cache
+                .local_store()
+                .exists(&cache.cache_file_path(key(1)))
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1811,7 +2159,7 @@ mod tests {
         remote.write(path, data.clone()).await.unwrap();
 
         // The first download is paced so it stays in flight while the second joins it.
-        let permit = EditPreloadPermit::paced_for_test(ReadableSize::mb(1));
+        let permit = PreloadPermit::paced_for_test(ReadableSize::mb(1));
         let leader = {
             let cache = cache.clone();
             let remote = remote.clone();
@@ -1877,7 +2225,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_paced_copy_reserves_bandwidth_before_each_read() {
-        let permit = EditPreloadPermit::paced_for_test(ReadableSize::mb(1));
+        let permit = PreloadPermit::paced_for_test(ReadableSize::mb(1));
         let reads = Arc::new(Mutex::new(Vec::new()));
         let file_size = 3 * PACED_PRELOAD_CHUNK as u64;
         let reader = ReadTimeline {

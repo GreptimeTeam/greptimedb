@@ -68,6 +68,27 @@ SET query.parallelism = 1;
 SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
 FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
 
+-- Match the two flushed ranges so no repartition separates the scan and aggregate.
+-- SQLNESS PROTOCOL MYSQL
+SET query.parallelism = 2;
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (?m)^\|.*dictionary_count_groups:\s*[1-9][0-9]*.*$ Dictionary page counts
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
+FROM json2_position_count GROUP BY event;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
+FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
+-- A time predicate selects only part of each row group.
+-- SQLNESS PROTOCOL MYSQL
+SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
+FROM json2_position_count
+WHERE ts >= TIMESTAMP '1970-01-01 00:00:00.002' AND ts < TIMESTAMP '1970-01-01 00:00:00.006'
+GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
 -- SQLNESS PROTOCOL MYSQL
 SET query.parallelism = 4;
 
@@ -155,6 +176,47 @@ SET query.parallelism = 1;
 -- SQLNESS PROTOCOL MYSQL
 SELECT to_low_cardinality(host) AS event, count(*) AS n
 FROM low_cardinality_strings GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
+-- A scalar string field uses the same page counts as a nested string leaf.
+-- SQLNESS PROTOCOL MYSQL
+SET query.parallelism = 2;
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (?m)^\|.*dictionary_count_groups:\s*[1-9][0-9]*.*$ Dictionary page counts
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(host) AS event, count(*) AS n
+FROM low_cardinality_strings GROUP BY event;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT to_low_cardinality(host) AS event, count(*) AS n
+FROM low_cardinality_strings GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
+-- A third chunk has 257 distinct strings, so Arrow must read it exactly once.
+-- Both post and NULL also occur in the two directly counted chunks.
+INSERT INTO low_cardinality_strings SELECT CAST(number AS STRING), number + 10 FROM numbers LIMIT 256;
+
+INSERT INTO low_cardinality_strings VALUES ('post', 300), (NULL, 301);
+
+ADMIN FLUSH_TABLE('low_cardinality_strings');
+
+-- SQLNESS PROTOCOL MYSQL
+SET query.parallelism = 3;
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (?m)^\|.*dictionary_count_groups:\s*2\b.*$ Two dictionary groups
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(host) AS event, count(*) AS n
+FROM low_cardinality_strings GROUP BY event;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT n, count(*) AS groups_at_count, sum(n) AS rows_at_count FROM (
+    SELECT to_low_cardinality(host) AS event, count(*) AS n
+    FROM low_cardinality_strings GROUP BY event
+) GROUP BY n ORDER BY n;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT to_low_cardinality(host) AS event, count(*) AS n
+FROM low_cardinality_strings GROUP BY event HAVING count(*) > 1 ORDER BY event NULLS LAST;
 
 -- SQLNESS PROTOCOL MYSQL
 SET query.parallelism = 4;

@@ -49,6 +49,7 @@ use crate::system_schema::SystemTable;
 use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, PARTITIONS, Predicates,
 };
+use crate::system_schema::utils;
 use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
 const TABLE_CATALOG: &str = "table_catalog";
@@ -207,7 +208,7 @@ impl SystemTable for InformationSchemaPartitions {
                     .make_partitions(Some(request))
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ));
         Ok(Box::pin(
@@ -500,7 +501,7 @@ impl DfPartitionStream for InformationSchemaPartitions {
                     .make_partitions(None)
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ))
     }

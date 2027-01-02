@@ -1,0 +1,1 @@
+../../standalone/promql/regex.sql

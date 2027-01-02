@@ -77,6 +77,16 @@ impl SstPageKey {
 }
 
 impl SstPageCache {
+    /// Invalidates all resident entries. Existing readers may retain their values.
+    pub(crate) async fn invalidate_all(&self) {
+        self.cache.invalidate_all().await;
+    }
+
+    /// Samples cache occupancy without touching the admission policy.
+    pub(crate) fn stats(&self) -> common_cache::CacheStats {
+        self.cache.stats()
+    }
+
     /// Creates a cache with the given byte capacity and page size.
     pub(crate) fn new(capacity: u64, page_size: u64) -> Self {
         Self::with_ttl(capacity, page_size, PAGE_TTL)

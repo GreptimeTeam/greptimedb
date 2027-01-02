@@ -66,7 +66,7 @@ impl TryFrom<InfluxdbRequest> for RowInsertRequests {
 
             // tags
             if let Some(tags) = tags {
-                let kvs = tags.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+                let kvs = tags.iter().map(|(k, v)| (k.as_str(), v.to_string()));
                 row_writer::write_tags(table_data, kvs, &mut one_row)?;
             }
 
@@ -84,7 +84,7 @@ impl TryFrom<InfluxdbRequest> for RowInsertRequests {
                         (ColumnDataType::Boolean, Some(ValueData::BoolValue(*v)))
                     }
                 };
-                (k.to_string(), datatype, value)
+                (k.as_str(), datatype, value)
             });
             row_writer::write_fields(table_data, fields, &mut one_row)?;
 
@@ -137,10 +137,50 @@ pub fn parse_time_precision(value: &str) -> crate::error::Result<Precision> {
 #[cfg(test)]
 mod tests {
     use api::v1::value::ValueData;
-    use api::v1::{ColumnDataType, RowInsertRequests, Rows, SemanticType};
+    use api::v1::{ColumnDataType, RowInsertRequests, SemanticType};
     use common_query::prelude::greptime_timestamp;
 
+    use crate::error::Error;
     use crate::influxdb::InfluxdbRequest;
+
+    #[test]
+    fn test_reuse_escaped_column_names() {
+        let requests = RowInsertRequests::try_from(InfluxdbRequest {
+            precision: None,
+            lines: r"cpu,host\ name=a load\,avg=1i 10
+cpu,host\ name=b extra=true,load\,avg=2i 20"
+                .to_string(),
+        })
+        .unwrap();
+        let rows = requests.inserts[0].rows.as_ref().unwrap();
+        let names: Vec<_> = rows.schema.iter().map(|s| s.column_name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["host name", "load,avg", greptime_timestamp(), "extra"]
+        );
+        let values = &rows.rows[1].values;
+        assert_eq!(
+            extract_string_value(values[0].value_data.as_ref().unwrap()),
+            "b"
+        );
+        assert_eq!(values[1].value_data, Some(ValueData::I64Value(2)));
+        assert_eq!(rows.rows[0].values[3].value_data, None);
+        assert_eq!(values[3].value_data, Some(ValueData::BoolValue(true)));
+    }
+
+    #[test]
+    fn test_reject_conflicting_escaped_field_types() {
+        let result = RowInsertRequests::try_from(InfluxdbRequest {
+            precision: None,
+            lines: r"cpu load\,avg=1i 10
+cpu load\,avg=true 20"
+                .to_string(),
+        });
+        assert!(matches!(
+            result,
+            Err(Error::IncompatibleSchema { column_name, .. }) if column_name == "load,avg"
+        ));
+    }
 
     #[test]
     fn test_convert_influxdb_lines_to_rows() {
@@ -158,161 +198,62 @@ monitor2,host=host4 cpu=66.3,memory=1029 1663840496400340003";
         let requests: RowInsertRequests = influxdb_req.try_into().unwrap();
         assert_eq!(2, requests.inserts.len());
 
+        let f64_value = |v| Some(ValueData::F64Value(v));
+        let string_value = |v: &str| Some(ValueData::StringValue(v.to_string()));
+        let ts_value = |v| Some(ValueData::TimestampNanosecondValue(v));
         for request in requests.inserts {
-            match &request.table_name[..] {
-                "monitor1" => assert_monitor1_rows(&request.rows),
-                "monitor2" => assert_monitor2_rows(&request.rows),
+            let expected = match &request.table_name[..] {
+                "monitor1" => [
+                    ("host", string_value("host1"), string_value("host2")),
+                    ("cpu", f64_value(66.6), None),
+                    ("memory", f64_value(1024.0), f64_value(1027.0)),
+                    (
+                        greptime_timestamp(),
+                        ts_value(1663840496100023100),
+                        ts_value(1663840496400340001),
+                    ),
+                ],
+                "monitor2" => [
+                    ("host", string_value("host3"), string_value("host4")),
+                    ("cpu", f64_value(66.5), f64_value(66.3)),
+                    ("memory", None, f64_value(1029.0)),
+                    (
+                        greptime_timestamp(),
+                        ts_value(1663840496100023102),
+                        ts_value(1663840496400340003),
+                    ),
+                ],
                 _ => panic!(),
-            }
-        }
-    }
+            };
 
-    fn assert_monitor1_rows(rows: &Option<Rows>) {
-        let rows = rows.as_ref().unwrap();
-        let schema = &rows.schema;
-        let rows = &rows.rows;
-        assert_eq!(4, schema.len());
-        assert_eq!(2, rows.len());
-
-        for (i, column_schema) in schema.iter().enumerate() {
-            match &column_schema.column_name[..] {
-                "host" => {
-                    assert_eq!(ColumnDataType::String as i32, column_schema.datatype);
-                    assert_eq!(SemanticType::Tag as i32, column_schema.semantic_type);
-
-                    for (j, row) in rows.iter().enumerate() {
-                        let v = row.values[i].value_data.as_ref().unwrap();
-                        match j {
-                            0 => assert_eq!("host1", extract_string_value(v)),
-                            1 => assert_eq!("host2", extract_string_value(v)),
-                            _ => panic!(),
-                        }
+            let rows = request.rows.as_ref().unwrap();
+            assert_eq!(4, rows.schema.len());
+            assert_eq!(2, rows.rows.len());
+            for (name, first, second) in expected {
+                let index = rows
+                    .schema
+                    .iter()
+                    .position(|column| column.column_name == name)
+                    .unwrap();
+                let (datatype, semantic_type) = match name {
+                    "host" => (ColumnDataType::String, SemanticType::Tag),
+                    "cpu" | "memory" => (ColumnDataType::Float64, SemanticType::Field),
+                    _ if name == greptime_timestamp() => {
+                        (ColumnDataType::TimestampNanosecond, SemanticType::Timestamp)
                     }
-                }
-                "cpu" => {
-                    assert_eq!(ColumnDataType::Float64 as i32, column_schema.datatype);
-                    assert_eq!(SemanticType::Field as i32, column_schema.semantic_type);
-
-                    for (j, row) in rows.iter().enumerate() {
-                        let v = row.values[i].value_data.as_ref();
-                        match j {
-                            0 => assert_eq!(66.6f64, extract_f64_value(v.as_ref().unwrap())),
-                            1 => assert_eq!(None, v),
-                            _ => panic!(),
-                        }
-                    }
-                }
-                "memory" => {
-                    assert_eq!(ColumnDataType::Float64 as i32, column_schema.datatype);
-                    assert_eq!(SemanticType::Field as i32, column_schema.semantic_type);
-
-                    for (j, row) in rows.iter().enumerate() {
-                        let v = row.values[i].value_data.as_ref();
-                        match j {
-                            0 => assert_eq!(1024f64, extract_f64_value(v.as_ref().unwrap())),
-                            1 => assert_eq!(1027f64, extract_f64_value(v.as_ref().unwrap())),
-                            _ => panic!(),
-                        }
-                    }
-                }
-                _ if column_schema.column_name == greptime_timestamp() => {
-                    assert_eq!(
-                        ColumnDataType::TimestampNanosecond as i32,
-                        column_schema.datatype
-                    );
-                    assert_eq!(SemanticType::Timestamp as i32, column_schema.semantic_type);
-
-                    for (j, row) in rows.iter().enumerate() {
-                        let v = row.values[i].value_data.as_ref();
-                        match j {
-                            0 => assert_eq!(
-                                1663840496100023100,
-                                extract_ts_nanos_value(v.as_ref().unwrap())
-                            ),
-                            1 => assert_eq!(
-                                1663840496400340001,
-                                extract_ts_nanos_value(v.as_ref().unwrap())
-                            ),
-                            _ => panic!(),
-                        }
-                    }
-                }
-                _ => panic!(),
-            }
-        }
-    }
-
-    fn assert_monitor2_rows(rows: &Option<Rows>) {
-        let rows = rows.as_ref().unwrap();
-        let schema = &rows.schema;
-        let rows = &rows.rows;
-        assert_eq!(4, schema.len());
-        assert_eq!(2, rows.len());
-
-        for (i, column_schema) in schema.iter().enumerate() {
-            match &column_schema.column_name[..] {
-                "host" => {
-                    assert_eq!(ColumnDataType::String as i32, column_schema.datatype);
-                    assert_eq!(SemanticType::Tag as i32, column_schema.semantic_type);
-
-                    for (j, row) in rows.iter().enumerate() {
-                        let v = row.values[i].value_data.as_ref().unwrap();
-                        match j {
-                            0 => assert_eq!("host3", extract_string_value(v)),
-                            1 => assert_eq!("host4", extract_string_value(v)),
-                            _ => panic!(),
-                        }
-                    }
-                }
-                "cpu" => {
-                    assert_eq!(ColumnDataType::Float64 as i32, column_schema.datatype);
-                    assert_eq!(SemanticType::Field as i32, column_schema.semantic_type);
-
-                    for (j, row) in rows.iter().enumerate() {
-                        let v = row.values[i].value_data.as_ref();
-                        match j {
-                            0 => assert_eq!(66.5f64, extract_f64_value(v.as_ref().unwrap())),
-                            1 => assert_eq!(66.3f64, extract_f64_value(v.as_ref().unwrap())),
-                            _ => panic!(),
-                        }
-                    }
-                }
-                "memory" => {
-                    assert_eq!(ColumnDataType::Float64 as i32, column_schema.datatype);
-                    assert_eq!(SemanticType::Field as i32, column_schema.semantic_type);
-
-                    for (j, row) in rows.iter().enumerate() {
-                        let v = row.values[i].value_data.as_ref();
-                        match j {
-                            0 => assert_eq!(None, v),
-                            1 => assert_eq!(1029f64, extract_f64_value(v.as_ref().unwrap())),
-                            _ => panic!(),
-                        }
-                    }
-                }
-                _ if column_schema.column_name == greptime_timestamp() => {
-                    assert_eq!(
-                        ColumnDataType::TimestampNanosecond as i32,
-                        column_schema.datatype
-                    );
-                    assert_eq!(SemanticType::Timestamp as i32, column_schema.semantic_type);
-
-                    for (j, row) in rows.iter().enumerate() {
-                        let v = row.values[i].value_data.as_ref();
-                        match j {
-                            0 => assert_eq!(
-                                1663840496100023102,
-                                extract_ts_nanos_value(v.as_ref().unwrap())
-                            ),
-                            1 => assert_eq!(
-                                1663840496400340003,
-                                extract_ts_nanos_value(v.as_ref().unwrap())
-                            ),
-                            _ => panic!(),
-                        }
-                    }
-                }
-                _ => panic!(),
+                    _ => unreachable!(),
+                };
+                assert_eq!(datatype as i32, rows.schema[index].datatype, "{name}");
+                assert_eq!(
+                    semantic_type as i32, rows.schema[index].semantic_type,
+                    "{name}"
+                );
+                let values: Vec<_> = rows
+                    .rows
+                    .iter()
+                    .map(|row| row.values[index].value_data.clone())
+                    .collect();
+                assert_eq!(vec![first, second], values, "{name}");
             }
         }
     }
@@ -320,20 +261,6 @@ monitor2,host=host4 cpu=66.3,memory=1029 1663840496400340003";
     fn extract_string_value(value: &ValueData) -> &str {
         match value {
             ValueData::StringValue(v) => v,
-            _ => unreachable!(),
-        }
-    }
-
-    fn extract_f64_value(value: &ValueData) -> f64 {
-        match value {
-            ValueData::F64Value(v) => *v,
-            _ => unreachable!(),
-        }
-    }
-
-    fn extract_ts_nanos_value(value: &ValueData) -> i64 {
-        match value {
-            ValueData::TimestampNanosecondValue(v) => *v,
             _ => unreachable!(),
         }
     }

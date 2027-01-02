@@ -463,6 +463,105 @@ async fn phrase_matches_like_matches_term_with(
     }
 }
 
+/// A phrase with CJK characters matches as a plain substring, so one that
+/// starts and ends with two CJK characters is the run of tokens between its
+/// edge bigrams.
+#[tokio::test]
+async fn cjk_phrase_matches_like_matches_term() {
+    let pieces = [
+        "中", "文", "字", "典", "テ", "ー", "한", " ", "，", "a", "b7", "é", "-", "Ab",
+    ];
+    let mut state = 0x2545f4914f6cdd1du64;
+    let mut next = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    let texts: Vec<String> = (0..2000)
+        .map(|_| (0..next(10)).map(|_| pieces[next(pieces.len())]).collect())
+        .collect();
+    let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
+    // Every word with two rows passes the pair bounds, CJK bigrams included,
+    // but the writer only builds pairs of ASCII words.
+    writer.common_terms = usize::MAX;
+    writer.pair_min_rows = 2;
+    for text in &texts {
+        writer.push(text).unwrap();
+    }
+    let blob = writer.finish().unwrap();
+    let mut reader = NativeIndexReader::open(&blob, texts.len()).await.unwrap();
+    reader.max_walk_per_candidate = u64::MAX;
+
+    let cjk = |c: char| "中文字典テー한".contains(c);
+    let has_cjk_edges = |phrase: &str| {
+        let chars: Vec<char> = phrase.chars().collect();
+        chars.len() >= 2
+            && cjk(chars[0])
+            && cjk(chars[1])
+            && cjk(chars[chars.len() - 1])
+            && cjk(chars[chars.len() - 2])
+    };
+    let mut phrases = vec![
+        "中文".to_string(),
+        "中文字".to_string(),
+        "文字典中".to_string(),
+        "テー中文".to_string(),
+    ];
+    for text in &texts {
+        let chars: Vec<char> = text.to_lowercase().chars().collect();
+        for _ in 0..8 {
+            let start = next(chars.len() + 1);
+            let end = start + next(chars.len() - start + 1);
+            let phrase: String = chars[start..end].iter().collect();
+            if has_cjk_edges(&phrase) {
+                phrases.push(phrase);
+            }
+        }
+    }
+    assert!(phrases.len() > 300, "{}", phrases.len());
+    for phrase in &phrases {
+        let truth: RoaringBitmap = texts
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| text.to_lowercase().contains(phrase.as_str()))
+            .map(|(row, _)| row as u32)
+            .collect();
+        assert_eq!(
+            reader.phrase(phrase).await.unwrap(),
+            Some(truth),
+            "{phrase}"
+        );
+    }
+    // A single CJK character at an edge may be part of a longer run, and an
+    // ASCII edge may be part of a longer word.
+    for undecided in ["中", "中a", "a中文", "中文字b7", "é中文"] {
+        assert_eq!(reader.phrase(undecided).await.unwrap(), None, "{undecided}");
+    }
+}
+
+/// The bigrams of a CJK phrase are DIRECT in a segment where every row has
+/// them and packed in the next one.
+#[tokio::test]
+async fn cjk_phrase_spans_direct_and_packed_segments() {
+    let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
+    for _ in 0..DIRECT_MIN_ROWS {
+        writer.push("手机号").unwrap();
+    }
+    writer.encode_segment().unwrap();
+    writer.push("手机号").unwrap();
+    writer.push("手机 机号").unwrap();
+    let rows = DIRECT_MIN_ROWS as u32 + 2;
+    let blob = writer.finish().unwrap();
+    let mut reader = NativeIndexReader::open(&blob, rows as usize).await.unwrap();
+    reader.max_walk_per_candidate = u64::MAX;
+    assert_eq!(reader.directories.len(), 2);
+    assert_eq!(
+        reader.phrase("手机号").await.unwrap(),
+        Some((0..rows - 1).collect())
+    );
+}
+
 #[tokio::test]
 async fn phrase_is_undecided_without_positions() {
     let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET);

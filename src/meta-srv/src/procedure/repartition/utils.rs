@@ -13,10 +13,10 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
-use common_error::ext::BoxedError;
 use common_meta::ddl::utils::get_region_wal_options;
-use common_meta::key::datanode_table::{DatanodeTableKey, DatanodeTableValue, RegionInfo};
+use common_meta::key::datanode_table::RegionInfo;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
 use common_meta::rpc::router::RegionRoute;
@@ -28,33 +28,11 @@ use store_api::storage::{RegionId, RegionNumber, TableId};
 use crate::error::{self, Result};
 use crate::procedure::repartition::group::GroupId;
 use crate::procedure::repartition::plan::SourceRegionDescriptor;
+pub use crate::procedure::utils::get_datanode_table_value;
 
-/// Returns the `datanode_table_value`
-///
-/// Retry:
-/// - Failed to retrieve the metadata of datanode table.
-pub async fn get_datanode_table_value(
-    table_metadata_manager: &TableMetadataManagerRef,
-    table_id: TableId,
-    datanode_id: u64,
-) -> Result<DatanodeTableValue> {
-    let datanode_table_value = table_metadata_manager
-        .datanode_table_manager()
-        .get(&DatanodeTableKey {
-            datanode_id,
-            table_id,
-        })
-        .await
-        .context(error::TableMetadataManagerSnafu)
-        .map_err(BoxedError::new)
-        .with_context(|_| error::RetryLaterWithSourceSnafu {
-            reason: format!("Failed to get DatanodeTable: {table_id}"),
-        })?
-        .context(error::DatanodeTableNotFoundSnafu {
-            table_id,
-            datanode_id,
-        })?;
-    Ok(datanode_table_value)
+/// Repartition allows a zero budget at the exact deadline.
+pub(crate) fn remaining_timeout(start: Instant, timeout: Duration) -> Option<Duration> {
+    timeout.checked_sub(start.elapsed())
 }
 
 /// Replaces the region routes of `table_id` with `new_region_routes`, keeping the WAL options

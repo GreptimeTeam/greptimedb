@@ -477,7 +477,7 @@ mod tests {
         let region_dir = region_dir_from_table_dir(&create.table_dir, region_id, create.path_type);
         let config = MitoConfig {
             experimental_metadata_aggr: true,
-            enable_write_cache: true,
+            enable_write_cache: Some(true),
             ..Default::default()
         };
         // Two independent regions have the same schema and sequence. The target
