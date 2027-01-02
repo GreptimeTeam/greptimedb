@@ -1043,7 +1043,7 @@ pub async fn sql_to_df_plan(
 }
 
 /// The column the native PromQL route publishes each row's metric name under.
-pub(crate) const METRIC_NAME_COLUMN: &str = "__name__";
+const METRIC_NAME_COLUMN: &str = "__name__";
 
 /// Plans `sql` unoptimized, to be written into a sink table with `sink_schema`.
 ///

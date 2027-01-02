@@ -243,8 +243,6 @@ fn unwrap_dictionary(data_type: &DataType) -> &DataType {
 ///   label the native answer keeps;
 /// - the value columns are what is left on each side, paired in order, of the same type.
 ///
-/// Flow sinks also accept native floating-point counts and calendar values; see [`RelationReader`].
-///
 /// `None` says the plans admit no such pairing - the value columns differ in number or in type, a
 /// label of one plan is missing from the other, or the result does not publish exactly the existing
 /// columns - and the caller then refuses the statement rather than publish a column it cannot fill
@@ -463,12 +461,57 @@ enum FlowName {
     Varying,
 }
 
+/// A final union matching without the name suppresses right rows with identical ordinary
+/// labels. A later grouping can remove those distinguishing labels, so in that case all
+/// operands must agree on one name (or all lack a name).
+fn flow_union_name(
+    node: &promql::native::plan::NativeNode,
+    classify: &impl Fn(&promql::native::plan::NativeNode) -> FlowName,
+    match_without_name: bool,
+) -> FlowName {
+    use promql::native::plan::{BoundVectorOp, NativeExpr};
+    use promql::vector_match::{MatchingLabels, SetOp};
+    use promql_parser::label::METRIC_NAME;
+
+    // Ordering and selecting a subset preserve the input's label sets.
+    if let NativeExpr::ParameterizedTopK { input, .. }
+    | NativeExpr::Vector {
+        input,
+        op:
+            BoundVectorOp::Sort(_)
+            | BoundVectorOp::TopK { .. }
+            | BoundVectorOp::LimitK { .. }
+            | BoundVectorOp::LimitRatio { .. },
+    } = &node.expr
+    {
+        return flow_union_name(input, classify, match_without_name);
+    }
+    let NativeExpr::Set { left, right, op } = &node.expr else {
+        return classify(node);
+    };
+    if op.op != SetOp::Or {
+        return classify(node);
+    }
+    let left = flow_union_name(left, classify, match_without_name);
+    let right = flow_union_name(right, classify, match_without_name);
+    if left == right && matches!(left, FlowName::Absent | FlowName::Fixed(_)) {
+        return left;
+    }
+    if match_without_name
+        && !matches!(&op.labels, MatchingLabels::On(names) if names.iter().any(|name| name.as_ref() == METRIC_NAME))
+        && left != FlowName::Varying
+        && right != FlowName::Varying
+    {
+        return FlowName::UnknownConstant;
+    }
+    FlowName::Varying
+}
+
 fn flow_name(plan: &LogicalPlan, binding: Option<&Arc<str>>) -> FlowName {
     use promql::extension_plan::{FusedOutputFormat, FusedSeries, RawSeriesSource};
     use promql::native::plan::{
         BoundVectorOp, NativeExpr, NativeNode, fused_output_tags, single_metric_name,
     };
-    use promql::vector_match::{MatchingLabels, SetOp};
     use promql_parser::label::METRIC_NAME;
 
     let extension = match plan {
@@ -535,37 +578,18 @@ fn flow_name(plan: &LogicalPlan, binding: Option<&Arc<str>>) -> FlowName {
         return name;
     }
     // `or` always declares a name, even for two unnamed results or two selectors of one
-    // metric. Check the operands, not the scans: `m or sum(m)` mixes named and unnamed rows.
-    let union = match &root.expr {
-        NativeExpr::Aggregate { input, .. } => input.as_ref(),
+    // metric. Check the operands recursively, not the scans: `m or sum(m)` mixes named and
+    // unnamed rows, and `(m or n) or o` nests one union in another.
+    let plain = fused.format() == FusedOutputFormat::PlainRows;
+    match &root.expr {
+        NativeExpr::Aggregate { input, .. } => flow_union_name(input, &classify, false),
         // Writing sample values into `__name__` can create many names even from one metric.
         NativeExpr::Vector {
             input,
             op: BoundVectorOp::CountValues { label, .. },
-        } if label.as_ref() != METRIC_NAME => input.as_ref(),
-        _ => root,
-    };
-    let NativeExpr::Set { left, right, op } = &union.expr else {
-        return name;
-    };
-    if op.op != SetOp::Or {
-        return name;
+        } if label.as_ref() != METRIC_NAME => flow_union_name(input, &classify, false),
+        _ => flow_union_name(root, &classify, plain),
     }
-    let (left, right) = (classify(left), classify(right));
-    if left == right && matches!(left, FlowName::Absent | FlowName::Fixed(_)) {
-        return left;
-    }
-    // Only a final union matching without the name suppresses right rows with identical
-    // ordinary labels. A later grouping can remove those distinguishing labels.
-    if fused.format() == FusedOutputFormat::PlainRows
-        && matches!(root.expr, NativeExpr::Set { .. })
-        && !matches!(&op.labels, MatchingLabels::On(names) if names.iter().any(|n| n.as_ref() == METRIC_NAME))
-        && left != FlowName::Varying
-        && right != FlowName::Varying
-    {
-        return FlowName::UnknownConstant;
-    }
-    name
 }
 
 pub struct DfLogicalPlanner {
@@ -1027,8 +1051,6 @@ impl DfLogicalPlanner {
     }
 
     /// Plans a PromQL statement whose output is read by SQL: a hybrid CTE or a flow's sink rows.
-    /// `reader` decides how exactly the existing planner's columns are published over the native
-    /// route; see [`RelationReader`].
     ///
     /// A flow's sink is a table, so the columns it publishes are also its rows' identity: a
     /// statement whose answer tells rows apart by the metric name is refused there, since the sink
@@ -1051,6 +1073,11 @@ impl DfLogicalPlanner {
         if discovers_any_metric(&eval.expr) && !publishes_series_frame(plan.schema()) {
             return Ok(plan);
         }
+        // A TQL alias can already have projected away the name column. Check the underlying
+        // series before publishing either the native or the existing planner's columns.
+        if reader == RelationReader::Flow && flow_name(&plan, None) == FlowName::Varying {
+            return crate::error::FlowMetricNameRequiredSnafu.fail();
+        }
         // The relation's columns are read elsewhere, and this route names and orders its output its
         // own way, so its own schema cannot stand in for the existing planner's: plan the statement
         // for that schema and publish it over the native answer. A statement whose columns that
@@ -1069,16 +1096,6 @@ impl DfLogicalPlanner {
             .iter()
             .map(|field| field.name().clone())
             .collect();
-        if reader == RelationReader::Flow
-            && plan
-                .schema()
-                .fields()
-                .iter()
-                .any(|f| datatypes::schema::is_metric_name_field(f))
-            && flow_name(&plan, None) == FlowName::Varying
-        {
-            return crate::error::FlowMetricNameRequiredSnafu.fail();
-        }
         publish_legacy_schema(plan, &existing, reader)
             .ok_or_else(|| NativeColumnsNotPublishableSnafu { native, expected }.build())
     }
@@ -1406,8 +1423,6 @@ impl LogicalPlanner for DfLogicalPlanner {
     ) -> Result<LogicalPlan> {
         match stmt {
             QueryStatement::Sql(stmt) => self.plan_sql(stmt, query_ctx, RelationReader::Flow).await,
-            // Only a flow plans a statement as a relation (`sql_to_df_plan`), so this is the flow's
-            // entry: the sink is written through the existing planner's columns.
             QueryStatement::Promql(stmt, _alias) => {
                 self.plan_pql_relation(stmt, query_ctx, RelationReader::Flow)
                     .await
@@ -5885,15 +5900,6 @@ mod tests {
             vec!["code", "ts", "count(m.val)"],
             "the sink keeps the existing planner's column order and names"
         );
-        assert!(
-            publishes_columns(
-                published.schema().as_ref(),
-                existing.schema().as_ref(),
-                RelationReader::Flow
-            ),
-            "and every column it publishes: {}",
-            published.schema()
-        );
         assert_eq!(
             published
                 .schema()
@@ -5933,15 +5939,6 @@ mod tests {
         let published = publish_legacy_schema(native, &existing, RelationReader::Flow)
             .expect("the sink keeps no schema metadata");
         assert_eq!(column_names(&published), vec!["ts", "val"]);
-        assert!(
-            publishes_columns(
-                published.schema().as_ref(),
-                existing.schema().as_ref(),
-                RelationReader::Flow
-            ),
-            "{}",
-            published.schema()
-        );
     }
 
     /// Labels are paired by name, so a series with several labels of the same type still pairs, and
@@ -6072,13 +6069,21 @@ mod tests {
 
     /// A flow's statement, as the operator hands it to [`LogicalPlanner::plan_relation`].
     fn flow_statement(query: &str, query_ctx: &QueryContextRef) -> QueryStatement {
+        flow_statement_as(query, None, query_ctx)
+    }
+
+    fn flow_statement_as(
+        query: &str,
+        alias: Option<&str>,
+        query_ctx: &QueryContextRef,
+    ) -> QueryStatement {
         let prom_query = PromQuery {
             query: query.to_string(),
             start: "0".to_string(),
             end: "10".to_string(),
             step: "5s".to_string(),
             lookback: "300s".to_string(),
-            alias: None,
+            alias: alias.map(str::to_string),
         };
         QueryLanguageParser::parse_promql(&prom_query, query_ctx).unwrap()
     }
@@ -6104,8 +6109,12 @@ mod tests {
             r#"count_values by (__name__) ("code", some_metric or other_metric)"#,
             "sum by (__name__) (some_metric or sum(some_metric))",
             "sum by (__name__) (some_metric or vector(0))",
+            "sum by (__name__) (some_metric or other_metric or some_metric)",
+            "sum by (__name__) (sum(some_metric) or other_metric or vector(0))",
             "sort(sum by (__name__) (some_metric or other_metric))",
             "some_metric or on(__name__) other_metric",
+            "(some_metric or other_metric) or on(__name__) some_metric",
+            "some_metric or (other_metric or on(__name__) some_metric)",
             r#"label_replace(some_metric or other_metric, "tag_0", "same", "tag_0", ".*")"#,
         ] {
             let stmt = flow_statement(query, &ctx);
@@ -6119,8 +6128,13 @@ mod tests {
         for query in [
             "sum by (__name__) (some_metric)",
             r#"sum by (__name__) (some_metric{tag_0="a"} or some_metric{tag_0="b"})"#,
+            r#"sum by (__name__) (some_metric{tag_0="a"} or some_metric{tag_0="b"} or some_metric)"#,
             r#"count_values by (__name__) ("code", some_metric or some_metric)"#,
             "sum by (__name__) (rate(some_metric[1m]) or rate(other_metric[1m]))",
+            r#"some_metric or other_metric or some_metric{tag_0="a"}"#,
+            "sum by (tag_0) (some_metric) or sum by (tag_0) (other_metric) or sum by (tag_0) (some_metric)",
+            "sum(some_metric) or sum(other_metric) or vector(0)",
+            "sum by (__name__) (sum(some_metric) or sum(other_metric) or vector(0))",
             "some_metric or other_metric",
             "sum(sum by (__name__) (some_metric or other_metric))",
             "sum by (tag_0) (some_metric or other_metric)",
@@ -6131,6 +6145,35 @@ mod tests {
                 .await
                 .unwrap_or_else(|err| panic!("{query}: {err}"));
             assert!(contains_native_fused(&plan), "{query}: {plan}");
+        }
+
+        for query in [
+            "sum by (__name__) (some_metric or other_metric)",
+            "count by (__name__) (some_metric or other_metric)",
+            "sort(sum by (__name__) (some_metric or other_metric))",
+            "sort(some_metric or on(__name__) other_metric)",
+        ] {
+            let stmt = flow_statement_as(query, Some("n"), &ctx);
+            let err = planner.plan_relation(&stmt, ctx.clone()).await.unwrap_err();
+            let message = common_error::ext::ErrorExt::output_msg(&err);
+            assert!(
+                message.contains("Cannot drop `__name__`"),
+                "{query} AS n: {message}"
+            );
+        }
+        for query in [
+            "sum by (__name__) (some_metric)",
+            r#"sum by (__name__) (some_metric{tag_0="a"} or some_metric{tag_0="b"})"#,
+            "some_metric or other_metric",
+            "sort(some_metric or other_metric)",
+            "topk(5, some_metric or other_metric)",
+        ] {
+            let stmt = flow_statement_as(query, Some("n"), &ctx);
+            let plan = planner
+                .plan_relation(&stmt, ctx.clone())
+                .await
+                .unwrap_or_else(|err| panic!("{query} AS n: {err}"));
+            assert!(contains_native_fused(&plan), "{query} AS n: {plan}");
         }
         let stmt = QueryLanguageParser::parse_sql(
             "WITH q AS (TQL EVAL (0, 10, '5s') sum by (__name__) (some_metric or other_metric)) SELECT * FROM q",

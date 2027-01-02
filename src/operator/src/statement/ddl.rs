@@ -1077,8 +1077,8 @@ impl StatementExecutor {
             .context(error::ExecuteDdlSnafu)
     }
 
-    /// Validates sources and returns the PromQL route to persist, if resolved. SQL flows
-    /// and pending TQL flows without an override have no route to record.
+    /// Validates sources and returns the PromQL route to persist. Pending TQL flows
+    /// keep explicit overrides and an enabled frontend default, but cannot infer a route.
     async fn validate_flow(
         &self,
         expr: &CreateFlowExpr,
@@ -1184,9 +1184,12 @@ impl StatementExecutor {
                     .await
                     .context(error::PlanStatementSnafu),
             };
+            // A legacy plan today must not pin explicit `false`: after an upgrade the
+            // same sources may require automatic native selection.
             return Ok(plan
-                .ok()
-                .map(|plan| query::promql::planner::plan_is_native(&plan)));
+                .as_ref()
+                .is_ok_and(query::promql::planner::plan_is_native)
+                .then_some(true));
         }
         if source_type.is_some() || expr.eval_interval.is_some() {
             return Ok(None);
@@ -4413,14 +4416,17 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
                     .await
                     .unwrap();
 
-                let expected = request.or(session).unwrap_or(engine_default).to_string();
+                let expected = request
+                    .or(session)
+                    .or(engine_default.then_some(true))
+                    .map(|value| value.to_string());
                 let contexts = procedure.contexts.lock().unwrap();
                 let sent = contexts
                     .last()
                     .and_then(|ctx| ctx.query_context.as_ref())
                     .unwrap();
                 assert_eq!(
-                    Some(expected.as_str()),
+                    expected.as_deref(),
                     sent.extensions
                         .get(NATIVE_PROMQL_EXTENSION_KEY)
                         .map(String::as_str),

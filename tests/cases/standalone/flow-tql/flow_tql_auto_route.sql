@@ -1,4 +1,5 @@
--- Without a request or session override, the selected route must survive restart.
+-- The default is unchanged across restart, so this checks recovery, not route persistence.
+-- Until automatic Narthex selection lands, only IF NOT EXISTS distinguishes the DDL paths.
 CREATE TABLE auto_phy (greptime_timestamp TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, greptime_value DOUBLE)
 ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex');
 CREATE TABLE auto_metric (greptime_timestamp TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, greptime_value DOUBLE)
