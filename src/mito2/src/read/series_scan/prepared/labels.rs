@@ -34,10 +34,12 @@ use store_api::storage::TableId;
 use store_api::storage::consts::ReservedColumnId;
 use tokio::sync::OnceCell;
 
-use super::{invalid, label_columns, narthex, predicate_conjuncts, series_read_request};
 use crate::error::{Result, ScanMemoryExhaustedSnafu};
 use crate::read::scan_region::StreamContext;
 use crate::read::scan_util::PartitionMetricsList;
+use crate::read::series_scan::prepared::{
+    invalid, label_columns, narthex, predicate_conjuncts, series_read_request,
+};
 use crate::series_index::MetricSeriesId;
 use crate::series_index::format::{FormatReader, SeriesReadRequest, TableIdSelection};
 
