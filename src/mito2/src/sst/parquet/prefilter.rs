@@ -46,6 +46,7 @@ use parquet::schema::types::SchemaDescriptor;
 use smallvec::{SmallVec, smallvec};
 use snafu::{OptionExt, ResultExt};
 use store_api::metadata::{RegionMetadata, RegionMetadataRef};
+use store_api::storage::ColumnId;
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use table::predicate::Predicate;
 
@@ -612,12 +613,12 @@ pub(crate) struct PrefilterContext {
 }
 
 impl PrefilterContext {
-    /// Returns the literal that an `=` filter of this pass pins `column` to.
-    /// Rows the pass selects hold exactly that value in the column.
-    pub(crate) fn eq_literal(&self, column: &str) -> Option<ArrayRef> {
-        self.filters.iter().find_map(|filter| {
-            let filter = filter.filter().as_filter()?;
-            (filter.column_name() == column)
+    /// Returns the literal of an `=` filter of this pass on the column named
+    /// `column` with id `column_id`.
+    pub(crate) fn eq_literal(&self, column: &str, column_id: ColumnId) -> Option<ArrayRef> {
+        self.filters.iter().find_map(|context| {
+            let filter = context.filter().as_filter()?;
+            (context.column_id() == column_id && filter.column_name() == column)
                 .then(|| filter.eq_literal())
                 .flatten()
         })

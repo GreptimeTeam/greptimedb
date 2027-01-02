@@ -948,6 +948,7 @@ impl ParquetReaderBuilder {
             parquet_meta,
             parquet_metadata_size,
             arrow_metadata,
+            sst_metadata: region_meta.clone(),
             output_schema,
             json2_rewrite_targets,
             object_store: self.object_store.clone(),
@@ -1772,7 +1773,6 @@ impl ParquetReaderBuilder {
     }
 }
 
-/// Keeps `reservation` until `stream` is dropped.
 /// Whether values of `data_type` that compare equal are identical, so a value
 /// an `=` filter selected is the filter literal itself. Floats fail this
 /// (`-0.0 = 0.0`), so do decimals and other types with several encodings.
@@ -1798,6 +1798,7 @@ fn equality_is_identity(data_type: &ArrowDataType) -> bool {
     }
 }
 
+/// Keeps `reservation` until `stream` is dropped.
 fn hold(
     stream: ProjectedRecordBatchStream,
     reservation: Option<QueryMemoryReservation>,
@@ -2160,6 +2161,8 @@ pub(crate) struct RowGroupReaderBuilder {
     parquet_metadata_size: usize,
     /// Arrow reader metadata for building async stream.
     arrow_metadata: ArrowReaderMetadata,
+    /// Region metadata the SST was written with.
+    sst_metadata: RegionMetadataRef,
     /// Projected output schema aligned with `projection.projected_root_presence`.
     output_schema: SchemaRef,
     /// JSON2 columns that must be semantically rewritten into the projected target layout.
@@ -2407,10 +2410,14 @@ impl RowGroupReaderBuilder {
             if !self.projection.mask.leaf_included(index) {
                 continue;
             }
-            let Some(literal) = prefilter_ctx
-                .eq_literal(field.name())
-                .filter(|_| equality_is_identity(field.data_type()))
-            else {
+            // The filter names the column by the current schema; the slot holds
+            // the SST column of that name. Both must be the same column.
+            let literal = self
+                .sst_metadata
+                .column_by_name(field.name())
+                .and_then(|column| prefilter_ctx.eq_literal(field.name(), column.column_id))
+                .filter(|_| equality_is_identity(field.data_type()));
+            let Some(literal) = literal else {
                 return Ok(None);
             };
             let Ok(literal) = cast(&literal, field.data_type()) else {
@@ -2422,24 +2429,24 @@ impl RowGroupReaderBuilder {
         if fields.is_empty() {
             return Ok(None);
         }
-        let schema = Arc::new(ArrowSchema::new(fields));
-        let batch_size = self.batch_size.max(1);
-        let mut left = selection.row_count();
-        let mut batches = Vec::with_capacity(left.div_ceil(batch_size));
-        while left > 0 {
-            let rows = left.min(batch_size);
-            let indices = datatypes::arrow::array::UInt32Array::from(vec![0; rows]);
-            let columns = literals
-                .iter()
-                .map(|literal| datatypes::arrow::compute::take(literal, &indices, None))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .context(ComputeArrowSnafu)?;
-            batches.push(Ok(
-                RecordBatch::try_new(schema.clone(), columns).context(ComputeArrowSnafu)?
-            ));
-            left -= rows;
+        let rows = selection.row_count();
+        if rows == 0 {
+            return Ok(Some(futures::stream::empty().boxed()));
         }
-        Ok(Some(futures::stream::iter(batches).boxed()))
+        // One batch of the literals, reused for every chunk and sliced for the last.
+        let batch_rows = rows.min(self.batch_size.max(1));
+        let indices = datatypes::arrow::array::UInt32Array::from(vec![0; batch_rows]);
+        let columns = literals
+            .iter()
+            .map(|literal| datatypes::arrow::compute::take(literal, &indices, None))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context(ComputeArrowSnafu)?;
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns)
+            .context(ComputeArrowSnafu)?;
+        let chunks = (0..rows)
+            .step_by(batch_rows)
+            .map(move |start| Ok(batch.slice(0, batch_rows.min(rows - start))));
+        Ok(Some(futures::stream::iter(chunks).boxed()))
     }
 
     fn make_projected_stream(
@@ -4611,6 +4618,7 @@ mod tests {
                 parquet_meta,
                 parquet_metadata_size: 0,
                 arrow_metadata,
+                sst_metadata: metadata.clone(),
                 output_schema,
                 json2_rewrite_targets: HashMap::new(),
                 object_store,
