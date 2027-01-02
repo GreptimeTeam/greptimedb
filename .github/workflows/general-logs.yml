@@ -1,52 +1,33 @@
 name: General Logs Benchmark
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
       workload:
-        description: Five-target workload to run
-        type: choice
-        options: [all, logbench-lite, searchbench, logbench-hdfs]
-        default: all
-      scale:
-        description: 'Log Bench / SearchBench rows. Quick 100k / 100k, smoke 10M / 10M, standard 50M / 1B, large 100M / 10B. HDFS uses 500k on quick and full otherwise. Size disk and runner for full parts.'
-        type: choice
-        options: [quick, smoke, standard, large]
-        default: smoke
-      o11ybench_ref:
-        description: O11yBench main or full commit SHA with general logs and Explorer export
         type: string
         required: true
-        default: main
-      greptimedb_tag:
-        description: GreptimeDB image tag
+      scale:
         type: string
-        default: latest
+        required: true
+      o11ybench_ref:
+        type: string
+        required: true
+      greptimedb_tag:
+        type: string
         required: true
       provider:
-        description: Cloud provider for the benchmark runner
-        type: choice
-        options: [Aliyun, AWS]
-        default: Aliyun
+        type: string
         required: true
       instance_type:
-        description: 'Instance type; auto = Aliyun: ecs.c9i.2xlarge, AWS: c7i.2xlarge (both 8 vCPU / 16 GiB). Enter a specific type to override.'
         type: string
-        default: auto
         required: true
       system_disk_gib:
-        description: 'System disk GiB: auto (or 0) = 80; enter 20..2048 to override'
         type: string
-        default: auto
         required: true
       benchmark_timeout_minutes:
-        description: Benchmark job timeout in minutes (1..360)
         type: number
-        default: 360
         required: true
       janitor_ttl_hours:
-        description: Instance lifetime before janitor eligibility (1..168 hours; at least timeout + 2h)
         type: number
-        default: 8
         required: true
 permissions:
   contents: read
@@ -79,7 +60,14 @@ jobs:
         [[ "$O11YBENCH_REF" == main || "$O11YBENCH_REF" =~ ^[0-9a-f]{40}$ ]]
         [[ "$GREPTIMEDB_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}(@sha256:[0-9a-f]{64})?$ ]]
         if [[ "$SYSTEM_DISK_GIB" == auto || "$SYSTEM_DISK_GIB" == 0 ]]; then
-          SYSTEM_DISK_GIB=80
+          if [[ "$SCALE" == full ]]; then
+            echo 'Specify system_disk_gib explicitly for full runs' >&2
+            exit 1
+          elif [[ "$WORKLOAD" == searchbench && "$SCALE" == standard ]]; then
+            SYSTEM_DISK_GIB=200
+          else
+            SYSTEM_DISK_GIB=80
+          fi
         fi
         for value in "$SYSTEM_DISK_GIB" "$BENCHMARK_TIMEOUT_MINUTES" "$JANITOR_TTL_HOURS"; do
           [[ "$value" =~ ^[1-9][0-9]{0,3}$ ]] || { echo 'Resource budgets must be positive integers'; exit 1; }
@@ -200,7 +188,7 @@ jobs:
         df -h "$ARTIFACT_ROOT" /var/lib/docker
         echo "TMPDIR=$GITHUB_WORKSPACE/bench-tmp" >> "$GITHUB_ENV"
         uv venv --python 3.13 .venv
-        if [[ "$WORKLOAD" == all || "$WORKLOAD" == searchbench ]]; then
+        if [[ "$WORKLOAD" == searchbench ]]; then
           uv pip install --constraint o11ybench/scripts/requirements.txt pyarrow
         fi
     - name: Resolve and pull the five workload images

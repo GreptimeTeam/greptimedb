@@ -17,7 +17,10 @@ import importlib.util
 import copy
 import json
 import os
+import subprocess
+import tarfile
 import tempfile
+import textwrap
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -58,7 +61,7 @@ class StorageTests(unittest.TestCase):
             output = run(data)
             self.assertTrue(output['passed'])
             self.assertEqual(output['query_failures'], [dict(workload='traces', scenario='main',
-                             participant='victoriatraces', query='T06', reason='HTTP 400')])
+                             participant='victoriatraces', query='T06', status='failed', reason='HTTP 400')])
             self.assertEqual(json.loads(report.read_text()), data)
             self.assertIn('not an all-pass query run', summary.read_text())
             self.assertIn('victoriatraces / T06: failed', summary.read_text())
@@ -93,6 +96,40 @@ class StorageTests(unittest.TestCase):
             manifest.write_text('{"status":"failed"}')
             with self.assertRaisesRegex(ValueError, 'incomplete target manifest'):
                 run(data)
+
+    def test_known_log_resource_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / 'report.json'
+            summary = root / 'ci-summary.md'
+            participant = dict(id='loki', target='loki', role='comparison')
+
+            def run(workload, status, reason, healthy=True):
+                queries = dict(Q01=dict(status=status, reason=reason))
+                if status != 'skipped':
+                    queries['Q02'] = dict(status='passed')
+                health = 'recorded healthy snapshots' if healthy else 'incomplete health snapshots'
+                result = dict(participant='loki', health=health, queries=queries)
+                data = dict(workloads=[dict(id=workload, participants=[participant],
+                                            scenarios=[dict(id='standard', results=[result])])])
+                report.write_text(json.dumps(data))
+                summary.write_text('')
+                return storage.audit(root, report, ['loki'], 'file')
+
+            for args in [('agent', 'failed', 'Query timeout (1/6 completed, 120s)'),
+                         ('searchbench', 'timeout', 'Query timeout'),
+                         ('logbench-hdfs-v1', 'failed', 'Query OOM'),
+                         ('logbench-lite', 'skipped', 'Load validation timeout', False),
+                         ('logbench-lite', 'skipped', 'Database OOM-killed', False)]:
+                with self.subTest(args=args):
+                    output = run(*args)
+                    self.assertEqual(output['query_failures'][0]['reason'], args[2])
+                    self.assertIn('loki / Q01: ' + args[1], summary.read_text())
+            for args in [('agent', 'failed', 'Query OOM', False), ('agent', 'failed', 'HTTP 400'),
+                         ('searchbench', 'incorrect', 'Query OOM'), ('searchbench', 'skipped', 'unknown'),
+                         ('metrics', 'failed', 'Query OOM'), ('agent', 'skipped', 'Load validation timeout')]:
+                with self.subTest(args=args), self.assertRaises(ValueError):
+                    run(*args)
 
     def test_trace_partial_query_workflow_scope(self):
         for name in ('tracesbench', 'agent-observability', 'vmbench-long-range'):
@@ -142,21 +179,40 @@ class StorageTests(unittest.TestCase):
         text = (ROOT / '.github/workflows/vmbench-long-range.yml').read_text()
         step = text.split('    - name: Load and benchmark Prometheus\n', 1)[1].split('    - name:', 1)[0]
         self.assertIn("steps.generate.outcome == 'success' && inputs.run_prometheus", step)
-        self.assertIn('metrics-run --target prometheus', step)
+        self.assertIn('target: prometheus', step)
         self.assertIn('for target in greptimedb victoriametrics prometheus;', text)
         cleanup = text.split('    - name: Clean up owned containers', 1)[1].split('    - name:', 1)[0]
         self.assertIn("'.targets[].name'", cleanup)
         self.assertIn('label=o11ybench.run-id=$run_id', cleanup)
         generate = text.split('    - name: Generate shared dataset and split target plans', 1)[1].split('    - name:', 1)[0]
-        self.assertNotIn('metrics-run', generate)
+        self.assertNotIn('vmbench-target', generate)
         reference = text.split('    - name: Record Prometheus reference and benchmark it', 1)[1].split('    - name:', 1)[0]
         self.assertIn("env.EXTENDED_METRICS == 'true'", reference)
-        self.assertIn('metrics-run --target prometheus', reference)
+        self.assertIn('target: prometheus', reference)
         self.assertLess(text.index('Record Prometheus reference'), text.index('Load and benchmark Baseline GreptimeDB'))
         self.assertIn("env.EXTENDED_METRICS != 'true'", step)
         for target in ('clickhouse', 'openobserve', 'm3db'):
-            self.assertIn('metrics-run --target ' + target, text)
+            self.assertIn('target: ' + target, text)
             self.assertIn(f'{target}:name={target},image=', text)
+
+    def test_target_checkpoint(self):
+        action = (ROOT / '.github/actions/vmbench-target/action.yml').read_text()
+        self.assertIn('metrics-run --target "$TARGET"', action)
+        stage = action.split('    - name: Stage target checkpoint', 1)[1].split('    - name:', 1)[0]
+        self.assertIn('if: always()', stage)
+        script = textwrap.dedent(stage.split('run: |', 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'run-warm'
+            files = ['generation.json', 'data/summary.json', 'metadata/runtime-image.json',
+                     'o11ybench/o11ybench-prometheus/run-manifest.json', 'prometheus-oracle/reference.json']
+            for name in files + ['data/raw.bin', 'o11ybench/o11ybench-prometheus/db-data/table',
+                                 'o11ybench/o11ybench-m3db/run-manifest.json']:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).touch()
+            env = dict(os.environ, TARGET='prometheus', RUNNER_TEMP=tmp, ARTIFACT_ROOT=tmp + '/run')
+            subprocess.run(['bash', '-ec', script], env=env, check=True)
+            with tarfile.open(Path(tmp) / 'prometheus.tar') as archive:
+                self.assertCountEqual([f.name for f in archive if f.isfile()], files)
 
     def test_failure_summary_survives_an_incomplete_benchmark(self):
         for name, root in (('vmbench-long-range', '$ARTIFACT_ROOT-warm'), ('tracesbench', '$RUN_ROOT'),
@@ -193,6 +249,12 @@ class StorageTests(unittest.TestCase):
                 with self.subTest(missing=field), self.assertRaisesRegex(ValueError, 'missing measurement'):
                     run()
                 evidence[field] = saved
+            query.update(status='timeout', reason='Query timeout during warmup', evidence={'stage': 'warmup'})
+            with self.assertRaisesRegex(ValueError, 'missing measurement'):
+                run()
+            query['evidence']['raw_attempts_sha256'] = 'c' * 64
+            self.assertEqual(run()['query_failures'][0]['query'], 'Q05')
+            query.update(reason='HTTP 400', evidence=evidence)
             query['status'] = 'unavailable'
             with self.assertRaisesRegex(ValueError, 'missing measurement'):
                 run()

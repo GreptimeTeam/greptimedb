@@ -1,0 +1,61 @@
+name: Log Bench Benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      scale:
+        description: 'Rows: smoke 10M, standard 50M, full 100M'
+        type: choice
+        options: [smoke, standard, full]
+        default: standard
+      o11ybench_ref:
+        description: O11yBench main or full commit SHA with general logs and Explorer export
+        type: string
+        required: true
+        default: main
+      greptimedb_tag:
+        description: GreptimeDB image tag
+        type: string
+        default: latest
+        required: true
+      provider:
+        description: Cloud provider for the benchmark runner
+        type: choice
+        options: [Aliyun, AWS]
+        default: Aliyun
+        required: true
+      instance_type:
+        description: 'Instance type; auto = Aliyun: ecs.c9i.2xlarge, AWS: c7i.2xlarge (both 8 vCPU / 16 GiB). Enter a specific type to override.'
+        type: string
+        default: auto
+        required: true
+      system_disk_gib:
+        description: 'System disk GiB: auto (or 0) = 80. Full requires an explicit disk size; enter 20..2048 to override'
+        type: string
+        default: auto
+        required: true
+      benchmark_timeout_minutes:
+        description: Benchmark job timeout in minutes (1..360)
+        type: number
+        default: 360
+        required: true
+      janitor_ttl_hours:
+        description: Instance lifetime before janitor eligibility (1..168 hours; at least timeout + 2h)
+        type: number
+        default: 8
+        required: true
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    uses: ./.github/workflows/general-logs.yml
+    secrets: inherit
+    with:
+      workload: logbench-lite
+      scale: ${{ inputs.scale }}
+      o11ybench_ref: ${{ inputs.o11ybench_ref }}
+      greptimedb_tag: ${{ inputs.greptimedb_tag }}
+      provider: ${{ inputs.provider }}
+      instance_type: ${{ inputs.instance_type }}
+      system_disk_gib: ${{ inputs.system_disk_gib }}
+      benchmark_timeout_minutes: ${{ inputs.benchmark_timeout_minutes }}
+      janitor_ttl_hours: ${{ inputs.janitor_ttl_hours }}

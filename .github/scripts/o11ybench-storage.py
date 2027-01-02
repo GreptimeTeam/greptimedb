@@ -206,6 +206,7 @@ def audit(root, report, targets, mode, baseline=False, allow_trace_query_failure
     query_failures = []
     exclusions = []
     for w in data['workloads']:
+        logs = w.get('id') in ('agent', 'logbench-lite', 'logbench-hdfs-v1', 'searchbench')
         partial = allow_trace_query_failures and w.get('id') == 'traces'
         if partial and not w['scenarios']:
             raise ValueError('missing trace scenarios')
@@ -224,21 +225,37 @@ def audit(root, report, targets, mode, baseline=False, allow_trace_query_failure
                     for qid, query in queries.items():
                         if query['status'] == 'passed':
                             continue
+                        evidence = query.get('evidence', {})
+                        if (query['status'] == 'timeout' and evidence.get('stage') == 'warmup'
+                                and re.fullmatch('[0-9a-f]{64}', evidence.get('raw_attempts_sha256', ''))):
+                            query_failures.append(dict(workload=w['id'], scenario=scenario['id'],
+                                                       participant=result['participant'], query=qid,
+                                                       status=query['status'], reason=query['reason']))
+                            continue
                         if not oracle_exclusion(query):
                             raise ValueError('missing measurement or oracle evidence: ' + qid)
                         exclusions.append(dict(scenario=scenario['id'], participant=result['participant'],
                                                query=qid, status=query['status'], reason=query['reason']))
                     continue
-                if not any(q['status'] == 'passed' for q in queries.values()):
+                # The report builder has checked the raw attempts. Keep infrastructure
+                # errors and invalid answers distinct from known resource limits.
+                load_failed = logs and w['id'] != 'agent' and queries and all(
+                    q['status'] == 'skipped' and q.get('reason') in ('Load validation timeout', 'Database OOM-killed')
+                    for q in queries.values())
+                if not load_failed and not any(q['status'] == 'passed' for q in queries.values()):
                     raise ValueError('no successful measured queries: ' + result['participant'])
-                if any(q['status'] == 'unavailable' or (q['status'] == 'failed' and not partial)
-                       for q in queries.values()):
-                    raise ValueError('failed or unavailable queries: ' + result['participant'])
                 for query_id, query in queries.items():
-                    if query['status'] == 'failed':
-                        query_failures.append(dict(workload=w['id'], scenario=scenario['id'],
-                                                   participant=result['participant'], query=query_id,
-                                                   reason=query.get('reason', '')))
+                    status, reason = query['status'], query.get('reason', '')
+                    if status in ('passed', 'unsupported') or (partial and status == 'skipped'):
+                        continue
+                    rejected = logs and (status == 'timeout' or (
+                        status == 'failed' and (reason == 'Query OOM' or reason == 'Query timeout'
+                                                or reason.startswith('Query timeout ('))))
+                    if not (load_failed or (partial and status == 'failed') or
+                            (rejected and result.get('health') == 'recorded healthy snapshots')):
+                        raise ValueError('failed or unavailable queries: ' + result['participant'])
+                    query_failures.append(dict(workload=w['id'], scenario=scenario['id'],
+                                               participant=result['participant'], query=query_id, status=status, reason=reason))
     for manifest_path in root.glob('o11ybench/*/run-manifest.json'):
         manifest = json.loads(manifest_path.read_text())
         if manifest.get('status') != 'passed':
@@ -265,7 +282,7 @@ def audit(root, report, targets, mode, baseline=False, allow_trace_query_failure
              '- Query result coverage and S3 probe/inventory/cleanup: passed.', '']
     if query_failures:
         lines += ['- Collection completed with query failures; this is not an all-pass query run.', '']
-        lines += [f"- {f['participant']} / {f['query']}: failed (excluded from comparison)."
+        lines += [f"- {f['participant']} / {f['query']}: {f['status']} (excluded from comparison). {f['reason']}"
                   for f in query_failures]
         lines.append('')
     if exclusions:

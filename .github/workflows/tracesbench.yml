@@ -23,7 +23,7 @@ on:
         default: false
         required: false
       include_tempo_t06:
-        description: Run exact Tempo T06 with disk-backed client work. Check preflight costs before main.
+        description: Run exact Tempo T06 with disk-backed client work. Check costs before running standard.
         type: boolean
         default: false
       compare_greptimedb:
@@ -42,13 +42,13 @@ on:
         default: latest
         required: true
       dataset:
-        description: Dataset profile (main is experimental; native queries may exceed memory limits)
+        description: Smoke = sanity (1K traces), standard = main (~100M spans, experimental, may exceed memory limits)
         type: choice
-        options: [sanity, preflight, main]
-        default: sanity
+        options: [smoke, standard]
+        default: standard
         required: true
       runtime_image:
-        description: 'Runtime image: auto = pinned S3 test runtime on ACR; explicit tag/digest overrides'
+        description: 'Runtime image: auto = pinned benchmark runtime on ACR; explicit tag/digest overrides'
         type: string
         default: auto
         required: true
@@ -69,7 +69,7 @@ on:
         default: /home/runner/benchmark-data
         required: true
       system_disk_gib:
-        description: 'System disk GiB: auto (or 0) = 40 for sanity/preflight, 200 for main; enter 20..2048 to override'
+        description: 'System disk GiB: auto (or 0) = 40 for smoke, 200 for standard; enter 20..2048 to override'
         type: string
         default: auto
         required: true
@@ -99,7 +99,7 @@ on:
         default: 4
         required: true
       query_timeout_seconds:
-        description: Timeout per query request in seconds (correctness, warmup and measurement; 1..3600)
+        description: Cumulative seconds per query across correctness, warmup and measurement (1..3600)
         type: number
         default: 300
         required: true
@@ -124,12 +124,12 @@ env:
   INCLUDE_TEMPO_T06: ${{ inputs.include_tempo_t06 }}
   COMPARE_GREPTIMEDB: ${{ inputs.compare_greptimedb }}
   BASELINE_GREPTIMEDB_TAG: ${{ inputs.baseline_greptimedb_tag }}
-  DATASET: ${{ inputs.dataset }}
+  DATASET: ${{ inputs.dataset == 'standard' && 'main' || inputs.dataset == 'smoke' && 'sanity' || inputs.dataset }}
   GREPTIMEDB_TAG: ${{ inputs.greptimedb_tag }}
   RUNTIME_CPUS: ${{ inputs.runtime_cpus }}
   RUNTIME_MEMORY: ${{ inputs.runtime_memory }}
   BENCHMARK_ROOT: ${{ inputs.benchmark_root }}
-  RUNTIME_IMAGE: ${{ inputs.runtime_image != 'auto' && inputs.runtime_image || 'greptime-registry.cn-hangzhou.cr.aliyuncs.com/tools/o11ybench-runtime:40d30b30328a@sha256:eb985cb9b6c510475c5dd2db6dd7587977c6976d674db44611d761d0f450b4f6' }}
+  RUNTIME_IMAGE: ${{ inputs.runtime_image != 'auto' && inputs.runtime_image || 'greptime-registry.cn-hangzhou.cr.aliyuncs.com/tools/o11ybench-runtime:37cc0601ffd3@sha256:164c1f09938c6c1e03193972aefd07544de682ea7dc53bdd041ab5137ef88669' }}
   PROVIDER: ${{ inputs.provider }}
   REQUESTED_INSTANCE_TYPE: ${{ inputs.instance_type }}
   SYSTEM_DISK_GIB: ${{ inputs.system_disk_gib }}
@@ -588,7 +588,7 @@ jobs:
       if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: tracesbench-${{ inputs.dataset }}-${{ github.run_id }}-${{ github.run_attempt }}
+        name: tracesbench-${{ env.DATASET }}-${{ github.run_id }}-${{ github.run_attempt }}
         path: ${{ runner.temp }}/tracesbench-artifacts
         if-no-files-found: warn
         retention-days: 14

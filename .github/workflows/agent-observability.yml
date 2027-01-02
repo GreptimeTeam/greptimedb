@@ -23,21 +23,18 @@ on:
         default: false
         required: false
       run_elasticsearch:
-        description: Run Elasticsearch on P or M (requires an updated runtime)
+        description: Run Elasticsearch
         type: boolean
         default: false
       run_loki:
-        description: Run Loki on P or M (requires an updated runtime)
+        description: Run Loki
         type: boolean
         default: false
       dataset:
-        description: 'Dataset size: S=5K, P=10M, M=100M'
+        description: Smoke = P (10M rows), standard = M (100M rows)
         type: choice
-        options:
-          - S
-          - P
-          - M
-        default: S
+        options: [smoke, standard]
+        default: standard
         required: true
       compare_greptimedb:
         description: Compare baseline and candidate sequentially on the same host (adds one full GreptimeDB run)
@@ -69,7 +66,7 @@ on:
         type: string
         required: false
       runtime_image:
-        description: 'Runtime image: auto = pinned S3 test runtime on ACR; explicit tag/digest overrides'
+        description: 'Runtime image: auto = pinned benchmark runtime on ACR; explicit tag/digest overrides'
         type: string
         default: auto
         required: true
@@ -85,7 +82,7 @@ on:
         default: auto
         required: true
       system_disk_gib:
-        description: 'System disk GiB: auto (or 0) = S 80, P 100, M 500; enter 20..2048 to override'
+        description: 'System disk GiB: auto (or 0) = smoke 100, standard 500; enter 20..2048 to override'
         type: string
         default: auto
         required: true
@@ -119,12 +116,12 @@ env:
   RUN_GREPTIMEDB: ${{ inputs.run_greptimedb }}
   COMPARE_GREPTIMEDB: ${{ inputs.compare_greptimedb }}
   BASELINE_GREPTIMEDB_TAG: ${{ inputs.baseline_greptimedb_tag }}
-  PROFILE: ${{ inputs.dataset }}
+  PROFILE: ${{ inputs.dataset == 'standard' && 'M' || inputs.dataset == 'smoke' && 'P' || inputs.dataset }}
   GREPTIMEDB_TAG: ${{ inputs.greptimedb_tag }}
   CLICKHOUSE_TAG: ${{ inputs.clickhouse_tag }}
   VICTORIALOGS_TAG: ${{ inputs.victorialogs_tag }}
   O11YBENCH_REF: ${{ inputs.o11ybench_ref }}
-  RUNTIME_IMAGE: ${{ inputs.runtime_image != 'auto' && inputs.runtime_image || 'greptime-registry.cn-hangzhou.cr.aliyuncs.com/tools/o11ybench-runtime:40d30b30328a@sha256:eb985cb9b6c510475c5dd2db6dd7587977c6976d674db44611d761d0f450b4f6' }}
+  RUNTIME_IMAGE: ${{ inputs.runtime_image != 'auto' && inputs.runtime_image || 'greptime-registry.cn-hangzhou.cr.aliyuncs.com/tools/o11ybench-runtime:78dea166124f@sha256:72bf1ff1d1f441fceb1aa6f2afd5a276a8ce12f0799206cd8b4b5cd738d18fba' }}
   PROVIDER: ${{ inputs.provider }}
   REQUESTED_INSTANCE_TYPE: ${{ inputs.instance_type }}
   SYSTEM_DISK_GIB: ${{ inputs.system_disk_gib }}

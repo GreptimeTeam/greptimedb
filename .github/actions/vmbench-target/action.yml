@@ -1,0 +1,40 @@
+name: Benchmark one VMBench target
+description: Run a split plan and save its evidence before starting the next database
+inputs:
+  target:
+    description: Target name in the split VMBench plan
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Run target
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target "$TARGET" \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+    - name: Stage target checkpoint
+      if: always()
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        root="$ARTIFACT_ROOT-warm"
+        child="o11ybench/o11ybench-$TARGET"
+        [[ -d "$root/$child" ]] || exit 0
+        # Preserve the final artifact layout, without the generated dataset or DB files.
+        paths=("$child")
+        if [[ "$TARGET" == prometheus && -d "$root/prometheus-oracle" ]]; then
+          paths+=(prometheus-oracle)
+        fi
+        tar -C "$root" --exclude=db-data -cf "$RUNNER_TEMP/$TARGET.tar" \
+          generation.json data/summary.json metadata "${paths[@]}"
+    - name: Upload target checkpoint
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: vmbench-checkpoint-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
+        path: ${{ runner.temp }}/${{ inputs.target }}.tar
+        if-no-files-found: warn
+        retention-days: 14
