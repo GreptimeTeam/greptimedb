@@ -193,6 +193,16 @@ pub struct QueryOptions {
     /// Default: `1h`.
     #[serde(with = "humantime_serde")]
     pub experimental_slice_agg_cache_idle_timeout: Duration,
+    /// Experimental: enables time-range chunking for joins locally on this node. A per-request
+    /// `query.experimental_time_range_join_chunk` option overrides it. Default: `false`.
+    ///
+    /// Chunked joins disable remote dynamic filter propagation, which may increase the amount of
+    /// data scanned. Backfills concurrent with execution may be missed in already-scanned windows
+    /// but visible in later windows. Chunking creates no additional snapshot.
+    ///
+    /// Explicit snapshot sequence bounds are inherited by each window per region. If a region's
+    /// flush advances past its bound, the scan propagates the original stale-snapshot error.
+    pub experimental_time_range_join_chunk: bool,
     /// Hosts that object stores built from SQL statements (`COPY`, `COPY DATABASE`,
     /// `EXPORT/IMPORT DATABASE` and external tables) may connect to. Empty means no restriction.
     pub remote_allowed_hosts: Vec<String>,
@@ -223,6 +233,7 @@ impl Default for QueryOptions {
                 }),
             experimental_slice_agg_cache_slice_width: None,
             experimental_slice_agg_cache_idle_timeout: Duration::from_secs(3600),
+            experimental_time_range_join_chunk: false,
             remote_allowed_hosts: Vec::new(),
             allow_server_credentials: true,
         }
@@ -665,6 +676,46 @@ impl ExtensionOptions for SliceAggCacheExtension {
             key: "enabled".to_string(),
             value: Some(self.enabled.to_string()),
             description: "Whether partial aggregation states are cached per time slice",
+        }]
+    }
+}
+
+/// Whether the query chunks time-range joins locally: the per-request
+/// `query.experimental_time_range_join_chunk` option resolved over its
+/// [`QueryOptions`] default.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TimeRangeChunkOptions {
+    pub(crate) join: bool,
+}
+
+impl ConfigExtension for TimeRangeChunkOptions {
+    const PREFIX: &'static str = "time_range_chunk";
+}
+
+impl ExtensionOptions for TimeRangeChunkOptions {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn cloned(&self) -> Box<dyn ExtensionOptions> {
+        Box::new(*self)
+    }
+
+    fn set(&mut self, key: &str, value: &str) -> datafusion::error::Result<()> {
+        Err(datafusion_common::DataFusionError::NotImplemented(format!(
+            "TimeRangeChunkOptions does not support set key: {key} with value: {value}"
+        )))
+    }
+
+    fn entries(&self) -> Vec<ConfigEntry> {
+        vec![ConfigEntry {
+            key: "join".to_string(),
+            value: Some(self.join.to_string()),
+            description: "Whether time-range joins are chunked",
         }]
     }
 }

@@ -225,6 +225,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 | physical_plan after DictionaryGroupPhysicalRule_| SAME TEXT AS ABOVE_|
 | physical_plan after RemoveDuplicateRule_| SAME TEXT AS ABOVE_|
 | physical_plan after SeriesFrameOutput_| SAME TEXT AS ABOVE_|
+| physical_plan after TimeRangeJoinChunk_| SAME TEXT AS ABOVE_|
 | physical_plan after SanityCheckPlan_| SAME TEXT AS ABOVE_|
 | physical_plan_| CooperativeExec_|
 |_|_MergeScanExec: REDACTED
@@ -397,6 +398,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test AS series;
 | physical_plan after DictionaryGroupPhysicalRule_| SAME TEXT AS ABOVE_|
 | physical_plan after RemoveDuplicateRule_| SAME TEXT AS ABOVE_|
 | physical_plan after SeriesFrameOutput_| SAME TEXT AS ABOVE_|
+| physical_plan after TimeRangeJoinChunk_| SAME TEXT AS ABOVE_|
 | physical_plan after SanityCheckPlan_| SAME TEXT AS ABOVE_|
 | physical_plan_| CooperativeExec_|
 |_|_MergeScanExec: REDACTED
@@ -599,6 +601,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 | physical_plan after DictionaryGroupPhysicalRule_| SAME TEXT AS ABOVE_|
 | physical_plan after RemoveDuplicateRule_| SAME TEXT AS ABOVE_|
 | physical_plan after SeriesFrameOutput_| SAME TEXT AS ABOVE_|
+| physical_plan after TimeRangeJoinChunk_| SAME TEXT AS ABOVE_|
 | physical_plan after SanityCheckPlan_| SAME TEXT AS ABOVE_|
 | physical_plan_| CooperativeExec_|
 |_|_MergeScanExec: REDACTED

@@ -90,6 +90,7 @@ use crate::dist_plan::{
 use crate::metrics::{MERGE_SCAN_ERRORS_TOTAL, MERGE_SCAN_POLL_ELAPSED, MERGE_SCAN_REGIONS};
 use crate::options::{
     FlowQueryExtensions, remote_dyn_filter_pushdown_enabled_from_extensions, scan_read_policy,
+    should_collect_region_watermark_from_extensions,
 };
 use crate::promql::planner::native::requires_whole_series_route;
 use crate::query_engine::{DefaultSerializer, QueryEngineState};
@@ -869,6 +870,44 @@ impl MergeScanExec {
         self.table_progress.clone()
     }
 
+    /// Returns the logical plan each region runs for this stage.
+    pub(crate) fn remote_input(&self) -> &LogicalPlan {
+        &self.plan
+    }
+
+    /// Returns the query context shared by every region request of this stage.
+    pub(crate) fn query_context(&self) -> &QueryContextRef {
+        &self.query_ctx
+    }
+
+    /// Returns a fresh stage with a replacement remote input. Mutable
+    /// execution state is rebuilt, so this stage cannot share another stage's
+    /// scan progress or watermark proof.
+    pub(crate) fn with_remote_input(&self, plan: LogicalPlan) -> Result<Self> {
+        if self.broadcast.is_some() {
+            return Err(DataFusionError::Internal(
+                "MergeScanExec with a materialized build side cannot replace its remote input"
+                    .to_string(),
+            ));
+        }
+        if plan.schema().as_arrow() != self.remote_schema.as_ref() {
+            return Err(DataFusionError::Internal(
+                "MergeScanExec remote input schema changed".to_string(),
+            ));
+        }
+        let metric = ExecutionPlanMetricsSet::new();
+        let scan_metric = MergeScanMetric::new(&metric);
+        let mut rebuilt = self.clone();
+        rebuilt.plan = plan;
+        rebuilt.metric = metric;
+        rebuilt.scan_metric = scan_metric;
+        rebuilt.sub_stage_metrics = Arc::default();
+        rebuilt.partition_metrics = Arc::default();
+        rebuilt.captured_remote_dyn_filters = Arc::default();
+        rebuilt.remote_dyn_filter_producer_id = None;
+        Ok(rebuilt)
+    }
+
     /// Conservative row-count upper bound for all selected regions.
     ///
     /// This is not an expected cardinality: DataFusion receives it as an
@@ -1341,6 +1380,18 @@ impl MergeScanExec {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_sub_stage_metrics_for_test(
+        &self,
+        region_id: RegionId,
+        metrics: RecordBatchMetrics,
+    ) {
+        self.sub_stage_metrics
+            .lock()
+            .unwrap()
+            .insert(region_id, metrics);
+    }
+
     pub fn table(&self) -> &TableName {
         &self.table
     }
@@ -1534,6 +1585,25 @@ impl ExecutionPlan for MergeScanExec {
                         as Arc<dyn datafusion_physical_expr::PhysicalExpr>
                 }),
             f,
+        )
+    }
+
+    fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
+        let children = self.children().into_iter().cloned().collect();
+        // Recursive EXPLAIN reads counters from the original plan. Only a Flow
+        // collecting watermarks needs a fresh map so an unpolled scan cannot
+        // inherit a prior execution's proof.
+        let scan = if should_collect_region_watermark_from_extensions(&self.query_ctx.extensions())
+        {
+            let mut fresh = self.as_ref().clone();
+            fresh.sub_stage_metrics = Arc::default();
+            Arc::new(fresh)
+        } else {
+            self
+        };
+        scan.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
         )
     }
 
@@ -1917,7 +1987,7 @@ mod tests {
     use common_query::request::{
         INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY, InitialDynFilterRegs,
     };
-    use common_recordbatch::adapter::{PlanMetrics, RecordBatchMetrics};
+    use common_recordbatch::adapter::{PlanMetrics, RecordBatchMetrics, RegionWatermarkEntry};
     use common_recordbatch::{
         DfRecordBatch, EmptyRecordBatchStream, RecordBatch, RecordBatchStream,
     };
@@ -2745,6 +2815,7 @@ mod tests {
             build,
         ))));
 
+        let original_metrics = merge_scan.metrics().unwrap();
         let work_table: Arc<dyn ExecutionPlan> =
             Arc::new(WorkTableExec::new("t".to_string(), cte_schema.clone(), None).unwrap());
         let join: Arc<dyn ExecutionPlan> =
@@ -2796,6 +2867,7 @@ mod tests {
 
         let requests = handler.requests.lock().unwrap();
         assert_eq!(3, requests.len(), "one probe request per iteration");
+        assert_eq!(original_metrics.output_rows(), Some(3));
         for (iteration, request) in requests.iter().enumerate().take(2) {
             let expected = vec![iteration as i64 + 1];
             assert_eq!(
@@ -3059,6 +3131,66 @@ mod tests {
             .collect();
 
         assert_eq!(plans, ["lower region", "higher region"]);
+    }
+
+    #[test]
+    fn with_remote_input_rebuilds_independent_stage_state() {
+        let region_id = RegionId::new(1024, 0);
+        let template = merge_scan_exec_with_sorted_input(1, 1);
+        let fresh = template
+            .with_remote_input(template.remote_input().clone())
+            .unwrap();
+
+        assert_eq!(fresh.remote_input(), template.remote_input());
+        assert!(Arc::ptr_eq(template.query_context(), fresh.query_context()));
+        assert!(!Arc::ptr_eq(
+            &template.sub_stage_metrics,
+            &fresh.sub_stage_metrics
+        ));
+        assert!(!Arc::ptr_eq(
+            &template.partition_metrics,
+            &fresh.partition_metrics
+        ));
+        assert!(!Arc::ptr_eq(
+            &template.captured_remote_dyn_filters,
+            &fresh.captured_remote_dyn_filters
+        ));
+        assert!(fresh.remote_dyn_filter_producer_id.is_none());
+
+        template.scan_metric.record_output_batch_rows(4);
+        template.sub_stage_metrics.lock().unwrap().insert(
+            region_id,
+            RecordBatchMetrics {
+                region_watermarks: vec![RegionWatermarkEntry {
+                    region_id: region_id.as_u64(),
+                    watermark: Some(42),
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(template.metrics().unwrap().output_rows(), Some(4));
+        assert_eq!(fresh.metrics().unwrap().output_rows(), Some(0));
+
+        let template_plan: Arc<dyn ExecutionPlan> = Arc::new(template.clone());
+        let fresh_plan: Arc<dyn ExecutionPlan> = Arc::new(fresh);
+        assert_eq!(
+            crate::metrics::terminal_recordbatch_metrics_from_plan(template_plan)
+                .unwrap()
+                .region_watermarks,
+            vec![RegionWatermarkEntry {
+                region_id: region_id.as_u64(),
+                watermark: Some(42),
+            }]
+        );
+        assert_eq!(
+            crate::metrics::terminal_recordbatch_metrics_from_plan(fresh_plan)
+                .unwrap()
+                .region_watermarks,
+            vec![RegionWatermarkEntry {
+                region_id: region_id.as_u64(),
+                watermark: None,
+            }]
+        );
     }
 
     #[test]

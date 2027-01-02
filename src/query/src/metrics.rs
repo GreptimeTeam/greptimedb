@@ -281,11 +281,19 @@ impl<F: FnOnce() + Unpin> Stream for OnDone<F> {
 pub struct RegionWatermarkMetricsStream {
     stream: SendableRecordBatchStream,
     plan: Arc<dyn ExecutionPlan>,
+    /// Region watermarks are only terminal after the stream drains cleanly.
+    finished: bool,
+    failed: bool,
 }
 
 impl RegionWatermarkMetricsStream {
     pub fn new(stream: SendableRecordBatchStream, plan: Arc<dyn ExecutionPlan>) -> Self {
-        Self { stream, plan }
+        Self {
+            stream,
+            plan,
+            finished: false,
+            failed: false,
+        }
     }
 }
 
@@ -304,6 +312,10 @@ impl RecordBatchStream for RegionWatermarkMetricsStream {
 
     fn metrics(&self) -> Option<RecordBatchMetrics> {
         let mut metrics = self.stream.metrics()?;
+        if !self.finished || self.failed {
+            metrics.region_watermarks.clear();
+            return Some(metrics);
+        }
         let region_watermarks = collect_region_watermarks(self.plan.clone());
         if !region_watermarks.is_empty() {
             metrics.region_watermarks = region_watermarks;
@@ -316,7 +328,13 @@ impl Stream for RegionWatermarkMetricsStream {
     type Item = common_recordbatch::error::Result<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.stream).poll_next(cx)
+        let polled = Pin::new(&mut self.stream).poll_next(cx);
+        match &polled {
+            Poll::Ready(None) => self.finished = true,
+            Poll::Ready(Some(Err(_))) => self.failed = true,
+            _ => {}
+        }
+        polled
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -511,7 +529,9 @@ mod tests {
     use datafusion::arrow::datatypes::Schema as ArrowSchema;
     use datafusion::execution::SessionStateBuilder;
     use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::union::UnionExec;
     use datafusion_expr::LogicalPlanBuilder;
+    use futures::StreamExt;
     use session::ReadPreference;
     use session::context::QueryContextBuilder;
     use store_api::storage::RegionId;
@@ -574,26 +594,41 @@ mod tests {
         }
     }
 
-    fn test_merge_scan_exec(table_id: u32, query_ctx: QueryContextRef) -> Arc<dyn ExecutionPlan> {
+    fn test_merge_scan(table_id: u32, query_ctx: QueryContextRef) -> MergeScanExec {
         let session_state = SessionStateBuilder::new().with_default_features().build();
         let plan = LogicalPlanBuilder::empty(false).build().unwrap();
         let schema = ArrowSchema::empty();
 
-        Arc::new(
-            MergeScanExec::new(
-                &session_state,
-                TableName::new("greptime", "public", "test"),
-                vec![RegionId::new(table_id, 0)],
-                plan,
-                &schema,
-                Arc::new(NoopRegionQueryHandler),
-                query_ctx,
-                1,
-                Some(RemoteDynFilterProducerId::new(0)),
-                false,
-            )
-            .unwrap(),
+        MergeScanExec::new(
+            &session_state,
+            TableName::new("greptime", "public", "test"),
+            vec![RegionId::new(table_id, 0)],
+            plan,
+            &schema,
+            Arc::new(NoopRegionQueryHandler),
+            query_ctx,
+            1,
+            Some(RemoteDynFilterProducerId::new(0)),
+            false,
         )
+        .unwrap()
+    }
+
+    fn test_merge_scan_exec(table_id: u32, query_ctx: QueryContextRef) -> Arc<dyn ExecutionPlan> {
+        Arc::new(test_merge_scan(table_id, query_ctx))
+    }
+
+    fn terminal_region_watermarks_for_scans(
+        scans: Vec<MergeScanExec>,
+    ) -> Vec<RegionWatermarkEntry> {
+        let inputs: Vec<Arc<dyn ExecutionPlan>> = scans
+            .into_iter()
+            .map(|scan| Arc::new(scan) as Arc<dyn ExecutionPlan>)
+            .collect();
+        let plan = UnionExec::try_new(inputs).unwrap();
+        terminal_recordbatch_metrics_from_plan(plan)
+            .unwrap()
+            .region_watermarks
     }
 
     fn flow_query_ctx_with_sink_table_id(sink_table_id: u32) -> QueryContextRef {
@@ -633,6 +668,101 @@ mod tests {
                 watermark: None,
             }]
         );
+    }
+
+    #[test]
+    fn terminal_metrics_require_every_window_side_to_prove() {
+        let source_table = 43;
+        let region_id = RegionId::new(source_table, 0);
+        let region_key = region_id.as_u64();
+        let query_ctx = flow_query_ctx_with_sink_table_id(42);
+        let run = |missing: Option<usize>, conflict: bool| {
+            let scans = (0..4)
+                .map(|_| test_merge_scan(source_table, query_ctx.clone()))
+                .collect::<Vec<_>>();
+            for (index, scan) in scans.iter().enumerate() {
+                if Some(index) == missing {
+                    continue;
+                }
+                let watermark = if conflict && index == 1 { 8 } else { 7 };
+                scan.insert_sub_stage_metrics_for_test(
+                    region_id,
+                    metrics_with_region_watermarks(&[(region_key, Some(watermark))]),
+                );
+            }
+            terminal_region_watermarks_for_scans(scans)
+        };
+
+        assert_eq!(
+            run(None, false),
+            vec![RegionWatermarkEntry {
+                region_id: region_key,
+                watermark: Some(7),
+            }]
+        );
+        for missing in 0..4 {
+            assert_eq!(
+                run(Some(missing), false),
+                vec![RegionWatermarkEntry {
+                    region_id: region_key,
+                    watermark: None,
+                }],
+                "missing window side {missing} must veto publication"
+            );
+        }
+        assert_eq!(
+            run(None, true),
+            vec![RegionWatermarkEntry {
+                region_id: region_key,
+                watermark: None,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn region_watermark_metrics_publish_only_after_terminal_eof() {
+        let source_table = 43;
+        let region_id = RegionId::new(source_table, 0);
+        let query_ctx = flow_query_ctx_with_sink_table_id(42);
+        let scan = test_merge_scan(source_table, query_ctx);
+        scan.insert_sub_stage_metrics_for_test(
+            region_id,
+            metrics_with_region_watermarks(&[(region_id.as_u64(), Some(7))]),
+        );
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(scan);
+        for failed in [false, true] {
+            let error = common_recordbatch::error::Error::from(
+                datafusion_common::DataFusionError::Execution("failed window".into()),
+            );
+            let inner = common_recordbatch::RecordBatchStreamWrapper::new(
+                Arc::new(datatypes::schema::Schema::new(Vec::new())),
+                futures::stream::iter(failed.then_some(Err(error))),
+            );
+            inner
+                .metrics
+                .store(Some(Arc::new(metrics_with_region_watermarks(&[(
+                    region_id.as_u64(),
+                    Some(999),
+                )]))));
+            let mut stream = RegionWatermarkMetricsStream::new(Box::pin(inner), plan.clone());
+            assert!(stream.metrics().unwrap().region_watermarks.is_empty());
+            if failed {
+                assert!(stream.next().await.unwrap().is_err());
+            }
+            assert!(stream.next().await.is_none());
+            let entries = stream.metrics().unwrap().region_watermarks;
+            if failed {
+                assert!(entries.is_empty());
+            } else {
+                assert_eq!(
+                    entries,
+                    vec![RegionWatermarkEntry {
+                        region_id: region_id.as_u64(),
+                        watermark: Some(7),
+                    }]
+                );
+            }
+        }
     }
 
     #[test]
