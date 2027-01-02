@@ -2757,6 +2757,18 @@ impl SimpleFilterContext {
                                 None => return None,
                             }
                         };
+                        // The prefilter reads the file's columns by name, and a
+                        // renamed column keeps its old name in the SST.
+                        let maybe_filter = match maybe_filter {
+                            MaybeFilter::Filter(filter)
+                                if filter.column_name() != sst_column.column_schema.name =>
+                            {
+                                MaybeFilter::Filter(
+                                    filter.with_column_name(sst_column.column_schema.name.clone()),
+                                )
+                            }
+                            maybe_filter => maybe_filter,
+                        };
                         (column, maybe_filter)
                     }
                     None => {
