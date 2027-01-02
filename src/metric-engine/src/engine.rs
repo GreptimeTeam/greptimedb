@@ -41,6 +41,7 @@ use async_trait::async_trait;
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_runtime::RepeatedTask;
+use common_telemetry::error;
 use mito_codec::tsid::TsidHash;
 use mito2::engine::MitoEngine;
 #[cfg(feature = "enterprise")]
@@ -58,8 +59,8 @@ use store_api::region_engine::{
     SyncRegionFromResponse,
 };
 use store_api::region_request::{
-    AffectedRows, BatchRegionDdlRequest, RegionCatchupRequest, RegionOpenRequest, RegionPutRequest,
-    RegionRequest, RegionTruncateRequest,
+    AffectedRows, BatchRegionDdlRequest, RegionCatchupRequest, RegionCloseRequest,
+    RegionOpenRequest, RegionPutRequest, RegionRequest, RegionTruncateRequest,
 };
 use store_api::storage::{RegionId, ScanRequest, SequenceNumber};
 
@@ -73,7 +74,7 @@ use crate::error::{
 use crate::metadata_region::MetadataRegion;
 use crate::repeated_task::FlushMetadataRegionTask;
 use crate::row_modifier::RowModifier;
-use crate::utils;
+use crate::utils::{self, RegionLockLease, RegionLockRegistry};
 
 #[cfg_attr(doc, aquamarine::aquamarine)]
 /// # Metric Engine
@@ -655,6 +656,7 @@ impl MetricEngine {
             data_region,
             column_metadata_interner: ColumnMetadataInterner::default(),
             state: state.clone(),
+            physical_region_lifecycle_locks: RegionLockRegistry::default(),
             row_modifier: RowModifier::default(),
             flush_task: RepeatedTask::new(
                 flush_interval,
@@ -779,6 +781,14 @@ impl MetricEngine {
     }
 }
 
+/// Guard holding a physical region's lifecycle lock until dropped.
+pub(crate) struct PhysicalRegionLifecycleGuard {
+    // Field drop order is declaration order: release the mutex guard before dropping the lease
+    // so the last lease observes zero remaining strong references when pruning the weak map.
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _lease: RegionLockLease<tokio::sync::Mutex<()>>,
+}
+
 struct MetricEngineInner {
     mito: MitoEngine,
     #[cfg(feature = "enterprise")]
@@ -787,11 +797,71 @@ struct MetricEngineInner {
     data_region: DataRegion,
     column_metadata_interner: ColumnMetadataInterner,
     state: Arc<RwLock<MetricEngineState>>,
+    physical_region_lifecycle_locks: RegionLockRegistry<tokio::sync::Mutex<()>>,
     row_modifier: RowModifier,
     flush_task: RepeatedTask<Error>,
 }
 
 impl MetricEngineInner {
+    /// Serializes physical-region lifecycle transitions (`create`, `open`, `close`, `drop`,
+    /// `clean_up`) for the same physical region so a failed create or open cannot close a Mito
+    /// subregion handle shared with a concurrent operation.
+    pub(crate) async fn lock_physical_region_lifecycle(
+        &self,
+        region_id: RegionId,
+    ) -> PhysicalRegionLifecycleGuard {
+        let data_region_id = utils::to_data_region_id(region_id);
+        let lease = self.physical_region_lifecycle_locks.lease(data_region_id);
+        let guard = lease.clone_arc().lock_owned().await;
+        PhysicalRegionLifecycleGuard {
+            _guard: guard,
+            _lease: lease,
+        }
+    }
+
+    /// Acquires the physical-region lifecycle lock unless `region_id` is already registered as a
+    /// logical region.
+    pub(crate) async fn lock_physical_region_lifecycle_if_not_logical(
+        &self,
+        region_id: RegionId,
+    ) -> Option<PhysicalRegionLifecycleGuard> {
+        let is_logical = self
+            .state
+            .read()
+            .unwrap()
+            .logical_regions()
+            .contains_key(&region_id);
+        if is_logical {
+            None
+        } else {
+            Some(self.lock_physical_region_lifecycle(region_id).await)
+        }
+    }
+
+    /// Best-effort close of a Mito subregion opened during a failed physical create or open.
+    pub(crate) async fn close_mito_subregion(
+        &self,
+        physical_region_id: RegionId,
+        subregion_id: RegionId,
+    ) {
+        if let Err(err) = self
+            .mito
+            .handle_request(
+                subregion_id,
+                RegionRequest::Close(RegionCloseRequest {
+                    flush_on_close: false,
+                }),
+            )
+            .await
+        {
+            error!(
+                err;
+                "Failed to close mito region {} after physical metric region {} operation failed",
+                subregion_id, physical_region_id
+            );
+        }
+    }
+
     /// Returns the hash that produces the `__tsid` keys of a data region.
     ///
     /// It comes from the SST format the opened region stores, never from the options of the
@@ -2365,6 +2435,97 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_batch_open_registered_region_recovery_failure_closes_and_cleans_state() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let physical_region_id = env.default_physical_region_id();
+        let data_region_id = utils::to_data_region_id(physical_region_id);
+        let metadata_region_id = utils::to_metadata_region_id(physical_region_id);
+
+        let metric_engine = env.metric();
+        metric_engine
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Flush(RegionFlushRequest::default()),
+            )
+            .await
+            .unwrap();
+
+        let metadata_region_dir = region_dir_from_table_dir(
+            &TestEnv::default_table_dir(),
+            physical_region_id,
+            PathType::Metadata,
+        );
+        let data_region_dir = region_dir_from_table_dir(
+            &TestEnv::default_table_dir(),
+            data_region_id,
+            PathType::Data,
+        );
+        let object_store = env.get_object_store().unwrap();
+        let list = object_store.list(&metadata_region_dir).await.unwrap();
+        let mut deleted_ssts = 0;
+        for entry in list {
+            if entry.metadata().is_dir() {
+                continue;
+            }
+            if entry.name().ends_with("parquet") {
+                info!("deleting {}", entry.path());
+                object_store.delete(entry.path()).await.unwrap();
+                deleted_ssts += 1;
+            }
+        }
+        assert!(deleted_ssts > 0);
+        assert!(
+            metric_engine
+                .inner
+                .state
+                .read()
+                .unwrap()
+                .exist_physical_region(data_region_id)
+        );
+
+        let responses = metric_engine
+            .handle_batch_open_requests(
+                1,
+                vec![(physical_region_id, open_default_physical_region_request())],
+            )
+            .await
+            .unwrap();
+        assert_eq!(responses.len(), 1);
+        let (region_id, response) = responses.into_iter().next().unwrap();
+        assert_eq!(region_id, physical_region_id);
+        let err = response.unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::StorageUnavailable);
+
+        let mito_engine = metric_engine.mito();
+        assert!(mito_engine.find_region(data_region_id).is_none());
+        assert!(mito_engine.find_region(metadata_region_id).is_none());
+        assert!(
+            !metric_engine
+                .inner
+                .state
+                .read()
+                .unwrap()
+                .exist_physical_region(data_region_id)
+        );
+
+        let clean_up_request = RegionCleanUpRequest {
+            engine: METRIC_ENGINE_NAME.to_string(),
+            table_dir: TestEnv::default_table_dir(),
+            path_type: PathType::Bare,
+            options: [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
+                .into_iter()
+                .collect(),
+        };
+        metric_engine
+            .handle_request(physical_region_id, RegionRequest::CleanUp(clean_up_request))
+            .await
+            .unwrap();
+        assert!(!object_store.exists(&metadata_region_dir).await.unwrap());
+        assert!(!object_store.exists(&data_region_dir).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn test_catchup_regions() {
         common_telemetry::init_default_ut_logging();
         maybe_skip_kafka_log_store_integration_test!();
@@ -2664,5 +2825,105 @@ mod test {
             .await
             .unwrap();
         assert_eq!(region_counts(), (physical + 1, logical + 1));
+    }
+
+    #[tokio::test]
+    async fn test_overlapping_batch_open_opposite_orders_do_not_deadlock() {
+        let env = TestEnv::new().await;
+        let engine = env.metric();
+        let r1 = RegionId::new(1024, 0);
+        let r2 = RegionId::new(1024, 1);
+        let table_dir = TestEnv::default_table_dir();
+        env.create_physical_region(r1, &table_dir, vec![]).await;
+        env.create_physical_region(r2, &table_dir, vec![]).await;
+
+        for region_id in [r1, r2] {
+            engine
+                .handle_request(
+                    region_id,
+                    RegionRequest::Close(RegionCloseRequest::default()),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Holds `r1` while launching `[r1, r2]` and `[r2, r1]` concurrently. Ascending lock
+        // acquisition requires both batches to wait on `r1` first without locking `r2`.
+        let hold_r1 = engine.inner.lock_physical_region_lifecycle(r1).await;
+        let mut batch_asc = tokio::spawn({
+            let engine = engine.clone();
+            async move {
+                engine
+                    .handle_batch_open_requests(
+                        2,
+                        vec![
+                            (r1, open_default_physical_region_request()),
+                            (r2, open_default_physical_region_request()),
+                        ],
+                    )
+                    .await
+            }
+        });
+        let mut batch_desc = tokio::spawn({
+            let engine = engine.clone();
+            async move {
+                engine
+                    .handle_batch_open_requests(
+                        2,
+                        vec![
+                            (r2, open_default_physical_region_request()),
+                            (r1, open_default_physical_region_request()),
+                        ],
+                    )
+                    .await
+            }
+        });
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut batch_asc)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut batch_desc)
+                .await
+                .is_err()
+        );
+        let hold_r2 = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            engine.inner.lock_physical_region_lifecycle(r2),
+        )
+        .await
+        .expect("descending batch open must acquire r1 before r2");
+        drop(hold_r2);
+        drop(hold_r1);
+
+        let (res_asc, res_desc) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(batch_asc, batch_desc)
+        })
+        .await
+        .expect("overlapping opposite-order batch opens must not deadlock");
+
+        for batch in [res_asc.unwrap().unwrap(), res_desc.unwrap().unwrap()] {
+            assert_eq!(batch.len(), 2);
+            for (_, result) in batch {
+                result.unwrap();
+            }
+        }
+        for region_id in [r1, r2] {
+            let data_id = utils::to_data_region_id(region_id);
+            let meta_id = utils::to_metadata_region_id(region_id);
+            assert!(engine.mito().is_region_exists(meta_id));
+            assert!(engine.mito().is_region_exists(data_id));
+            assert!(
+                engine
+                    .inner
+                    .state
+                    .read()
+                    .unwrap()
+                    .exist_physical_region(data_id)
+            );
+        }
+        assert!(engine.inner.physical_region_lifecycle_locks.is_empty());
     }
 }

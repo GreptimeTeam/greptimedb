@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 
 use common_telemetry::{info, warn};
 use mito2::engine::MitoEngine;
@@ -136,6 +137,124 @@ pub(crate) fn encode_manifest_info_to_extensions(
         );
     }
     Ok(())
+}
+
+/// Weak index of per-region locks.
+///
+/// Holds weak references only; strong references live in [`RegionLockLease`]s
+/// returned by [`Self::lease`]. The last lease dropped for a region removes its
+/// entry, so the map self-cleans on success, error, or cancellation without
+/// coupling cleanup to region drop.
+///
+/// The outer `std::sync::Mutex` is only held for map lookup and cleanup and is
+/// never held across `.await`.
+pub(crate) struct RegionLockRegistry<L> {
+    locks: Arc<Mutex<HashMap<RegionId, Weak<L>>>>,
+}
+
+impl<L> Default for RegionLockRegistry<L> {
+    fn default() -> Self {
+        Self {
+            locks: Arc::default(),
+        }
+    }
+}
+
+impl<L: Default> RegionLockRegistry<L> {
+    /// Acquires a lease keeping the per-region lock alive.
+    ///
+    /// The lease must be kept alive for as long as any guard taken from it.
+    pub(crate) fn lease(&self, region_id: RegionId) -> RegionLockLease<L> {
+        let mut registry = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock = match registry.get(&region_id).and_then(Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(L::default());
+                registry.insert(region_id, Arc::downgrade(&lock));
+                lock
+            }
+        };
+
+        RegionLockLease {
+            registry: Arc::clone(&self.locks),
+            region_id,
+            lock: Some(lock),
+        }
+    }
+}
+
+#[cfg(test)]
+impl<L> RegionLockRegistry<L> {
+    /// Returns the number of live region entries in the registry.
+    pub(crate) fn len(&self) -> usize {
+        self.locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// Returns whether the registry has no live region entries.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Lease that keeps a per-region lock alive in a [`RegionLockRegistry`].
+///
+/// Dropping the last lease for a region removes the matching registry entry.
+pub(crate) struct RegionLockLease<L> {
+    registry: Arc<Mutex<HashMap<RegionId, Weak<L>>>>,
+    region_id: RegionId,
+    /// Always `Some` while the lease is alive.
+    ///
+    /// `Option` lets `Drop` release the strong `Arc` before pruning the weak entry.
+    lock: Option<Arc<L>>,
+}
+
+impl<L> RegionLockLease<L> {
+    /// Returns a reference to the leased lock.
+    pub(crate) fn lock(&self) -> &L {
+        self.lock
+            .as_deref()
+            // Safety: `lock` is initialized when the lease is created and is taken only
+            // by `Drop`. Borrowers of `self` prevent `Drop` from running while in use.
+            .expect("region lock lease must hold a lock")
+    }
+
+    /// Clones the underlying `Arc` for owned lock guards.
+    pub(crate) fn clone_arc(&self) -> Arc<L> {
+        self.lock
+            .as_ref()
+            .map(Arc::clone)
+            .expect("region lock lease must hold a lock")
+    }
+}
+
+impl<L> Drop for RegionLockLease<L> {
+    fn drop(&mut self) {
+        let Some(lock) = self.lock.take() else {
+            return;
+        };
+        let weak = Arc::downgrade(&lock);
+        // Releases this lease before pruning so concurrent drops do not observe
+        // each other's strong refs.
+        drop(lock);
+
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(current) = registry.get(&self.region_id) else {
+            return;
+        };
+        // `ptr_eq` protects a newer lock for the same region; `upgrade` ensures it is dead.
+        if current.ptr_eq(&weak) && current.upgrade().is_none() {
+            registry.remove(&self.region_id);
+        }
+    }
 }
 
 #[cfg(test)]

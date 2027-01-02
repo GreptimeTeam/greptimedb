@@ -35,6 +35,9 @@ impl MetricEngineInner {
         let data_region_id = utils::to_data_region_id(region_id);
         let fast_path = req.fast_path;
         let force = req.force;
+        let _lifecycle_guard = self
+            .lock_physical_region_lifecycle_if_not_logical(region_id)
+            .await;
 
         // enclose the guard in a block to prevent the guard from polluting the async context
         let (is_physical_region, is_physical_region_busy) = {
