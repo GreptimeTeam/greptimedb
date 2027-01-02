@@ -31,6 +31,10 @@ use promql::extension_plan::{RawSeriesSourceExec, SeriesRepartitionExec};
 /// region's own root as well: a region answers its part of the statement through the same engine,
 /// so the same coalescing would otherwise apply to the frames it hands upstream.
 ///
+/// An evaluated frame closes each chain, not necessarily the whole label set. When a shared
+/// scan drops metric names, the frontend canonical Merge owns label-set completion, regardless
+/// of how many partitions the region reads.
+///
 /// This rule normalizes the plan's root and nothing else. A single-partition root is left alone:
 /// one producer's finality is the whole answer when that producer is the entire output, and the
 /// router's job is reconciling several producers rather than raw content as such. Frame edges
@@ -84,14 +88,12 @@ impl PhysicalOptimizerRule for SeriesFrameOutput {
             .downcast_ref::<RawSeriesSourceExec>()
             .is_some_and(RawSeriesSourceExec::is_per_series_scan)
             || plan.downcast_ref::<SeriesRepartitionExec>().is_some()
-            || fused.is_some_and(|root| root.has_partition_disjoint_identities())
+            || fused.is_some_and(|root| {
+                root.has_partition_disjoint_identities() || root.may_repeat_bound_identities()
+            })
         {
             Ok(Arc::new(SeriesRepartitionExec::try_new_complete_disjoint(
                 plan, 1,
-            )?))
-        } else if fused.is_some_and(|root| root.may_repeat_bound_identities()) {
-            Ok(Arc::new(SeriesRepartitionExec::try_new_merge_until_eof(
-                plan,
             )?))
         } else {
             Ok(Arc::new(SeriesRepartitionExec::try_new(plan, 1)?))
@@ -579,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fused_rate_root_over_a_shared_source_selects_merge_until_eof_router() {
+    fn a_fused_rate_root_over_a_shared_source_forwards_closed_chains() {
         let source = RawSeriesSource::try_new_with_bindings(
             vec![(1, Arc::from("alpha")), (2, Arc::from("gamma"))],
             vec!["__name__".to_string(), "host".to_string()],
@@ -606,7 +608,7 @@ mod tests {
         let exec = optimized(root).unwrap();
         let router = exec.downcast_ref::<SeriesRepartitionExec>().unwrap();
         assert_eq!(
-            promql::extension_plan::IdentityCompletion::MergeUntilEof,
+            promql::extension_plan::IdentityCompletion::CompleteDisjoint,
             router.identity_completion()
         );
     }

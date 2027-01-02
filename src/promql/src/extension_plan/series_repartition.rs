@@ -24,9 +24,8 @@
 //!
 //! Chains are transported intact to owners with their input-partition ID, followed by one charged
 //! normal-EOF message per live output from each completed input. Owners group exact identities and,
-//! except for interleaved raw input and evaluated inputs configured to merge until EOF, may publish
-//! an identity as soon as every input has contributed its final chain or normal EOF. Evaluated
-//! chunks are decoded only to read routing labels.
+//! except for interleaved raw input, may publish an identity as soon as every input has contributed
+//! its final chain or normal EOF. Evaluated chunks are decoded only to read routing labels.
 //!
 //! # Routing
 //!
@@ -49,10 +48,9 @@
 //! before routing it as one atomic unit. This prevents chains from interleaving during transport; it
 //! does not establish the output order or final series boundaries. For a full exact identity (metric
 //! name and every tag name/value), the input contract is that each identity closes at most once per
-//! input, except for the independently closed chains of an interleaved raw frame or an evaluated
-//! input configured to merge until EOF. Each owner waits for each distinct input's final chain or
-//! normal EOF before merging a contiguous identity, and for all input EOFs before merging an
-//! interleaved raw identity or an evaluated identity configured to merge until EOF.
+//! input, except for the independently closed chains of an interleaved raw frame. Each owner waits
+//! for each distinct input's final chain or normal EOF before merging a contiguous identity, and
+//! for all input EOFs before merging an interleaved raw identity.
 //!
 //! What that costs is stated rather than hidden. Nothing of a chain is handed over before the chain
 //! closes, so the first chunk of a series reaches its output later than a chunk-at-a-time design would
@@ -83,8 +81,8 @@
 //!
 //! Producer queues are unbounded: unread owners do not stall routing, but their retained chains
 //! continue to consume pool-accounted memory. Owners publish each exact identity after its per-input
-//! close/EOF barrier, or all input EOFs for interleaved raw frames and evaluated inputs configured
-//! to merge until EOF, with finality recomputed for that output series.
+//! close/EOF barrier, or all input EOFs for interleaved raw frames, with finality recomputed for
+//! that output series.
 //!
 //! # Memory, backpressure and end of stream
 //!
@@ -93,7 +91,7 @@
 //! stream releases a completed cursor's charges after its batch is flushed, while retaining the
 //! current cursor's charges until the cursor is exhausted. The pool controls
 //! admission, but queue length is not a constant-byte bound. Owners retain each pending exact identity
-//! until its per-input close/EOF barrier or all-input EOF barrier is satisfied, then
+//! until its per-input close/EOF barrier is satisfied, then
 //! reserve merge workspace for that identity alone. This bounds merge workspace to one pending
 //! identity, while its inputs remain charged until handoff. No task waits for memory admission.
 //!
@@ -197,19 +195,15 @@ const ROUTING_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
 /// Whether a series identity is complete on a single chain, or has to be merged across inputs.
 ///
-/// A router can publish an identity as soon as its chain closes only when that chain is the whole
-/// identity for the execution. Whether that holds is a property of the producer, not of the router,
-/// so it is declared explicitly and defaults to the conservative merge.
+/// Publishing closed chains independently requires either a complete identity per chain or an
+/// evaluated frame consumer that merges repeated label sets. Otherwise the router merges inputs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IdentityCompletion {
     /// An identity may be split across inputs: every input has to contribute it or end first.
     #[default]
     MergeInputs,
-    /// Evaluated identities can have multiple closed chains per input; wait for every input EOF.
-    MergeUntilEof,
-    /// The producer guarantees each identity appears as one complete chain on one input partition.
-    /// The router may publish a closed chain immediately and does not retain history to validate
-    /// that guarantee after publication.
+    /// Publish each closed chain immediately, without retaining history to detect duplicates.
+    /// Chains must be disjoint unless the downstream evaluated-frame consumer merges them.
     CompleteDisjoint,
 }
 
@@ -480,9 +474,8 @@ impl SeriesRepartitionExec {
         Self::try_new_with_routing(input, outputs, policy)
     }
 
-    /// Creates a node for an input whose producer guarantees each identity is one complete chain
-    /// on one input partition. Closed identities are published immediately; later duplicate chains
-    /// are not detected, so callers must uphold the producer guarantee.
+    /// Forwards closed chains independently. The caller must ensure identities are disjoint or
+    /// that the consumer of a single evaluated output merges repeated label sets.
     pub fn try_new_complete_disjoint(
         input: Arc<dyn ExecutionPlan>,
         outputs: usize,
@@ -505,19 +498,6 @@ impl SeriesRepartitionExec {
             }
         };
         Self::try_new_with_completion(input, outputs, policy, IdentityCompletion::CompleteDisjoint)
-    }
-
-    /// Merges evaluated identities whose closed chains may recur on the same input.
-    ///
-    /// The single output routes by canonical labels and publishes each identity only after all
-    /// inputs reach EOF. Raw frames and aggregate state are rejected.
-    pub fn try_new_merge_until_eof(input: Arc<dyn ExecutionPlan>) -> DataFusionResult<Self> {
-        Self::try_new_with_completion(
-            input,
-            1,
-            SeriesRouting::CanonicalLabels,
-            IdentityCompletion::MergeUntilEof,
-        )
     }
 
     /// Creates the node with an explicit content-compatible routing policy.
@@ -557,17 +537,6 @@ impl SeriesRepartitionExec {
                 ))
             })?;
         let content = declaration.content();
-        if identity_completion == IdentityCompletion::MergeUntilEof
-            && (content != FrameContent::Evaluated
-                || routing_policy != SeriesRouting::CanonicalLabels
-                || outputs != 1)
-        {
-            return Err(DataFusionError::Plan(
-                "SeriesRepartition MergeUntilEof requires evaluated frames, canonical-label \
-                 routing, and one output partition"
-                    .into(),
-            ));
-        }
         match (content, &routing_policy) {
             (
                 FrameContent::Evaluated,
@@ -668,10 +637,8 @@ impl SeriesRepartitionExec {
         let properties = PlanProperties::new(
             EquivalenceProperties::new(declared),
             Partitioning::UnknownPartitioning(outputs),
-            // These identities can recur until every input has ended.
-            if ordering == SeriesOrdering::Interleaved
-                || identity_completion == IdentityCompletion::MergeUntilEof
-            {
+            // Interleaved raw identities can recur until every input has ended.
+            if ordering == SeriesOrdering::Interleaved {
                 EmissionType::Final
             } else {
                 EmissionType::Incremental
@@ -2746,8 +2713,7 @@ impl PendingGroup {
 /// order only when it publishes them together: an identity that is complete while a smaller one is
 /// still waiting would go out first and break that promise. Watermarks let it publish once every
 /// input has advanced past the identity, without waiting for every input to end. An interleaved
-/// raw identity, or an evaluated identity using `MergeUntilEof`, can recur even after an input
-/// contributed, so only all normal EOFs complete it.
+/// raw identity can recur even after an input contributed, so only all normal EOFs complete it.
 fn group_ready(
     group: &PendingGroup,
     eof: &[bool],
@@ -2756,9 +2722,7 @@ fn group_ready(
     completion: IdentityCompletion,
     key: &OwnerKey,
 ) -> bool {
-    if completion == IdentityCompletion::MergeUntilEof
-        || (ordering == SeriesOrdering::Interleaved && key.is_raw())
-    {
+    if ordering == SeriesOrdering::Interleaved && key.is_raw() {
         return eof.iter().all(|eof| *eof);
     }
     if ordering == SeriesOrdering::KeyThenTime {
@@ -3394,8 +3358,7 @@ impl Stream for RepartitionStream {
                         if input >= entry.get().received.len()
                             || (entry.get().received[input]
                                 && !(this.ordering == SeriesOrdering::Interleaved
-                                    && entry.key().is_raw())
-                                && this.identity_completion != IdentityCompletion::MergeUntilEof)
+                                    && entry.key().is_raw()))
                         {
                             this.lease.fail(Arc::new(DataFusionError::Execution(
                                 "input repeated an exact series identity".into(),
@@ -3455,13 +3418,9 @@ impl Stream for RepartitionStream {
                         continue;
                     }
                     this.eof[input] = true;
-                    // A merge-until-EOF group can only become ready on the last EOF.
-                    if this.identity_completion != IdentityCompletion::MergeUntilEof
-                        || this.eof.iter().all(|eof| *eof)
-                    {
-                        this.rescan = true;
-                        this.resume_after = None;
-                    }
+                    // An EOF can complete any identity waiting only for this input.
+                    this.rescan = true;
+                    this.resume_after = None;
                 }
                 Poll::Ready(None) => {
                     this.reported = true;
