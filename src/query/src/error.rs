@@ -333,6 +333,14 @@ pub enum Error {
     },
 
     #[snafu(display(
+        "Cannot drop `__name__` from a TQL flow: distinct series may overwrite each other in the sink"
+    ))]
+    FlowMetricNameRequired {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
         "Native PromQL columns cannot be published for this relation, native: {:?}, expected: {:?}",
         native,
         expected,
@@ -462,7 +470,9 @@ impl ErrorExt for Error {
             GetRegionMetadata { .. } => StatusCode::RegionNotReady,
             TableReadOnly { .. } => StatusCode::Unsupported,
             RoutesChangedDuringPlanning { .. } => StatusCode::RequestOutdated,
-            NativeColumnsNotPublishable { .. } => StatusCode::Unsupported,
+            NativeColumnsNotPublishable { .. } | FlowMetricNameRequired { .. } => {
+                StatusCode::Unsupported
+            }
 
             GetFulltextOptions { source, .. }
             | GetSkippingIndexOptions { source, .. }

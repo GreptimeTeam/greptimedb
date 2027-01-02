@@ -1029,21 +1029,17 @@ pub async fn sql_to_df_plan(
     optimize: bool,
 ) -> Result<LogicalPlan, Error> {
     let query_stmt = parse_flow_query(&query_ctx, sql)?;
-    // The plan's columns are matched against the sink table, so a TQL query must publish the same
-    // columns whichever PromQL route plans it.
     let plan = engine
         .planner()
         .plan_relation(&query_stmt, query_ctx.clone())
         .await
         .map_err(BoxedError::new)
         .context(ExternalSnafu)?;
-
-    let plan = if optimize {
-        apply_df_optimizer(plan, &query_ctx).await?
+    if optimize {
+        apply_df_optimizer(plan, &query_ctx).await
     } else {
-        plan
-    };
-    Ok(plan)
+        Ok(plan)
+    }
 }
 
 /// The column the native PromQL route publishes each row's metric name under.
@@ -1056,7 +1052,7 @@ const METRIC_NAME_COLUMN: &str = "__name__";
 /// labels, and `__name__` as a primary key column. A sink with `__name__` is still written from the
 /// statement's own plan, so such a flow keeps writing the same columns and the same series keys.
 /// `plan_relation` and `plan` only differ for a PromQL statement on the native route.
-async fn sql_to_df_plan_for_sink(
+pub(crate) async fn sql_to_df_plan_for_sink(
     query_ctx: QueryContextRef,
     engine: QueryEngineRef,
     sql: &str,
@@ -1910,5 +1906,235 @@ impl TreeNodeRewriter for AddFilterRewriter {
             }
             _ => Ok(Transformed::no(node)),
         }
+    }
+}
+
+#[cfg(test)]
+mod native_flow_tests {
+    use std::sync::Arc;
+
+    use api::v1::column_def::try_as_column_schema;
+    use catalog::RegisterTableRequest;
+    use catalog::memory::new_memory_catalog_manager;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, Schema};
+    use query::options::QueryOptions;
+    use query::{QueryEngineFactory, QueryEngineRef};
+    use session::context::{QueryContext, QueryContextRef};
+    use table::metadata::{TableInfoBuilder, TableMetaBuilder};
+    use table::test_util::EmptyTable;
+
+    use super::*;
+    use crate::batching_mode::table_creator::{QueryType, create_table_with_expr};
+
+    fn native_engine() -> QueryEngineRef {
+        let catalog = new_memory_catalog_manager().unwrap();
+        for (table_id, name, tags) in [
+            (1026, "http_requests", &["host"][..]),
+            (1027, "other_requests", &["host"][..]),
+            (1028, "histogram_requests", &["le", "tag4", "tag5"][..]),
+        ] {
+            let mut columns = vec![
+                ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+            ];
+            columns.extend(
+                tags.iter()
+                    .map(|tag| ColumnSchema::new(*tag, ConcreteDataType::string_datatype(), true)),
+            );
+            columns.push(ColumnSchema::new(
+                "val",
+                ConcreteDataType::float64_datatype(),
+                true,
+            ));
+            let meta = TableMetaBuilder::empty()
+                .schema(Arc::new(Schema::new(columns)))
+                .primary_key_indices((1..=tags.len()).collect())
+                .value_indices(vec![tags.len() + 1])
+                .engine("mito".to_string())
+                .next_column_id(8)
+                .build()
+                .unwrap();
+            let info = TableInfoBuilder::default()
+                .table_id(table_id)
+                .name(name.to_string())
+                .meta(meta)
+                .build()
+                .unwrap();
+            catalog
+                .register_table_sync(RegisterTableRequest {
+                    catalog: "greptime".to_string(),
+                    schema: "public".to_string(),
+                    table_name: name.to_string(),
+                    table_id,
+                    table: EmptyTable::from_table_info(&info),
+                })
+                .unwrap();
+        }
+        QueryEngineFactory::new(
+            catalog,
+            None,
+            None,
+            None,
+            None,
+            false,
+            QueryOptions::default(),
+        )
+        .query_engine()
+    }
+
+    fn native_context() -> QueryContextRef {
+        let mut ctx = QueryContext::arc().as_ref().clone();
+        ctx.set_extension(query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY, "true");
+        Arc::new(ctx)
+    }
+
+    fn existing_context() -> QueryContextRef {
+        let mut ctx = QueryContext::arc().as_ref().clone();
+        ctx.set_extension(query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY, "false");
+        Arc::new(ctx)
+    }
+
+    fn sink_schema(plan: &LogicalPlan) -> (Arc<Schema>, Vec<usize>) {
+        let create = create_table_with_expr(
+            plan,
+            &["greptime".into(), "public".into(), "sink".into()],
+            &QueryType::Tql,
+        )
+        .unwrap();
+        let columns = create
+            .column_defs
+            .iter()
+            .map(|def| try_as_column_schema(def).unwrap())
+            .collect::<Vec<_>>();
+        let primary_keys = create
+            .primary_keys
+            .iter()
+            .map(|key| {
+                columns
+                    .iter()
+                    .position(|column| &column.name == key)
+                    .unwrap()
+            })
+            .collect();
+        (Arc::new(Schema::new(columns)), primary_keys)
+    }
+
+    fn field_names(plan: &LogicalPlan) -> Vec<String> {
+        plan.schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect()
+    }
+
+    /// A flow plans its output with the relation, so a TQL answer publishes the columns the existing
+    /// planner answers the same statement with - in its order, and without the native route's
+    /// per-row `__name__`. Both plans stay native, including when targeting a legacy sink.
+    #[tokio::test]
+    async fn test_tql_flow_publishes_existing_columns_and_stays_native() {
+        let engine = native_engine();
+        let ctx = native_context();
+        for query in [
+            "rate(http_requests[5m])",
+            "count(http_requests)",
+            "count(http_requests) * 1000",
+            r#"count_values("status_code", http_requests)"#,
+            r#"count_values("status_code", http_requests) * 1000"#,
+            "sum by (le, tag4, tag5) (avg_over_time(histogram_requests[30m]))",
+            "histogram_quantile(0.5, rate(histogram_requests[5m]))",
+            "histogram_quantile(0.5, sum by (le) (rate(histogram_requests[5m]))) * 1000",
+            "histogram_quantile(0.5, sum by (le, tag4, tag5) (avg_over_time(histogram_requests[30m])))",
+            "histogram_quantile(0.5, sum by (le, tag4, tag5) (avg_over_time(histogram_requests[30m]))) * 1000",
+        ] {
+            let sql = format!("TQL EVAL (0, 15, '5s') {query}");
+            let legacy = sql_to_df_plan(existing_context(), engine.clone(), &sql, false)
+                .await
+                .unwrap();
+            let expected = field_names(&legacy);
+            assert!(
+                !expected
+                    .iter()
+                    .any(|name| name.as_str() == METRIC_NAME_COLUMN),
+                "{query}: the existing planner publishes no metric name"
+            );
+
+            for optimize in [false, true] {
+                let plan = sql_to_df_plan(ctx.clone(), engine.clone(), &sql, optimize)
+                    .await
+                    .unwrap_or_else(|err| panic!("{query} (optimize={optimize}): {err}"));
+                assert!(
+                    query::promql::planner::plan_is_native(&plan),
+                    "{query} (optimize={optimize}) left the native route"
+                );
+                assert_eq!(
+                    field_names(&plan),
+                    expected,
+                    "{query} (optimize={optimize})"
+                );
+            }
+
+            let (schema, primary_keys) = sink_schema(&legacy);
+            let matched = gen_plan_with_matching_schema(
+                &sql,
+                ctx.clone(),
+                engine.clone(),
+                schema,
+                &primary_keys,
+                false,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err}"));
+            assert!(
+                query::promql::planner::plan_is_native(&matched),
+                "{query} lost the native plan"
+            );
+            assert_eq!(field_names(&matched), expected, "{query}");
+        }
+    }
+
+    /// A sink created before flows planned their output with the relation holds the native plan's
+    /// own columns, `__name__` included, and is still written from the statement's own plan.
+    #[tokio::test]
+    async fn test_metric_name_sink_keeps_the_statements_own_plan() {
+        let engine = native_engine();
+        let ctx = native_context();
+        // The statement's own plan under the native route, which is what such a sink holds.
+        let sql = r#"TQL EVAL (0, 15, '5s') label_replace(http_requests, "__name__", "same", "__name__", "(.*)")"#;
+        let stmt = parse_flow_query(&ctx, sql).unwrap();
+        let own = engine.planner().plan(&stmt, ctx.clone()).await.unwrap();
+        let (schema, primary_keys) = sink_schema(&own);
+        assert!(
+            primary_keys
+                .iter()
+                .any(|index| schema.column_schemas()[*index].name == METRIC_NAME_COLUMN)
+        );
+
+        let planned = sql_to_df_plan_for_sink(ctx.clone(), engine.clone(), sql, &schema)
+            .await
+            .unwrap();
+        assert_eq!(own.schema(), planned.schema());
+
+        let matched = gen_plan_with_matching_schema(
+            sql,
+            ctx.clone(),
+            engine.clone(),
+            schema,
+            &primary_keys,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matched
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.name() == METRIC_NAME_COLUMN)
+        );
     }
 }

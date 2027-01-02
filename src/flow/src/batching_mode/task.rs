@@ -2119,8 +2119,7 @@ impl BatchingTask {
         engine: QueryEngineRef,
     ) -> Result<CreateTableExpr, Error> {
         let query_ctx = self.state.read().unwrap().query_ctx.clone();
-        let plan =
-            sql_to_df_plan(query_ctx.clone(), engine.clone(), &self.config.query, true).await?;
+        let plan = sql_to_df_plan(query_ctx, engine, &self.config.query, true).await?;
         create_table_with_expr(&plan, &self.config.sink_table_name, &self.config.query_type)
     }
 

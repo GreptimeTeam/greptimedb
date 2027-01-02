@@ -1049,13 +1049,18 @@ impl StatementExecutor {
         expr.flow_options =
             validate_and_normalize_flow_options(expr.flow_options, eval_interval_secs)?;
 
-        let flow_type = self
-            .determine_flow_type(&expr, query_context.clone())
-            .await?;
-        info!("determined flow={} type: {:#?}", expr.flow_name, flow_type);
-
-        expr.flow_options
-            .insert(FlowType::FLOW_TYPE_KEY.to_string(), flow_type.to_string());
+        let route = self.validate_flow(&expr, query_context.clone()).await?;
+        expr.flow_options.insert(
+            FlowType::FLOW_TYPE_KEY.to_string(),
+            FlowType::Batching.to_string(),
+        );
+        let flow_query_context = if let Some(native) = route {
+            let mut ctx = query_context.as_ref().clone();
+            ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, native.to_string());
+            Arc::new(ctx)
+        } else {
+            query_context
+        };
 
         let mut task = CreateFlowTask::try_from(PbCreateFlowTask {
             create_flow: Some(expr),
@@ -1063,7 +1068,7 @@ impl StatementExecutor {
         .context(error::InvalidExprSnafu)?;
         task.eval_offset_secs = eval_offset_secs;
         task.allow_sink_create = allow_sink_create;
-        let executor_context = to_executor_context(query_context, TriggerReason::Manual);
+        let executor_context = to_executor_context(flow_query_context, TriggerReason::Manual);
         let request = SubmitDdlTaskRequest::new(DdlTask::new_create_flow(task));
 
         self.procedure_executor
@@ -1072,17 +1077,13 @@ impl StatementExecutor {
             .context(error::ExecuteDdlSnafu)
     }
 
-    /// Validates a flow definition against its source tables.
-    ///
-    /// The batching scheduler is the only execution profile, so this no longer selects a mode.
-    /// It keeps the source-table checks that must happen before the DDL procedure runs
-    /// (missing source opt-in, instant-TTL rejection, `DISTINCT ON` rejection) and always
-    /// reports [`FlowType::Batching`].
-    async fn determine_flow_type(
+    /// Validates sources and returns the PromQL route to persist. Pending TQL flows
+    /// keep explicit overrides and an enabled frontend default, but cannot infer a route.
+    async fn validate_flow(
         &self,
         expr: &CreateFlowExpr,
         query_ctx: QueryContextRef,
-    ) -> Result<FlowType> {
+    ) -> Result<Option<bool>> {
         let mut has_missing_source_table = false;
         let mut has_instant_ttl_source_table = false;
 
@@ -1124,12 +1125,7 @@ impl StatementExecutor {
             has_missing_source_table,
             has_instant_ttl_source_table,
         )?;
-        let skip_planning = source_type.is_some() || expr.eval_interval.is_some();
         let binder = self.query_engine.engine_state().table_function_binder();
-        if skip_planning && binder.is_none() {
-            return Ok(FlowType::Batching);
-        }
-
         let engine = &self.query_engine;
         let stmts = ParserContext::create_with_dialect(
             &expr.sql,
@@ -1146,7 +1142,7 @@ impl StatementExecutor {
             }
         );
         let stmt = &stmts[0];
-        // Flownodes replan the SQL without frontend binders. Scheduled and deferred flows
+        // Flownodes replan the SQL without frontend binders. Scheduled and deferred SQL flows
         // skip logical planning, but must still reject these calls before DDL submission.
         if let (Some(binder), Statement::Query(query)) = (binder, stmt) {
             ensure!(
@@ -1156,26 +1152,54 @@ impl StatementExecutor {
                 }
             );
         }
-        if skip_planning {
-            return Ok(FlowType::Batching);
+        if is_tql(query_ctx.sql_dialect(), &expr.sql)
+            .map_err(BoxedError::new)
+            .context(ExternalSnafu)?
+        {
+            let options = query_ctx.effective_query_options().map_err(|err| {
+                InvalidSqlSnafu {
+                    err_msg: err.to_string(),
+                }
+                .build()
+            })?;
+            if let Some(value) = options.get(NATIVE_PROMQL_EXTENSION_KEY) {
+                return Ok(Some(value == "true"));
+            }
+            if engine.engine_state().experimental_native_promql() {
+                return Ok(Some(true));
+            }
+            // An unset option allows the planner to select Native from the statement's
+            // sources. A deferred flow cannot make that choice until those sources exist.
+            if source_type.is_some() {
+                return Ok(None);
+            }
+            // Route inference must not validate the definition ahead of IF NOT EXISTS.
+            // If there is no plan, leave the option unset and let the flownode report
+            // planning errors through the normal DDL path.
+            let plan = match stmt {
+                Statement::Tql(tql) => self.plan_tql(tql.clone(), &query_ctx).await,
+                _ => engine
+                    .planner()
+                    .plan_relation(&QueryStatement::Sql(stmt.clone()), query_ctx)
+                    .await
+                    .context(error::PlanStatementSnafu),
+            };
+            // A legacy plan today must not pin explicit `false`: after an upgrade the
+            // same sources may require automatic native selection.
+            return Ok(plan
+                .as_ref()
+                .is_ok_and(query::promql::planner::plan_is_native)
+                .then_some(true));
         }
-
-        let is_tql_query = is_tql(query_ctx.sql_dialect(), &expr.sql)
+        if source_type.is_some() || expr.eval_interval.is_some() {
+            return Ok(None);
+        }
+        let plan = engine
+            .planner()
+            .plan(&QueryStatement::Sql(stmt.clone()), query_ctx)
+            .await
             .map_err(BoxedError::new)
             .context(ExternalSnafu)?;
-        if is_tql_query {
-            return Ok(FlowType::Batching);
-        }
-
-        let plan = match stmt {
-            Statement::Tql(_) => return Ok(FlowType::Batching),
-            _ => engine
-                .planner()
-                .plan(&QueryStatement::Sql(stmt.clone()), query_ctx)
-                .await
-                .map_err(BoxedError::new)
-                .context(ExternalSnafu)?,
-        };
 
         /// Visitor that only detects `DISTINCT ON`, which has no batching implementation.
         struct FindDistinctOn {
@@ -1209,7 +1233,7 @@ impl StatementExecutor {
             }
         );
 
-        Ok(FlowType::Batching)
+        Ok(None)
     }
 
     #[tracing::instrument(skip_all)]
@@ -3499,6 +3523,7 @@ pub(crate) mod tests {
         MigrateRegionRequest, MigrateRegionResponse, ProcedureStateResponse,
     };
     use common_meta::test_util::MockDatanodeManager;
+    use query::options::QueryOptions;
     use session::context::QueryContext;
     use sql::dialect::GreptimeDbDialect;
     use sql::parser::{ParseOptions, ParserContext};
@@ -3595,6 +3620,16 @@ pub(crate) mod tests {
         Arc<CachedKvBackend>,
         Arc<RecordingProcedureExecutor>,
     ) {
+        database_ddl_fixture_with_options(QueryOptions::default()).await
+    }
+
+    async fn database_ddl_fixture_with_options(
+        options: QueryOptions,
+    ) -> (
+        StatementExecutor,
+        Arc<CachedKvBackend>,
+        Arc<RecordingProcedureExecutor>,
+    ) {
         let procedure = Arc::new(RecordingProcedureExecutor::default());
         let backend = procedure.backend.clone();
         let cached = Arc::new(CachedKvBackendBuilder::new(backend.clone()).build());
@@ -3625,16 +3660,9 @@ pub(crate) mod tests {
             registry.get().unwrap(),
             false,
         ));
-        let query_engine = query::QueryEngineFactory::new(
-            catalog.clone(),
-            None,
-            None,
-            None,
-            None,
-            false,
-            Default::default(),
-        )
-        .query_engine();
+        let query_engine =
+            query::QueryEngineFactory::new(catalog.clone(), None, None, None, None, false, options)
+                .query_engine();
         let executor = StatementExecutor::new(
             catalog,
             query_engine,
@@ -4329,6 +4357,147 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
             err.to_string().contains(INSTANT_TTL_FLOW_QUERY_ERROR),
             "unexpected error: {err}"
         );
+    }
+
+    fn flow_create_expr(sql: &str, flow_name: &str) -> CreateFlowExpr {
+        CreateFlowExpr {
+            catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+            flow_name: flow_name.to_string(),
+            source_table_names: vec![],
+            sink_table_name: Some(api::v1::TableName {
+                catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: format!("{flow_name}_sink"),
+            }),
+            or_replace: false,
+            create_if_not_exists: false,
+            expire_after: None,
+            eval_interval: Some(api::v1::EvalInterval { seconds: 300 }),
+            comment: String::new(),
+            sql: sql.to_string(),
+            flow_options: HashMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_flow_pins_native_promql_route_for_tql_only() {
+        for engine_default in [false, true] {
+            let (executor, _, procedure) = database_ddl_fixture_with_options(QueryOptions {
+                experimental_native_promql: engine_default,
+                ..Default::default()
+            })
+            .await;
+
+            for (session, request) in [
+                (None, None),
+                (Some(!engine_default), None),
+                (Some(engine_default), Some(!engine_default)),
+                (None, Some(false)),
+            ] {
+                let mut ctx = QueryContext::with_db_name(None);
+                if let Some(value) = session {
+                    ctx.configuration_parameter()
+                        .set_query_option(NATIVE_PROMQL_EXTENSION_KEY, &value.to_string())
+                        .unwrap();
+                }
+                if let Some(value) = request {
+                    ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, value.to_string());
+                }
+                let caller_ctx: QueryContextRef = Arc::new(ctx);
+                let caller_extensions = caller_ctx.extensions();
+
+                executor
+                    .create_flow_procedure(
+                        flow_create_expr("TQL EVAL (0, 10, '1s') time()", "tql_flow"),
+                        None,
+                        true,
+                        caller_ctx.clone(),
+                    )
+                    .await
+                    .unwrap();
+
+                let expected = request
+                    .or(session)
+                    .or(engine_default.then_some(true))
+                    .map(|value| value.to_string());
+                let contexts = procedure.contexts.lock().unwrap();
+                let sent = contexts
+                    .last()
+                    .and_then(|ctx| ctx.query_context.as_ref())
+                    .unwrap();
+                assert_eq!(
+                    expected.as_deref(),
+                    sent.extensions
+                        .get(NATIVE_PROMQL_EXTENSION_KEY)
+                        .map(String::as_str),
+                    "engine default {engine_default}, session {session:?}, request {request:?}"
+                );
+                assert_eq!(
+                    caller_extensions,
+                    caller_ctx.extensions(),
+                    "the caller's context stays untouched"
+                );
+            }
+
+            // Missing sources cannot be planned yet. Do not turn automatic selection into
+            // explicit Legacy, but keep an enabled frontend default.
+            let mut pending =
+                flow_create_expr("TQL EVAL (0, 10, '1s') missing_metric", "pending_flow");
+            pending.source_table_names.push(api::v1::TableName {
+                catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: "missing_metric".to_string(),
+            });
+            pending
+                .flow_options
+                .insert(DEFER_ON_MISSING_SOURCE_KEY.to_string(), "true".to_string());
+            executor
+                .create_flow_procedure(pending, None, true, QueryContext::arc())
+                .await
+                .unwrap();
+            assert_eq!(
+                procedure
+                    .contexts
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .query_context
+                    .as_ref()
+                    .unwrap()
+                    .extensions
+                    .get(NATIVE_PROMQL_EXTENSION_KEY)
+                    .map(String::as_str),
+                engine_default.then_some("true")
+            );
+
+            // A SQL flow does not depend on the PromQL route and forwards the caller's context.
+            let caller_ctx: QueryContextRef = Arc::new(QueryContext::with_db_name(None));
+            let caller_extensions = caller_ctx.extensions();
+            executor
+                .create_flow_procedure(
+                    flow_create_expr("SELECT 1", "sql_flow"),
+                    None,
+                    true,
+                    caller_ctx.clone(),
+                )
+                .await
+                .unwrap();
+            let contexts = procedure.contexts.lock().unwrap();
+            let sent = contexts
+                .last()
+                .and_then(|ctx| ctx.query_context.as_ref())
+                .unwrap();
+            assert_eq!(
+                caller_extensions, sent.extensions,
+                "a SQL flow forwards the caller's context unchanged"
+            );
+            assert_eq!(
+                caller_extensions,
+                caller_ctx.extensions(),
+                "the caller's context stays untouched"
+            );
+        }
     }
 
     #[test]

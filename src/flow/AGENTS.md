@@ -18,8 +18,8 @@ The legacy streaming executor (per-insert stateless DataFusion query) has been
 removed. There is no mode selection left: `FlowEngine` in
 `src/flow/src/engine.rs` is implemented by `FlownodeEngine`
 (`adapter/flownode_impl.rs`), which forwards everything to `BatchingEngine`.
-`StatementExecutor::determine_flow_type` in `src/operator/src/statement/ddl.rs`
-now only *validates* a flow definition and always reports batching.
+`StatementExecutor::validate_flow` in `src/operator/src/statement/ddl.rs`
+validates the definition and resolves the TQL route. New flows always use batching.
 
 Historical `flow_type: streaming` metadata stays readable and droppable, but it
 must never reach a runtime: `FlownodeEngine::create_flow` rejects it with a

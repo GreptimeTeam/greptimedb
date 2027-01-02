@@ -70,10 +70,11 @@ use crate::{DfContextProviderAdapter, QueryEngineContext};
 pub trait LogicalPlanner: Send + Sync {
     async fn plan(&self, stmt: &QueryStatement, query_ctx: QueryContextRef) -> Result<LogicalPlan>;
 
-    /// Plans a statement whose output columns are read by SQL rather than returned to a client, such
-    /// as a flow's sink rows. A PromQL statement may still run on the native route, but publishes the
-    /// existing planner's columns on either route, as a TQL CTE does. A selector that names no metric
-    /// has no existing columns and publishes the native route's own.
+    /// Plans a flow's statement: its output columns are written to the sink rather than returned to
+    /// a client. A PromQL statement may still run on the native route, but publishes the existing
+    /// planner's column names and order on either route, as a TQL CTE does - and, unlike a CTE,
+    /// publishes a count as the native `Float64` its `DOUBLE` sink column holds. A selector that
+    /// names no metric has no existing columns and publishes the native route's own.
     async fn plan_relation(
         &self,
         stmt: &QueryStatement,
@@ -161,22 +162,40 @@ fn publishes_series_frame(schema: &DFSchema) -> bool {
         .any(|key| key.starts_with("greptime.series."))
 }
 
-/// Whether `published` publishes `wanted`'s columns: the same names, in the same order, with the
-/// same types, nullability, per-column metadata and schema metadata.
-///
+/// SQL sees a CTE's exact schema. Flow sinks use the same column names and order, but
+/// discard schema-level metadata and store nullable labels and DOUBLE values.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelationReader {
+    Cte,
+    Flow,
+}
+
+fn publishes_flow_value(published: &DataType, wanted: &DataType, reader: RelationReader) -> bool {
+    reader == RelationReader::Flow
+        && published == &DataType::Float64
+        && matches!(
+            wanted,
+            DataType::Int32 | DataType::Int64 | DataType::Float64
+        )
+}
+
 /// Qualifiers are not compared: a CTE's plan is read through the alias the CTE registers, which
 /// names every column after the CTE on both routes.
-fn publishes_columns(published: &DFSchema, wanted: &DFSchema) -> bool {
+fn publishes_columns(published: &DFSchema, wanted: &DFSchema, reader: RelationReader) -> bool {
     published.fields().len() == wanted.fields().len()
-        && published.metadata() == wanted.metadata()
+        && (reader == RelationReader::Flow || published.metadata() == wanted.metadata())
         && published
             .iter()
             .zip(wanted.iter())
             .all(|((_, published), (_, wanted))| {
+                let nullable_label = reader == RelationReader::Flow
+                    && unwrap_dictionary(wanted.data_type()) == &DataType::Utf8;
+                let same_type = published.data_type() == wanted.data_type()
+                    && (nullable_label || published.is_nullable() == wanted.is_nullable());
                 published.name() == wanted.name()
-                    && published.data_type() == wanted.data_type()
-                    && published.is_nullable() == wanted.is_nullable()
                     && published.metadata() == wanted.metadata()
+                    && (same_type
+                        || publishes_flow_value(published.data_type(), wanted.data_type(), reader))
             })
 }
 
@@ -228,7 +247,11 @@ fn unwrap_dictionary(data_type: &DataType) -> &DataType {
 /// label of one plan is missing from the other, or the result does not publish exactly the existing
 /// columns - and the caller then refuses the statement rather than publish a column it cannot fill
 /// faithfully.
-fn publish_legacy_schema(native: LogicalPlan, legacy: &LogicalPlan) -> Option<LogicalPlan> {
+fn publish_legacy_schema(
+    native: LogicalPlan,
+    legacy: &LogicalPlan,
+    reader: RelationReader,
+) -> Option<LogicalPlan> {
     let native_schema = native.schema().clone();
     let legacy_schema = legacy.schema();
 
@@ -238,13 +261,13 @@ fn publish_legacy_schema(native: LogicalPlan, legacy: &LogicalPlan) -> Option<Lo
     if publishes_series_frame(native_schema.as_ref()) {
         return None;
     }
-    if publishes_columns(native_schema.as_ref(), legacy_schema.as_ref()) {
+    if publishes_columns(native_schema.as_ref(), legacy_schema.as_ref(), reader) {
         return Some(native);
     }
     // A statement that reads no data publishes two columns the routes mark and name differently;
     // that one shape is published here, and nothing wider.
     if let Some(published) = publish_empty_time_columns(&native, legacy) {
-        return publishes_columns(published.schema().as_ref(), legacy_schema.as_ref())
+        return publishes_columns(published.schema().as_ref(), legacy_schema.as_ref(), reader)
             .then_some(published);
     }
 
@@ -311,19 +334,22 @@ fn publish_legacy_schema(native: LogicalPlan, legacy: &LogicalPlan) -> Option<Lo
     let mut exprs = Vec::with_capacity(source.len());
     for ((_, legacy_field), native_index) in legacy_schema.iter().zip(source) {
         let (native_qualifier, native_field) = &native_fields[native_index?];
-        if unwrap_dictionary(native_field.data_type())
-            != unwrap_dictionary(legacy_field.data_type())
-        {
+        let same_value_type = unwrap_dictionary(native_field.data_type())
+            == unwrap_dictionary(legacy_field.data_type());
+        let flow_value =
+            publishes_flow_value(native_field.data_type(), legacy_field.data_type(), reader);
+        if !same_value_type && !flow_value {
             return None;
         }
         let column = DfExpr::Column(datafusion_common::Column::new(
             native_qualifier.clone(),
             native_field.name().clone(),
         ));
-        // A cast only adds or removes the dictionary encoding, so the values stay the same strings.
-        let value = if native_field.data_type() == legacy_field.data_type() {
+        let value = if native_field.data_type() == legacy_field.data_type() || flow_value {
             column
         } else {
+            // A cast only adds or removes the dictionary encoding, so the values stay the same
+            // strings.
             DfExpr::Cast(datafusion_expr::Cast::new(
                 Box::new(column),
                 legacy_field.data_type().clone(),
@@ -338,7 +364,7 @@ fn publish_legacy_schema(native: LogicalPlan, legacy: &LogicalPlan) -> Option<Lo
         .ok()?;
     // The published columns are the ones this set out to publish, or the native plan is not used at
     // all: what a CTE exposes may not change for a reason this did not predict.
-    publishes_columns(plan.schema().as_ref(), legacy_schema.as_ref()).then_some(plan)
+    publishes_columns(plan.schema().as_ref(), legacy_schema.as_ref(), reader).then_some(plan)
 }
 
 /// Whether `native` and `legacy` are the two columns a no-input `time()` answer publishes: a
@@ -425,6 +451,166 @@ fn publish_empty_time_columns(native: &LogicalPlan, legacy: &LogicalPlan) -> Opt
     ))
 }
 
+/// The output name of a fused segment. A frame has no name column, but its series can
+/// still carry different names into a later grouping.
+#[derive(PartialEq, Eq)]
+enum FlowName {
+    Absent,
+    Fixed(Arc<str>),
+    UnknownConstant,
+    Varying,
+}
+
+/// A final union matching without the name suppresses right rows with identical ordinary
+/// labels. A later grouping can remove those distinguishing labels, so in that case all
+/// operands must agree on one name (or all lack a name).
+fn flow_union_name(
+    node: &promql::native::plan::NativeNode,
+    classify: &impl Fn(&promql::native::plan::NativeNode) -> FlowName,
+    match_without_name: bool,
+) -> FlowName {
+    use promql::native::plan::{BoundVectorOp, NativeExpr, NativeType};
+    use promql::vector_match::{MatchingLabels, SetOp};
+    use promql_parser::label::METRIC_NAME;
+
+    // Ordering and selecting a subset preserve the input's label sets.
+    if let NativeExpr::ParameterizedTopK { input, .. }
+    | NativeExpr::Vector {
+        input,
+        op:
+            BoundVectorOp::Sort(_)
+            | BoundVectorOp::TopK { .. }
+            | BoundVectorOp::LimitK { .. }
+            | BoundVectorOp::LimitRatio { .. },
+    } = &node.expr
+    {
+        return flow_union_name(input, classify, match_without_name);
+    }
+    // A non-bool scalar comparison only filters the vector's samples.
+    if let NativeExpr::Binary {
+        left,
+        right,
+        matching,
+    } = &node.expr
+        && matching.op.is_comparison()
+        && !matching.return_bool
+    {
+        match (&left.output, &right.output) {
+            (NativeType::Scalar(_), NativeType::Samples(_)) => {
+                return flow_union_name(right, classify, match_without_name);
+            }
+            (NativeType::Samples(_), NativeType::Scalar(_)) => {
+                return flow_union_name(left, classify, match_without_name);
+            }
+            _ => {}
+        }
+    }
+    let NativeExpr::Set { left, right, op } = &node.expr else {
+        return classify(node);
+    };
+    if op.op != SetOp::Or {
+        return classify(node);
+    }
+    let left = flow_union_name(left, classify, match_without_name);
+    let right = flow_union_name(right, classify, match_without_name);
+    if left == right && matches!(left, FlowName::Absent | FlowName::Fixed(_)) {
+        return left;
+    }
+    if match_without_name
+        && !matches!(&op.labels, MatchingLabels::On(names) if names.iter().any(|name| name.as_ref() == METRIC_NAME))
+        && left != FlowName::Varying
+        && right != FlowName::Varying
+    {
+        return FlowName::UnknownConstant;
+    }
+    FlowName::Varying
+}
+
+fn flow_name(plan: &LogicalPlan, binding: Option<&Arc<str>>) -> FlowName {
+    use promql::extension_plan::{FusedOutputFormat, FusedSeries, RawSeriesSource};
+    use promql::native::plan::{
+        BoundVectorOp, NativeExpr, NativeNode, fused_output_tags, single_metric_name,
+    };
+    use promql_parser::label::METRIC_NAME;
+
+    let extension = match plan {
+        LogicalPlan::TableScan(_) => {
+            return binding
+                .cloned()
+                .map_or(FlowName::UnknownConstant, FlowName::Fixed);
+        }
+        LogicalPlan::Extension(ext) => Some(ext.node.as_any()),
+        _ => None,
+    };
+    if let Some(source) = extension.and_then(|ext| ext.downcast_ref::<RawSeriesSource>()) {
+        return FlowName::Fixed(Arc::from(source.metric_name()));
+    }
+    let Some(fused) = extension.and_then(|ext| ext.downcast_ref::<FusedSeries>()) else {
+        return match plan.inputs().as_slice() {
+            [input] => flow_name(input, binding),
+            _ => FlowName::Varying,
+        };
+    };
+    let sources = fused
+        .children()
+        .iter()
+        .map(|child| flow_name(child, fused.binding().metric_name.as_ref()))
+        .collect::<Vec<_>>();
+    let metrics = sources
+        .iter()
+        .map(|name| match name {
+            FlowName::Fixed(metric) => Some(metric.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let tags = |include: fn(&FlowName) -> bool| {
+        sources
+            .iter()
+            .map(|name| {
+                if include(name) {
+                    vec![METRIC_NAME.to_string()]
+                } else {
+                    vec![]
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let named = tags(|name| *name != FlowName::Absent);
+    let varying = tags(|name| *name == FlowName::Varying);
+    let carries_name = |node: &NativeNode, tags: &[Vec<String>]| {
+        fused_output_tags(node, tags).is_none_or(|tags| tags.iter().any(|tag| tag == METRIC_NAME))
+    };
+    let classify = |node: &NativeNode| {
+        if let Some(metric) = single_metric_name(node, &metrics) {
+            FlowName::Fixed(metric)
+        } else if !carries_name(node, &named) {
+            FlowName::Absent
+        } else if !carries_name(node, &varying) {
+            FlowName::UnknownConstant
+        } else {
+            FlowName::Varying
+        }
+    };
+    let root = fused.tree().root();
+    let name = classify(root);
+    if name != FlowName::Varying {
+        return name;
+    }
+    // `or` always declares a name, even for two unnamed results or two selectors of one
+    // metric. Check the operands recursively, not the scans: `m or sum(m)` mixes named and
+    // unnamed rows, and `(m or n) or o` nests one union in another.
+    let plain = fused.format() == FusedOutputFormat::PlainRows;
+    match &root.expr {
+        NativeExpr::Aggregate { input, .. } => flow_union_name(input, &classify, false),
+        // Writing sample values into `__name__` can create many names even from one metric.
+        NativeExpr::Vector {
+            input,
+            op: BoundVectorOp::CountValues { label, .. },
+        } if label.as_ref() != METRIC_NAME => flow_union_name(input, &classify, false),
+        _ => flow_union_name(root, &classify, plain),
+    }
+}
+
 pub struct DfLogicalPlanner {
     engine_state: Arc<QueryEngineState>,
     session_state: SessionState,
@@ -490,7 +676,9 @@ impl DfLogicalPlanner {
         if matches!(explain.statement.as_ref(), Statement::Explain(_)) {
             return plan_err!("Nested EXPLAINs are not supported").context(PlanSqlSnafu);
         }
-        let plan = self.plan_sql(&explain.statement, query_ctx.clone()).await?;
+        let plan = self
+            .plan_sql(&explain.statement, query_ctx.clone(), RelationReader::Cte)
+            .await?;
         if matches!(plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_)) {
             return plan_err!("Nested EXPLAINs are not supported").context(PlanSqlSnafu);
         }
@@ -551,9 +739,15 @@ impl DfLogicalPlanner {
         }
     }
 
+    /// Hybrid TQL CTEs inherit the enclosing statement's publication rules.
     #[tracing::instrument(skip_all)]
     #[async_recursion::async_recursion]
-    async fn plan_sql(&self, stmt: &Statement, query_ctx: QueryContextRef) -> Result<LogicalPlan> {
+    async fn plan_sql(
+        &self,
+        stmt: &Statement,
+        query_ctx: QueryContextRef,
+        reader: RelationReader,
+    ) -> Result<LogicalPlan> {
         let mut planner_context = PlannerContext::new();
         let mut stmt = Cow::Borrowed(stmt);
         let mut is_tql_cte = false;
@@ -570,8 +764,13 @@ impl DfLogicalPlanner {
                 Statement::Query(query) => query.as_ref().clone(),
                 _ => unreachable!("has_hybrid_ctes should only return true for Query statements"),
             };
-            self.plan_query_with_hybrid_ctes(&query, query_ctx.clone(), &mut planner_context)
-                .await?;
+            self.plan_query_with_hybrid_ctes(
+                &query,
+                query_ctx.clone(),
+                &mut planner_context,
+                reader,
+            )
+            .await?;
 
             // remove the processed TQL CTEs from the query
             query.hybrid_cte = None;
@@ -784,12 +983,14 @@ impl DfLogicalPlanner {
         }
     }
 
-    /// Plan a query with hybrid CTEs using DataFusion's native PlannerContext
+    /// Plan a query with hybrid CTEs using DataFusion's native PlannerContext, each TQL CTE
+    /// published for `reader`.
     async fn plan_query_with_hybrid_ctes(
         &self,
         query: &Query,
         query_ctx: QueryContextRef,
         planner_context: &mut PlannerContext,
+        reader: RelationReader,
     ) -> Result<()> {
         let hybrid_cte = query.hybrid_cte.as_ref().unwrap();
         let ident_normalizer = IdentNormalizer::new(
@@ -804,7 +1005,9 @@ impl DfLogicalPlanner {
             match &cte.content {
                 CteContent::Tql(tql) => {
                     // Plan TQL and register in PlannerContext
-                    let mut logical_plan = self.tql_to_logical_plan(tql, query_ctx.clone()).await?;
+                    let mut logical_plan = self
+                        .tql_to_logical_plan(tql, query_ctx.clone(), reader)
+                        .await?;
                     if !cte.columns.is_empty() {
                         let schema = logical_plan.schema();
                         let schema_fields = schema.fields().to_vec();
@@ -867,10 +1070,15 @@ impl DfLogicalPlanner {
     }
 
     /// Plans a PromQL statement whose output is read by SQL: a hybrid CTE or a flow's sink rows.
+    ///
+    /// A flow's sink is a table, so the columns it publishes are also its rows' identity: a
+    /// statement whose answer tells rows apart by the metric name is refused there, since the sink
+    /// stores no such column; see [`flow_name`].
     async fn plan_pql_relation(
         &self,
         eval: &EvalStmt,
         query_ctx: QueryContextRef,
+        reader: RelationReader,
     ) -> Result<LogicalPlan> {
         let plan = self.plan_pql(eval, query_ctx.clone(), true).await?;
         if !contains_native_fused(&plan) {
@@ -884,9 +1092,14 @@ impl DfLogicalPlanner {
         if discovers_any_metric(&eval.expr) && !publishes_series_frame(plan.schema()) {
             return Ok(plan);
         }
-        // The relation's columns are SQL-visible, and this route names and orders its output its own
-        // way, so its own schema cannot stand in for the existing planner's: plan the statement for
-        // that schema and publish it over the native answer. A statement whose columns that
+        // A TQL alias can already have projected away the name column. Check the underlying
+        // series before publishing either the native or the existing planner's columns.
+        if reader == RelationReader::Flow && flow_name(&plan, None) == FlowName::Varying {
+            return crate::error::FlowMetricNameRequiredSnafu.fail();
+        }
+        // The relation's columns are read elsewhere, and this route names and orders its output its
+        // own way, so its own schema cannot stand in for the existing planner's: plan the statement
+        // for that schema and publish it over the native answer. A statement whose columns that
         // projection cannot fill faithfully is refused: publishing the existing plan instead would
         // answer a statement this route was asked to plan.
         let existing = self.plan_pql(eval, query_ctx, false).await?;
@@ -902,15 +1115,16 @@ impl DfLogicalPlanner {
             .iter()
             .map(|field| field.name().clone())
             .collect();
-        publish_legacy_schema(plan, &existing)
+        publish_legacy_schema(plan, &existing, reader)
             .ok_or_else(|| NativeColumnsNotPublishableSnafu { native, expected }.build())
     }
 
-    /// Convert TQL to LogicalPlan directly
+    /// Convert TQL to LogicalPlan directly, publishing the columns `reader` reads.
     async fn tql_to_logical_plan(
         &self,
         tql: &Tql,
         query_ctx: QueryContextRef,
+        reader: RelationReader,
     ) -> Result<LogicalPlan> {
         match tql {
             Tql::Eval(eval) => {
@@ -938,7 +1152,7 @@ impl DfLogicalPlanner {
                 let QueryStatement::Promql(eval, _alias) = &stmt else {
                     unreachable!("a TQL eval parses to a PromQL statement");
                 };
-                self.plan_pql_relation(eval, query_ctx).await
+                self.plan_pql_relation(eval, query_ctx, reader).await
             }
             Tql::Explain(_) => UnimplementedSnafu {
                 operation: "TQL EXPLAIN in CTEs",
@@ -1215,7 +1429,7 @@ impl LogicalPlanner for DfLogicalPlanner {
     #[tracing::instrument(skip_all)]
     async fn plan(&self, stmt: &QueryStatement, query_ctx: QueryContextRef) -> Result<LogicalPlan> {
         match stmt {
-            QueryStatement::Sql(stmt) => self.plan_sql(stmt, query_ctx).await,
+            QueryStatement::Sql(stmt) => self.plan_sql(stmt, query_ctx, RelationReader::Cte).await,
             // The statement's own plan is what a region receives, so the native route is offered.
             QueryStatement::Promql(stmt, _alias) => self.plan_pql(stmt, query_ctx, true).await,
         }
@@ -1227,8 +1441,11 @@ impl LogicalPlanner for DfLogicalPlanner {
         query_ctx: QueryContextRef,
     ) -> Result<LogicalPlan> {
         match stmt {
-            QueryStatement::Sql(stmt) => self.plan_sql(stmt, query_ctx).await,
-            QueryStatement::Promql(stmt, _alias) => self.plan_pql_relation(stmt, query_ctx).await,
+            QueryStatement::Sql(stmt) => self.plan_sql(stmt, query_ctx, RelationReader::Flow).await,
+            QueryStatement::Promql(stmt, _alias) => {
+                self.plan_pql_relation(stmt, query_ctx, RelationReader::Flow)
+                    .await
+            }
         }
     }
 
@@ -5353,6 +5570,23 @@ mod tests {
     /// [`plan_publishing`], declaring what a plan of either route declares: the time index marked as
     /// one, and the schema version GreptimeDB's schemas carry.
     fn plan_publishing_marked(columns: &[(&str, ScalarValue)], time_index: &str) -> LogicalPlan {
+        plan_publishing_with_metadata(
+            columns,
+            time_index,
+            std::collections::HashMap::from([(
+                datatypes::schema::VERSION_KEY.to_string(),
+                datatypes::schema::Schema::INITIAL_VERSION.to_string(),
+            )]),
+        )
+    }
+
+    /// [`plan_publishing_marked`], declaring `metadata` as the schema metadata. The existing
+    /// planner's histogram fold rebuilds its schema with none.
+    fn plan_publishing_with_metadata(
+        columns: &[(&str, ScalarValue)],
+        time_index: &str,
+        metadata: std::collections::HashMap<String, String>,
+    ) -> LogicalPlan {
         let plan = plan_publishing(columns);
         let LogicalPlan::Projection(projection) = plan else {
             unreachable!("plan_publishing builds a projection")
@@ -5383,16 +5617,7 @@ mod tests {
                 (None, field)
             })
             .collect::<Vec<_>>();
-        let schema = Arc::new(
-            DFSchema::new_with_metadata(
-                fields,
-                std::collections::HashMap::from([(
-                    datatypes::schema::VERSION_KEY.to_string(),
-                    datatypes::schema::Schema::INITIAL_VERSION.to_string(),
-                )]),
-            )
-            .unwrap(),
-        );
+        let schema = Arc::new(DFSchema::new_with_metadata(fields, metadata).unwrap());
         LogicalPlan::Projection(
             datafusion_expr::Projection::try_new_with_schema(
                 projection.expr.clone(),
@@ -5462,7 +5687,7 @@ mod tests {
         let native = native_answer();
         let existing = existing_answer();
 
-        let published = publish_legacy_schema(native, &existing)
+        let published = publish_legacy_schema(native, &existing, RelationReader::Cte)
             .expect("every column has one answer in the other plan");
 
         assert_eq!(
@@ -5471,7 +5696,11 @@ mod tests {
             "the CTE publishes the existing planner's column order and names"
         );
         assert!(
-            publishes_columns(published.schema().as_ref(), existing.schema().as_ref()),
+            publishes_columns(
+                published.schema().as_ref(),
+                existing.schema().as_ref(),
+                RelationReader::Cte,
+            ),
             "and every column it publishes: name, order, type, nullability and metadata: {}",
             published.schema()
         );
@@ -5514,11 +5743,15 @@ mod tests {
         );
         let existing = existing_answer();
 
-        let published = publish_legacy_schema(native, &existing)
+        let published = publish_legacy_schema(native, &existing, RelationReader::Cte)
             .expect("the name column does not compete with a label");
 
         assert!(
-            publishes_columns(published.schema().as_ref(), existing.schema().as_ref()),
+            publishes_columns(
+                published.schema().as_ref(),
+                existing.schema().as_ref(),
+                RelationReader::Cte,
+            ),
             "the CTE publishes exactly the existing planner's columns: {}",
             published.schema()
         );
@@ -5534,7 +5767,8 @@ mod tests {
     #[test]
     fn what_a_cte_publishes_survives_the_analyzer_rebuilding_the_projection() {
         let existing = existing_answer();
-        let published = publish_legacy_schema(native_answer(), &existing).unwrap();
+        let published =
+            publish_legacy_schema(native_answer(), &existing, RelationReader::Cte).unwrap();
 
         // The rebuild `DistPlannerAnalyzer` performs on every projection it visits.
         let rebuilt = published
@@ -5545,7 +5779,11 @@ mod tests {
             .unwrap();
 
         assert!(
-            publishes_columns(rebuilt.schema().as_ref(), existing.schema().as_ref()),
+            publishes_columns(
+                rebuilt.schema().as_ref(),
+                existing.schema().as_ref(),
+                RelationReader::Cte,
+            ),
             "the rebuilt projection publishes the same columns: {}",
             rebuilt.schema()
         );
@@ -5944,6 +6182,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn only_flow_ctes_accept_native_float_counts() {
+        let engine = create_promql_test_engine();
+        let planner = engine.planner();
+        let ctx = native_promql_query_ctx();
+        let stmt = QueryLanguageParser::parse_sql(
+            "WITH q AS (TQL EVAL (0, 10, '5s') count(some_metric)) SELECT * FROM q",
+            &ctx,
+        )
+        .unwrap();
+        let existing = planner.plan(&stmt, QueryContext::arc()).await.unwrap();
+        let flow = planner.plan_relation(&stmt, ctx.clone()).await.unwrap();
+        assert!(contains_native_fused(&flow));
+        assert_eq!(column_names(&existing), column_names(&flow));
+        assert!(
+            flow.schema()
+                .fields()
+                .iter()
+                .any(|f| f.data_type() == &DataType::Float64)
+        );
+
+        // Ordinary SQL must not silently substitute a floating-point column for an integer.
+        let err = planner.plan(&stmt, ctx).await.unwrap_err();
+        assert!(err.to_string().contains("cannot be published"), "{err}");
+    }
+
     /// A statement whose columns do not pair publishes no plan.
     ///
     /// Publishing a column this cannot fill would change what the CTE means, so such a shape maps
@@ -5960,7 +6224,9 @@ mod tests {
             ],
             "ts",
         );
-        assert!(publish_legacy_schema(native_answer(), &two_values).is_none());
+        for reader in [RelationReader::Cte, RelationReader::Flow] {
+            assert!(publish_legacy_schema(native_answer(), &two_values, reader).is_none());
+        }
 
         // A label the native answer keeps and the existing answer does not publish has nothing to
         // be published under.
@@ -5973,18 +6239,134 @@ mod tests {
             ],
             "ts",
         );
-        assert!(publish_legacy_schema(extra_label, &existing_answer()).is_none());
+        for reader in [RelationReader::Cte, RelationReader::Flow] {
+            assert!(
+                publish_legacy_schema(extra_label.clone(), &existing_answer(), reader).is_none()
+            );
+        }
+    }
 
-        // A value the existing planner publishes as an integer is not the native float column.
-        let integer_value = plan_publishing_marked(
+    #[test]
+    fn a_flow_accepts_integer_counts_and_calendar_values_as_doubles() {
+        for value in [ScalarValue::Int64(Some(2)), ScalarValue::Int32(Some(2))] {
+            let existing = plan_publishing_marked(
+                &[
+                    ("host", dictionary_label("a")),
+                    ("ts", time_value()),
+                    ("val", value),
+                ],
+                "ts",
+            );
+            assert!(
+                publish_legacy_schema(native_answer(), &existing, RelationReader::Cte).is_none()
+            );
+            assert!(
+                publish_legacy_schema(native_answer(), &existing, RelationReader::Flow).is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn a_flow_accepts_nullable_native_labels_for_not_null_tags() {
+        let native = || {
+            plan_publishing_marked(
+                &[
+                    ("ts", time_value()),
+                    ("val", ScalarValue::Float64(Some(2.0))),
+                    ("host", ScalarValue::Utf8(None)),
+                ],
+                "ts",
+            )
+        };
+        let existing = existing_answer();
+        assert!(publish_legacy_schema(native(), &existing, RelationReader::Cte).is_none());
+        assert!(publish_legacy_schema(native(), &existing, RelationReader::Flow).is_some());
+    }
+
+    #[test]
+    fn a_flow_accepts_nullable_native_values_for_non_nullable_expressions() {
+        // Arithmetic over a count can produce a non-nullable Float64 on the existing route.
+        let answer = |value| {
+            plan_publishing_marked(
+                &[("ts", time_value()), ("val", ScalarValue::Float64(value))],
+                "ts",
+            )
+        };
+        let existing = answer(Some(2.0));
+        assert!(publish_legacy_schema(answer(None), &existing, RelationReader::Cte).is_none());
+        assert!(publish_legacy_schema(answer(None), &existing, RelationReader::Flow).is_some());
+    }
+
+    #[test]
+    fn a_flow_publishes_the_existing_planners_columns_and_the_natives_value() {
+        let native = plan_publishing_marked(
             &[
-                ("host", dictionary_label("a")),
                 ("ts", time_value()),
-                ("val", ScalarValue::Int64(Some(2))),
+                ("count(m.val)", ScalarValue::Float64(None)),
+                ("code", ScalarValue::Utf8(Some("500".to_string()))),
+                ("__name__", ScalarValue::Utf8(Some("m".to_string()))),
             ],
             "ts",
         );
-        assert!(publish_legacy_schema(native_answer(), &integer_value).is_none());
+        let existing = plan_publishing_marked(
+            &[
+                ("code", dictionary_label("500")),
+                ("ts", time_value()),
+                ("count(m.val)", ScalarValue::Int64(Some(2))),
+            ],
+            "ts",
+        );
+
+        assert!(
+            publish_legacy_schema(native.clone(), &existing, RelationReader::Cte).is_none(),
+            "a CTE reads the count's integer and the native float as different columns"
+        );
+        let published = publish_legacy_schema(native, &existing, RelationReader::Flow)
+            .expect("the sink's value column is DOUBLE on either route");
+        assert_eq!(
+            column_names(&published),
+            vec!["code", "ts", "count(m.val)"],
+            "the sink keeps the existing planner's column order and names"
+        );
+        assert_eq!(
+            published
+                .schema()
+                .field_with_name(None, "count(m.val)")
+                .unwrap()
+                .data_type(),
+            &DataType::Float64,
+            "the sink keeps the native value type: {}",
+            published.schema()
+        );
+        let LogicalPlan::Projection(projection) = &published else {
+            panic!("the native plan is wrapped in a projection: {published}");
+        };
+        assert!(
+            matches!(
+                &projection.expr[2],
+                DfExpr::Alias(alias) if matches!(alias.expr.as_ref(), DfExpr::Column(_))
+            ),
+            "the count is published as it is, not cast: {published}"
+        );
+    }
+
+    #[test]
+    fn a_flow_publishes_columns_across_a_schema_metadata_difference() {
+        let columns = [
+            ("ts", time_value()),
+            ("val", ScalarValue::Float64(Some(2.0))),
+        ];
+        let native = plan_publishing_marked(&columns, "ts");
+        let existing =
+            plan_publishing_with_metadata(&columns, "ts", std::collections::HashMap::new());
+
+        assert!(
+            publish_legacy_schema(native.clone(), &existing, RelationReader::Cte).is_none(),
+            "a CTE's schema metadata is the statement's"
+        );
+        let published = publish_legacy_schema(native, &existing, RelationReader::Flow)
+            .expect("the sink keeps no schema metadata");
+        assert_eq!(column_names(&published), vec!["ts", "val"]);
     }
 
     /// Labels are paired by name, so a series with several labels of the same type still pairs, and
@@ -6014,11 +6396,15 @@ mod tests {
             "ts",
         );
 
-        let published = publish_legacy_schema(native, &existing)
+        let published = publish_legacy_schema(native, &existing, RelationReader::Cte)
             .expect("each label has one native column of its name");
 
         assert!(
-            publishes_columns(published.schema().as_ref(), existing.schema().as_ref()),
+            publishes_columns(
+                published.schema().as_ref(),
+                existing.schema().as_ref(),
+                RelationReader::Cte,
+            ),
             "{}",
             published.schema()
         );
@@ -6058,10 +6444,12 @@ mod tests {
             ],
             "ts",
         );
-        let published = publish_legacy_schema(renamed_time, &existing).unwrap();
+        let published =
+            publish_legacy_schema(renamed_time, &existing, RelationReader::Cte).unwrap();
         assert!(publishes_columns(
             published.schema().as_ref(),
-            existing.schema().as_ref()
+            existing.schema().as_ref(),
+            RelationReader::Cte,
         ));
     }
 
@@ -6105,5 +6493,127 @@ mod tests {
                 plan.display_indent()
             );
         }
+    }
+
+    /// A flow's statement, as the operator hands it to [`LogicalPlanner::plan_relation`].
+    fn flow_statement(query: &str, query_ctx: &QueryContextRef) -> QueryStatement {
+        flow_statement_as(query, None, query_ctx)
+    }
+
+    fn flow_statement_as(
+        query: &str,
+        alias: Option<&str>,
+        query_ctx: &QueryContextRef,
+    ) -> QueryStatement {
+        let prom_query = PromQuery {
+            query: query.to_string(),
+            start: "0".to_string(),
+            end: "10".to_string(),
+            step: "5s".to_string(),
+            lookback: "300s".to_string(),
+            alias: alias.map(str::to_string),
+        };
+        QueryLanguageParser::parse_promql(&prom_query, query_ctx).unwrap()
+    }
+
+    #[tokio::test]
+    async fn flow_preserves_series_identity_when_dropping_metric_names() {
+        let engine = create_promql_test_engine();
+        let planner = engine.planner();
+        let ctx = native_promql_query_ctx();
+        // Classify the native output directly: a legacy projection can reject or rename
+        // this destination before the flow's identity check runs.
+        let stmt = flow_statement(
+            r#"count_values("__name__", some_metric{tag_0="a"} or some_metric{tag_0="b"})"#,
+            &ctx,
+        );
+        let plan = planner.plan(&stmt, ctx.clone()).await.unwrap();
+        assert!(contains_native_fused(&plan));
+        assert!(flow_name(&plan, None) == FlowName::Varying);
+
+        for query in [
+            "sum by (__name__) (some_metric or other_metric)",
+            "count by (__name__) (some_metric or other_metric)",
+            r#"count_values by (__name__) ("code", some_metric or other_metric)"#,
+            "sum by (__name__) (some_metric or sum(some_metric))",
+            "sum by (__name__) (some_metric or vector(0))",
+            "sum by (__name__) (some_metric or other_metric or some_metric)",
+            "sum by (__name__) (sum(some_metric) or other_metric or vector(0))",
+            "sort(sum by (__name__) (some_metric or other_metric))",
+            "some_metric or on(__name__) other_metric",
+            "(some_metric or other_metric) or on(__name__) some_metric",
+            "some_metric or (other_metric or on(__name__) some_metric)",
+            r#"label_replace(some_metric or other_metric, "tag_0", "same", "tag_0", ".*")"#,
+        ] {
+            let stmt = flow_statement(query, &ctx);
+            let err = planner.plan_relation(&stmt, ctx.clone()).await.unwrap_err();
+            let message = common_error::ext::ErrorExt::output_msg(&err);
+            assert!(
+                message.contains("Cannot drop `__name__`"),
+                "{query}: {message}"
+            );
+        }
+        for query in [
+            "sum by (__name__) (some_metric)",
+            r#"sum by (__name__) (some_metric{tag_0="a"} or some_metric{tag_0="b"})"#,
+            r#"sum by (__name__) (some_metric{tag_0="a"} or some_metric{tag_0="b"} or some_metric)"#,
+            r#"count_values by (__name__) ("code", some_metric or some_metric)"#,
+            "sum by (__name__) (rate(some_metric[1m]) or rate(other_metric[1m]))",
+            r#"some_metric or other_metric or some_metric{tag_0="a"}"#,
+            "sum by (tag_0) (some_metric) or sum by (tag_0) (other_metric) or sum by (tag_0) (some_metric)",
+            "sum(some_metric) or sum(other_metric) or vector(0)",
+            "sum by (__name__) (sum(some_metric) or sum(other_metric) or vector(0))",
+            "some_metric or other_metric",
+            "sum(sum by (__name__) (some_metric or other_metric))",
+            "sum by (tag_0) (some_metric or other_metric)",
+        ] {
+            let stmt = flow_statement(query, &ctx);
+            let plan = planner
+                .plan_relation(&stmt, ctx.clone())
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"));
+            assert!(contains_native_fused(&plan), "{query}: {plan}");
+        }
+
+        for query in [
+            "sum by (__name__) (some_metric or other_metric)",
+            "count by (__name__) (some_metric or other_metric)",
+            "sort(sum by (__name__) (some_metric or other_metric))",
+            "sort(some_metric or on(__name__) other_metric)",
+            "(some_metric or on(__name__) other_metric) > 0",
+            "0 < sum by (__name__) (some_metric or other_metric)",
+        ] {
+            let stmt = flow_statement_as(query, Some("n"), &ctx);
+            let err = planner.plan_relation(&stmt, ctx.clone()).await.unwrap_err();
+            let message = common_error::ext::ErrorExt::output_msg(&err);
+            assert!(
+                message.contains("Cannot drop `__name__`"),
+                "{query} AS n: {message}"
+            );
+        }
+        for query in [
+            "sum by (__name__) (some_metric)",
+            r#"sum by (__name__) (some_metric{tag_0="a"} or some_metric{tag_0="b"})"#,
+            "some_metric or other_metric",
+            "sort(some_metric or other_metric)",
+            "topk(5, some_metric or other_metric)",
+            "(some_metric or other_metric) > 0",
+            "0 < (some_metric or other_metric)",
+        ] {
+            let stmt = flow_statement_as(query, Some("n"), &ctx);
+            let plan = planner
+                .plan_relation(&stmt, ctx.clone())
+                .await
+                .unwrap_or_else(|err| panic!("{query} AS n: {err}"));
+            assert!(contains_native_fused(&plan), "{query} AS n: {plan}");
+        }
+        let stmt = QueryLanguageParser::parse_sql(
+            "WITH q AS (TQL EVAL (0, 10, '5s') sum by (__name__) (some_metric or other_metric)) SELECT * FROM q",
+            &ctx,
+        ).unwrap();
+        assert!(planner.plan_relation(&stmt, ctx.clone()).await.is_err());
+        assert!(contains_native_fused(
+            &planner.plan(&stmt, ctx).await.unwrap()
+        ));
     }
 }

@@ -1515,7 +1515,10 @@ fn single_source_metric(
 
 /// The one metric name every series `node` hands over carries, followed only through nodes that
 /// pass their input's label set on unchanged. `None` when this walk cannot say.
-fn single_metric_name(node: &NativeNode, source_metrics: &[Option<Arc<str>>]) -> Option<Arc<str>> {
+pub fn single_metric_name(
+    node: &NativeNode,
+    source_metrics: &[Option<Arc<str>>],
+) -> Option<Arc<str>> {
     match &node.expr {
         NativeExpr::Input(input) => source_metrics.get(input.source_index).cloned().flatten(),
         NativeExpr::Merge { input }
