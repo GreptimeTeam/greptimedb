@@ -12,17 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
+
+use axum::Json;
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use common_error::status_code::StatusCode;
 use common_query::Output;
 use mime_guess::mime;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{Value, json};
 
 use crate::http::header::{GREPTIME_DB_HEADER_EXECUTION_TIME, GREPTIME_DB_HEADER_FORMAT};
 use crate::http::result::error_result::ErrorResponse;
-use crate::http::{GreptimeQueryOutput, HttpResponse, ResponseFormat, handler};
+use crate::http::{GreptimeQueryOutput, HttpRecordsOutput, HttpResponse, ResponseFormat, handler};
 
 /// The json format here is different from the default json output of `GreptimedbV1` result.
 /// `JsonResponse` is intended to make it easier for user to consume data.
@@ -62,6 +65,63 @@ impl JsonResponse {
     }
 }
 
+#[derive(Serialize)]
+struct RecordsPayload {
+    data: JsonRows,
+    execution_time_ms: u64,
+}
+
+#[derive(Default)]
+struct JsonRows {
+    columns: BTreeMap<String, usize>,
+    rows: Vec<Vec<Value>>,
+}
+
+impl From<HttpRecordsOutput> for JsonRows {
+    fn from(records: HttpRecordsOutput) -> Self {
+        let mut rows = records.rows;
+        if rows.is_empty() {
+            return Self::default();
+        }
+
+        // Match serde_json::Map's key order and last-value-wins behavior once
+        // per schema. Release shadowed values before allocating the response.
+        let mut columns = BTreeMap::new();
+        for (index, column) in records.schema.column_schemas.into_iter().enumerate() {
+            if let Some(previous) = columns.insert(column.name, index) {
+                for row in &mut rows {
+                    row[previous] = Value::Null;
+                }
+            }
+        }
+        Self { columns, rows }
+    }
+}
+
+impl Serialize for JsonRows {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.rows.iter().map(|values| JsonRow {
+            columns: &self.columns,
+            values,
+        }))
+    }
+}
+
+struct JsonRow<'a> {
+    columns: &'a BTreeMap<String, usize>,
+    values: &'a [Value],
+}
+
+impl Serialize for JsonRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.columns
+                .iter()
+                .map(|(name, &i)| (name, &self.values[i])),
+        )
+    }
+}
+
 impl IntoResponse for JsonResponse {
     fn into_response(mut self) -> Response {
         debug_assert!(
@@ -72,39 +132,19 @@ impl IntoResponse for JsonResponse {
 
         let execution_time = self.execution_time_ms;
         let payload = match self.output.pop() {
-            None => String::default(),
+            None => String::default().into_response(),
             Some(GreptimeQueryOutput::AffectedRows(n)) => json!({
                 "data": [],
                 "affected_rows": n,
                 "execution_time_ms": execution_time,
             })
-            .to_string(),
-
-            Some(GreptimeQueryOutput::Records(records)) => {
-                // Borrow the schema field directly so the rows can be moved out.
-                let schema = &records.schema;
-
-                let data: Vec<Map<String, Value>> = records
-                    .rows
-                    .into_iter()
-                    .map(|mut row| {
-                        // Slicing keeps the out-of-bounds panic for short rows;
-                        // a plain zip would silently truncate them.
-                        schema
-                            .column_schemas
-                            .iter()
-                            .zip(row[..schema.column_schemas.len()].iter_mut())
-                            .map(|(col, value)| (col.name.clone(), value.take()))
-                            .collect::<Map<String, Value>>()
-                    })
-                    .collect();
-
-                let data = Value::Array(data.into_iter().map(Value::Object).collect());
-                let mut payload = Map::new();
-                payload.insert("data".to_string(), data);
-                payload.insert("execution_time_ms".to_string(), Value::from(execution_time));
-                Value::Object(payload).to_string()
-            }
+            .to_string()
+            .into_response(),
+            Some(GreptimeQueryOutput::Records(records)) => Json(RecordsPayload {
+                data: records.into(),
+                execution_time_ms: execution_time,
+            })
+            .into_response(),
         };
 
         (
@@ -133,6 +173,34 @@ mod tests {
     use axum::body::to_bytes;
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_records_response_column_order_and_width() {
+        for (rows, expected) in [
+            (json!([]), r#"{"data":[],"execution_time_ms":0}"#),
+            (
+                json!([[1, 2, 3, 4], [5, 6, null]]),
+                r#"{"data":[{"a":2,"z":3},{"a":6,"z":null}],"execution_time_ms":0}"#,
+            ),
+        ] {
+            let response: JsonResponse = serde_json::from_value(json!({
+                "output": [{"records": {
+                    "schema": {"column_schemas": [
+                        {"name": "z", "data_type": "Int64"},
+                        {"name": "a", "data_type": "Int64"},
+                        {"name": "z", "data_type": "Int64"}
+                    ]},
+                    "rows": rows
+                }}],
+                "execution_time_ms": 0
+            }))
+            .unwrap();
+            let body = to_bytes(response.into_response().into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), expected.as_bytes());
+        }
+    }
 
     #[tokio::test]
     async fn test_records_response_preserves_values_and_duplicate_columns() {
