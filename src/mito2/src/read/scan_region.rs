@@ -104,6 +104,9 @@ use crate::sst::index::fulltext_index::applier::FulltextIndexApplierRef;
 use crate::sst::index::fulltext_index::applier::builder::FulltextIndexApplierBuilder;
 use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
+use crate::sst::index::inverted_index::dynamic_applier::{
+    DynamicInvertedIndexApplier, DynamicInvertedIndexConfig,
+};
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
 use crate::sst::parquet::reader::{
@@ -803,9 +806,17 @@ impl ScanRegion {
             .with_read_policy(self.request.read_policy);
         let (non_field_filters, field_filters) =
             self.partition_by_field_filters(&self.request.filters);
+        let inverted_indexed_column_ids = self.version.metadata.inverted_indexed_column_ids(
+            self.version
+                .options
+                .index_options
+                .inverted_index
+                .ignore_column_ids
+                .iter(),
+        );
         let inverted_index_appliers = [
-            self.build_invereted_index_applier(&non_field_filters),
-            self.build_invereted_index_applier(&field_filters),
+            self.build_invereted_index_applier(&non_field_filters, &inverted_indexed_column_ids),
+            self.build_invereted_index_applier(&field_filters, &inverted_indexed_column_ids),
         ];
         let bloom_filter_appliers = [
             self.build_bloom_filter_applier(&non_field_filters),
@@ -815,6 +826,9 @@ impl ScanRegion {
             self.build_fulltext_index_applier(&non_field_filters),
             self.build_fulltext_index_applier(&field_filters),
         ];
+
+        let dynamic_indexed_column_ids =
+            (!self.ignore_inverted_index).then_some(inverted_indexed_column_ids);
 
         // Queries share the version's storage alias and window width; each file
         // adds its own path, size, owner and time bounds.
@@ -854,6 +868,7 @@ impl ScanRegion {
             .with_primary_key_mapper(self.version.ssts.primary_key_mapper())
             .with_cache(self.cache_strategy)
             .with_inverted_index_appliers(inverted_index_appliers)
+            .with_dynamic_indexed_column_ids(dynamic_indexed_column_ids)
             .with_bloom_filter_index_appliers(bloom_filter_appliers)
             .with_fulltext_index_appliers(fulltext_index_appliers)
             .with_max_concurrent_scan_files(self.max_concurrent_scan_files)
@@ -1211,7 +1226,11 @@ impl ScanRegion {
     }
 
     /// Use the latest schema to build the inverted index applier.
-    fn build_invereted_index_applier(&self, filters: &[Expr]) -> Option<InvertedIndexApplierRef> {
+    fn build_invereted_index_applier(
+        &self,
+        filters: &[Expr],
+        indexed_column_ids: &HashSet<ColumnId>,
+    ) -> Option<InvertedIndexApplierRef> {
         if self.ignore_inverted_index {
             return None;
         }
@@ -1226,14 +1245,7 @@ impl ScanRegion {
             self.access_layer.path_type(),
             self.access_layer.object_store().clone(),
             self.version.metadata.as_ref(),
-            self.version.metadata.inverted_indexed_column_ids(
-                self.version
-                    .options
-                    .index_options
-                    .inverted_index
-                    .ignore_column_ids
-                    .iter(),
-            ),
+            indexed_column_ids.clone(),
             self.access_layer.puffin_manager_factory().clone(),
         )
         .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
@@ -1496,6 +1508,8 @@ pub struct ScanInput {
     scan_memory_tracker: Option<QueryMemoryTracker>,
     /// Index appliers.
     inverted_index_appliers: [Option<InvertedIndexApplierRef>; 2],
+    /// Immutable eligibility/configuration; execution-specific state belongs to Pruner.
+    dynamic_indexed_column_ids: Option<HashSet<ColumnId>>,
     bloom_filter_index_appliers: [Option<BloomFilterIndexApplierRef>; 2],
     fulltext_index_appliers: [Option<FulltextIndexApplierRef>; 2],
     /// Start time of the query.
@@ -1625,6 +1639,7 @@ impl ScanInput {
             max_concurrent_scan_files: self.max_concurrent_scan_files,
             scan_memory_tracker: self.scan_memory_tracker.clone(),
             inverted_index_appliers: self.inverted_index_appliers.clone(),
+            dynamic_indexed_column_ids: self.dynamic_indexed_column_ids.clone(),
             bloom_filter_index_appliers: self.bloom_filter_index_appliers.clone(),
             fulltext_index_appliers: self.fulltext_index_appliers.clone(),
             query_start: self.query_start,
@@ -1680,6 +1695,7 @@ impl ScanInput {
                 max_concurrent_scan_files: DEFAULT_MAX_CONCURRENT_SCAN_FILES,
                 scan_memory_tracker: None,
                 inverted_index_appliers: [None, None],
+                dynamic_indexed_column_ids: None,
                 bloom_filter_index_appliers: [None, None],
                 fulltext_index_appliers: [None, None],
                 query_start: None,
@@ -1954,6 +1970,14 @@ impl ScanInputBuilder {
         self
     }
 
+    pub(crate) fn with_dynamic_indexed_column_ids(
+        mut self,
+        ids: Option<HashSet<ColumnId>>,
+    ) -> Self {
+        self.input.dynamic_indexed_column_ids = ids;
+        self
+    }
+
     /// Sets bloom filter appliers.
     #[must_use]
     pub(crate) fn with_bloom_filter_index_appliers(
@@ -2137,6 +2161,30 @@ impl ScanInput {
         ranges
     }
 
+    /// Create one lazy dynamic applier per execution; never store it in ScanInput.
+    pub(crate) fn new_dynamic_inverted_applier(&self) -> Option<Arc<DynamicInvertedIndexApplier>> {
+        let indexed_column_ids = self.dynamic_indexed_column_ids.as_ref()?;
+        if indexed_column_ids.is_empty() || self.compaction {
+            return None;
+        }
+        Some(Arc::new(DynamicInvertedIndexApplier::new(
+            DynamicInvertedIndexConfig {
+                table_dir: self.access_layer.table_dir().to_string(),
+                path_type: self.access_layer.path_type(),
+                store: self.access_layer.object_store().clone(),
+                puffin_manager_factory: self.access_layer.puffin_manager_factory().clone(),
+                file_cache: self.cache_strategy.write_cache().map(|w| w.file_cache()),
+                download_on_miss: self.cache_strategy.download_on_miss(),
+                inverted_index_cache: self.cache_strategy.inverted_index_cache().cloned(),
+                puffin_metadata_cache: self.cache_strategy.puffin_metadata_cache().cloned(),
+                metadata: self.mapper.metadata().clone(),
+                output_schema: self.mapper.output_schema().arrow_schema().clone(),
+                indexed_column_ids: indexed_column_ids.clone(),
+                predicate: self.predicate.predicate_all.clone(),
+            },
+        )))
+    }
+
     pub(crate) fn predicate_for_file(&self, file: &FileHandle) -> Option<Predicate> {
         if self.should_skip_region_partition(file) {
             self.predicate.predicate_without_region().cloned()
@@ -2274,7 +2322,7 @@ impl ScanInput {
             return Ok(FileRangeBuilder::default());
         }
 
-        self.prune_file_after_manifest_check(file, pre_filter_mode, predicate, reader_metrics)
+        self.prune_file_after_manifest_check(file, pre_filter_mode, predicate, None, reader_metrics)
             .await
     }
 
@@ -2290,6 +2338,7 @@ impl ScanInput {
         file: &FileHandle,
         pre_filter_mode: PreFilterMode,
         predicate: Option<Predicate>,
+        dynamic_inverted_index_applier: Option<Arc<DynamicInvertedIndexApplier>>,
         reader_metrics: &mut ReaderMetrics,
     ) -> Result<FileRangeBuilder> {
         let proven_rows = match &self.file_rows {
@@ -2316,6 +2365,7 @@ impl ScanInput {
         let reader = reader.remote_read(self.remote_read.clone());
         let reader = reader
             .inverted_index_appliers(self.inverted_index_appliers.clone())
+            .dynamic_inverted_index_applier(dynamic_inverted_index_applier)
             .bloom_filter_index_appliers(self.bloom_filter_index_appliers.clone())
             .fulltext_index_appliers(self.fulltext_index_appliers.clone());
         let reader = reader.batch_size(self.batch_size);

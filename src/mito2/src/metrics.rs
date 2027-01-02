@@ -47,6 +47,13 @@ pub(crate) const INDEX_DISCARD_MEMORY_BUDGET_EXCEEDED: &str = "memory_budget_exc
 
 // Write metrics.
 lazy_static! {
+    /// Decisions made by dynamic index filters.
+    pub static ref DYNAMIC_INDEX_FILTER_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_dynamic_index_filter_total",
+        "Dynamic filter decisions by index",
+        &["index", "decision"]
+    ).unwrap();
+
     /// Wall time per Narthex pair written by the bulk Remote Write frontend.
     pub static ref NARTHEX_PAIR_STAGE_SECONDS: HistogramVec = register_histogram_vec!(
         "greptime_mito_narthex_pair_stage_seconds",

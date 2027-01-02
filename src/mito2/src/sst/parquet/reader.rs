@@ -89,6 +89,7 @@ use crate::sst::index::fulltext_index::applier::{
 use crate::sst::index::inverted_index::applier::{
     InvertedIndexApplierRef, InvertedIndexApplyMetrics,
 };
+use crate::sst::index::inverted_index::dynamic_applier::DynamicInvertedIndexApplier;
 use crate::sst::parquet::file_range::{
     FileRangeContext, FileRangeContextRef, PartitionFilterContext, PreFilterMode, RangeBase,
 };
@@ -183,6 +184,8 @@ fn should_read_pk_as_binary_with_limit(
         .any(|rg| rg.column(pk_idx).uncompressed_size() as usize > dict_page_size_limit)
 }
 const INDEX_TYPE_INVERTED: &str = "inverted";
+/// Index type of the live-handle dynamic inverted index.
+const INDEX_TYPE_DYNAMIC_INVERTED: &str = "inverted-dynamic";
 const INDEX_TYPE_BLOOM: &str = "bloom filter";
 
 macro_rules! handle_index_error {
@@ -330,6 +333,8 @@ pub struct ParquetReaderBuilder {
     cache_strategy: CacheStrategy,
     /// Index appliers.
     inverted_index_appliers: [Option<InvertedIndexApplierRef>; 2],
+    /// Per-execution dynamic applier; separate from static result-cache plans.
+    dynamic_inverted_index_applier: Option<Arc<DynamicInvertedIndexApplier>>,
     bloom_filter_index_appliers: [Option<BloomFilterIndexApplierRef>; 2],
     fulltext_index_appliers: [Option<FulltextIndexApplierRef>; 2],
     /// Expected metadata of the region while reading the SST.
@@ -384,6 +389,7 @@ impl ParquetReaderBuilder {
             json2_rewrite_targets: Arc::default(),
             cache_strategy: CacheStrategy::Disabled,
             inverted_index_appliers: [None, None],
+            dynamic_inverted_index_applier: None,
             bloom_filter_index_appliers: [None, None],
             fulltext_index_appliers: [None, None],
             expected_metadata: None,
@@ -480,6 +486,16 @@ impl ParquetReaderBuilder {
         index_appliers: [Option<InvertedIndexApplierRef>; 2],
     ) -> Self {
         self.inverted_index_appliers = index_appliers;
+        self
+    }
+
+    /// Attaches the live-handle dynamic inverted index applier.
+    #[must_use]
+    pub(crate) fn dynamic_inverted_index_applier(
+        mut self,
+        applier: Option<Arc<DynamicInvertedIndexApplier>>,
+    ) -> Self {
+        self.dynamic_inverted_index_applier = applier;
         self
     }
 
@@ -1307,6 +1323,18 @@ impl ParquetReaderBuilder {
             return output;
         }
 
+        self.prune_row_groups_by_dynamic_inverted_index(
+            read_format,
+            row_group_size,
+            parquet_meta,
+            &mut output,
+            metrics,
+        )
+        .await;
+        if output.is_empty() {
+            return output;
+        }
+
         if let Some(rows) = self.exact_rows() {
             let proven = exact_row_selection(rows, parquet_meta);
             apply_selection_and_update_metrics(&mut output, &proven, metrics, INDEX_TYPE_FULLTEXT);
@@ -1438,6 +1466,72 @@ impl ParquetReaderBuilder {
             pruned = true;
         }
         pruned
+    }
+
+    /// Prunes rows by the live-handle dynamic inverted index.
+    ///
+    /// The dynamic selection is intersected with the rows the static selection kept: the
+    /// dynamic path can only drop further rows, never re-add rows another index removed.
+    /// Its plan is never read from, or written to, the shared index result cache, because
+    /// the predicate changes while the scan runs.
+    async fn prune_row_groups_by_dynamic_inverted_index(
+        &self,
+        read_format: &FlatReadFormat,
+        row_group_size: usize,
+        parquet_meta: &ParquetMetaData,
+        output: &mut RowGroupSelection,
+        metrics: &mut ReaderFilterMetrics,
+    ) {
+        let Some(index_applier) = &self.dynamic_inverted_index_applier else {
+            return;
+        };
+        // Segment offsets are mapped using the first row group's size.
+        if !self.file_handle.meta_ref().inverted_index_available()
+            || !has_uniform_row_groups(parquet_meta)
+        {
+            return;
+        }
+
+        let num_row_groups = parquet_meta.num_row_groups();
+        let total_row_count = parquet_meta.file_metadata().num_rows() as usize;
+        let file_size_hint = self.file_handle.meta_ref().index_file_size();
+        // Any failure inside the applier keeps every row, so a `None` here means the
+        // static selection stands.
+        let Some(apply_output) = index_applier
+            .apply(
+                read_format,
+                parquet_meta,
+                self.file_handle.index_id(),
+                Some(file_size_hint),
+                metrics.dynamic_inverted_index_apply_metrics.as_mut(),
+            )
+            .await
+        else {
+            return;
+        };
+
+        let index_row_count = apply_output.total_row_count;
+        let Some(selection) = RowGroupSelection::from_inverted_index_apply_output(
+            row_group_size,
+            num_row_groups,
+            total_row_count,
+            apply_output,
+        ) else {
+            warn!(
+                "Ignore dynamic inverted index with mismatched row count, file_id: {:?}, index_row_count: {}, parquet_row_count: {}",
+                self.file_handle.file_id(),
+                index_row_count,
+                total_row_count,
+            );
+            return;
+        };
+
+        apply_selection_and_update_metrics(
+            output,
+            &selection,
+            metrics,
+            INDEX_TYPE_DYNAMIC_INVERTED,
+        );
     }
 
     async fn prune_row_groups_by_bloom_filter(
@@ -1846,6 +1940,10 @@ pub(crate) struct ReaderFilterMetrics {
     pub(crate) rows_fulltext_filtered: usize,
     /// Number of rows in row group filtered by inverted index.
     pub(crate) rows_inverted_filtered: usize,
+    /// Number of row groups filtered by the dynamic inverted index.
+    pub(crate) rg_dynamic_inverted_filtered: usize,
+    /// Number of rows filtered by the dynamic inverted index.
+    pub(crate) rows_dynamic_inverted_filtered: usize,
     /// Number of rows in row group filtered by bloom filter index.
     pub(crate) rows_bloom_filtered: usize,
     /// Number of rows filtered by precise filter.
@@ -1870,6 +1968,8 @@ pub(crate) struct ReaderFilterMetrics {
 
     /// Optional metrics for inverted index applier.
     pub(crate) inverted_index_apply_metrics: Option<InvertedIndexApplyMetrics>,
+    /// Optional metrics for the dynamic inverted index applier.
+    pub(crate) dynamic_inverted_index_apply_metrics: Option<InvertedIndexApplyMetrics>,
     /// Optional metrics for bloom filter index applier.
     pub(crate) bloom_filter_apply_metrics: Option<BloomFilterIndexApplyMetrics>,
     /// Optional metrics for fulltext index applier.
@@ -1939,6 +2039,8 @@ impl ReaderFilterMetrics {
         self.rows_total += other.rows_total;
         self.rows_fulltext_filtered += other.rows_fulltext_filtered;
         self.rows_inverted_filtered += other.rows_inverted_filtered;
+        self.rg_dynamic_inverted_filtered += other.rg_dynamic_inverted_filtered;
+        self.rows_dynamic_inverted_filtered += other.rows_dynamic_inverted_filtered;
         self.rows_bloom_filtered += other.rows_bloom_filtered;
         self.rows_precise_filtered += other.rows_precise_filtered;
 
@@ -1963,6 +2065,11 @@ impl ReaderFilterMetrics {
                 .get_or_insert_with(Default::default)
                 .merge_from(other_metrics);
         }
+        if let Some(other_metrics) = &other.dynamic_inverted_index_apply_metrics {
+            self.dynamic_inverted_index_apply_metrics
+                .get_or_insert_with(Default::default)
+                .merge_from(other_metrics);
+        }
         if let Some(other_metrics) = &other.bloom_filter_apply_metrics {
             self.bloom_filter_apply_metrics
                 .get_or_insert_with(Default::default)
@@ -1984,6 +2091,10 @@ impl ReaderFilterMetrics {
             INDEX_TYPE_INVERTED => {
                 self.rg_inverted_filtered += row_group_count;
                 self.rows_inverted_filtered += row_count;
+            }
+            INDEX_TYPE_DYNAMIC_INVERTED => {
+                self.rg_dynamic_inverted_filtered += row_group_count;
+                self.rows_dynamic_inverted_filtered += row_count;
             }
             INDEX_TYPE_BLOOM => {
                 self.rg_bloom_filtered += row_group_count;

@@ -33,6 +33,7 @@ use crate::read::range::{FileRangeBuilder, RowGroupIndex};
 use crate::read::read_ahead::{MAX_ROW_GROUPS, ReadAhead};
 use crate::read::scan_region::StreamContext;
 use crate::read::scan_util::{FileScanMetrics, PartitionMetrics, new_filter_metrics};
+use crate::sst::index::inverted_index::dynamic_applier::DynamicInvertedIndexApplier;
 use crate::sst::parquet::file_range::{FileRange, PreFilterMode};
 use crate::sst::parquet::reader::ReaderMetrics;
 
@@ -337,6 +338,8 @@ struct PrunerInner {
     file_entries: Vec<Mutex<FileBuilderEntry>>,
     /// StreamContext containing all context needed for pruning.
     stream_ctx: Arc<StreamContext>,
+    /// This execution owns its dynamic translation state.
+    dynamic_inverted_index_applier: Option<Arc<DynamicInvertedIndexApplier>>,
     /// Positive manifest-prune cache shared across all scan partitions.
     ///
     /// SAFETY: cached positives are valid because dynamic filters only tighten;
@@ -459,7 +462,9 @@ impl Pruner {
             receivers.push(rx);
         }
 
+        let dynamic_inverted_index_applier = stream_ctx.input.new_dynamic_inverted_applier();
         let inner = Arc::new(PrunerInner {
+            dynamic_inverted_index_applier,
             num_workers,
             file_entries,
             stream_ctx,
@@ -686,7 +691,13 @@ impl Pruner {
             .inner
             .stream_ctx
             .input
-            .prune_file_after_manifest_check(file, pre_filter_mode, predicate, reader_metrics)
+            .prune_file_after_manifest_check(
+                file,
+                pre_filter_mode,
+                predicate,
+                self.inner.dynamic_inverted_index_applier.clone(),
+                reader_metrics,
+            )
             .await?;
 
         let arc_builder = Arc::new(builder);
@@ -770,7 +781,13 @@ impl Pruner {
                 inner
                     .stream_ctx
                     .input
-                    .prune_file_after_manifest_check(file, pre_filter_mode, predicate, &mut metrics)
+                    .prune_file_after_manifest_check(
+                        file,
+                        pre_filter_mode,
+                        predicate,
+                        inner.dynamic_inverted_index_applier.clone(),
+                        &mut metrics,
+                    )
                     .await
             };
 

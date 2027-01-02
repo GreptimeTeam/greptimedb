@@ -244,7 +244,43 @@ impl InvertedIndexApplier {
         file_id: RegionIndexId,
         file_size_hint: Option<u64>,
         index_applier: &PredicatesIndexApplier,
+        metrics: Option<&mut InvertedIndexApplyMetrics>,
+    ) -> Result<ApplyOutput> {
+        self.apply_with_label(
+            file_id,
+            file_size_hint,
+            index_applier,
+            metrics,
+            TYPE_INVERTED_INDEX,
+        )
+        .await
+    }
+
+    /// Applies a separate dynamic plan without recording static-index timing.
+    pub(crate) async fn apply_dynamic(
+        &self,
+        file_id: RegionIndexId,
+        file_size_hint: Option<u64>,
+        index_applier: &PredicatesIndexApplier,
+        metrics: Option<&mut InvertedIndexApplyMetrics>,
+    ) -> Result<ApplyOutput> {
+        self.apply_with_label(
+            file_id,
+            file_size_hint,
+            index_applier,
+            metrics,
+            "inverted-dynamic",
+        )
+        .await
+    }
+
+    async fn apply_with_label(
+        &self,
+        file_id: RegionIndexId,
+        file_size_hint: Option<u64>,
+        index_applier: &PredicatesIndexApplier,
         mut metrics: Option<&mut InvertedIndexApplyMetrics>,
+        metric_label: &str,
     ) -> Result<ApplyOutput> {
         let start = Instant::now();
 
@@ -302,7 +338,7 @@ impl InvertedIndexApplier {
         // Record elapsed time to histogram and collect metrics if requested
         let elapsed = start.elapsed();
         INDEX_APPLY_ELAPSED
-            .with_label_values(&[TYPE_INVERTED_INDEX])
+            .with_label_values(&[metric_label])
             .observe(elapsed.as_secs_f64());
 
         if let Some(metrics) = metrics {
@@ -390,12 +426,32 @@ impl InvertedIndexApplier {
     ///
     /// Returns `None` when no compatible predicate remains for this SST.
     pub fn plan_for_sst(&self, sst_metadata: &RegionMetadataRef) -> Result<Option<SstApplyPlan>> {
-        let mut compatible_predicates = BTreeMap::new();
         let mut has_type_mismatch = false;
+        for target in self.predicates.keys() {
+            let compatible = self
+                .expected_predicate_target_types
+                .get(target)
+                .is_some_and(|expected| {
+                    let actual = index_target_data_type(sst_metadata, target);
+                    match target {
+                        IndexTarget::ColumnId(_) => actual.as_ref().is_none_or(|ty| ty == expected),
+                        IndexTarget::JsonPath(_) => actual.as_ref() == Some(expected),
+                    }
+                });
+            if !compatible {
+                has_type_mismatch = true;
+                break;
+            }
+        }
+        // Common case, especially a large single-target dynamic membership: avoid
+        // cloning every encoded literal only to return the existing default plan.
+        if !has_type_mismatch {
+            return Ok((!self.predicates.is_empty()).then(|| self.default_plan.clone()));
+        }
 
+        let mut compatible_predicates = BTreeMap::new();
         for (target, predicates) in &self.predicates {
             let Some(expected) = self.expected_predicate_target_types.get(target) else {
-                has_type_mismatch = true;
                 continue;
             };
             let actual = index_target_data_type(sst_metadata, target);
@@ -406,7 +462,6 @@ impl InvertedIndexApplier {
                 IndexTarget::JsonPath(_) => actual.as_ref() == Some(expected),
             };
             if !compatible {
-                has_type_mismatch = true;
                 continue;
             }
 
@@ -415,10 +470,6 @@ impl InvertedIndexApplier {
 
         if compatible_predicates.is_empty() {
             return Ok(None);
-        }
-
-        if !has_type_mismatch {
-            return Ok(Some(self.default_plan.clone()));
         }
 
         let plan = Self::build_apply_plan(&compatible_predicates)?;
