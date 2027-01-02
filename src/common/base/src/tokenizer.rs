@@ -117,6 +117,62 @@ pub fn token_function(function: &str) -> Option<TokenFunction> {
         .cloned()
 }
 
+/// Whether a phrase matches within `slop`, the way a Lucene sloppy phrase
+/// query does: some assignment of the phrase's terms to distinct occurrences
+/// puts every term `i` at an ordinal `p_i` with
+/// `max(p_i - i) - min(p_i - i) <= slop`. A gap costs its length and
+/// swapping two adjacent terms costs 2.
+///
+/// `occurrences[t]` holds the ordinals of distinct term `t` in ascending
+/// order and `slots[i]` the distinct term of the phrase's `i`-th term. Each
+/// binary search takes one unit of `work_left`; returns `None` once it runs
+/// out.
+pub fn sloppy_phrase_matches(
+    occurrences: &[&[u32]],
+    slots: &[usize],
+    slop: u32,
+    work_left: &mut usize,
+) -> Option<bool> {
+    let Some(&first) = slots.first() else {
+        return Some(false);
+    };
+    let mut needed = vec![0; occurrences.len()];
+    for &slot in slots {
+        needed[slot] += 1;
+        if needed[slot] > occurrences[slot].len() {
+            return Some(false);
+        }
+    }
+    let slop = slop as i64;
+    // `left` is the smallest `p_i - i` of the window tried. Every term `i`
+    // must then sit in `[left + i, left + i + slop]`; the windows of a
+    // repeated term shift right with `i`, so taking the first free occurrence
+    // in each is an assignment if one exists.
+    let mut left = occurrences[first][0] as i64 - slop;
+    let mut next = vec![0; occurrences.len()];
+    'window: loop {
+        next.fill(0);
+        for (i, &slot) in slots.iter().enumerate() {
+            *work_left = work_left.checked_sub(1)?;
+            let ordinals = &occurrences[slot][next[slot]..];
+            let lower = left + i as i64;
+            let k = ordinals.partition_point(|&p| (p as i64) < lower);
+            let Some(&p) = ordinals.get(k) else {
+                return Some(false);
+            };
+            let start = p as i64 - i as i64;
+            if start > left + slop {
+                // Moving `left` right only moves each first free occurrence
+                // right, so no window before this one fits.
+                left = start - slop;
+                continue 'window;
+            }
+            next[slot] += k + 1;
+        }
+        return Some(true);
+    }
+}
+
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
     use std::borrow::Cow;
@@ -148,6 +204,28 @@ mod tests {
         fn tokens<'a>(&self, _: &'a str) -> Vec<Cow<'a, str>> {
             vec![Cow::Borrowed("empty")]
         }
+    }
+
+    #[test]
+    fn test_sloppy_phrase_matches_stops_when_work_runs_out() {
+        let a: Vec<u32> = (0..4096).collect();
+        let slots = vec![0; 4096];
+        let mut work_left = usize::MAX;
+        assert_eq!(
+            sloppy_phrase_matches(&[&a], &slots, 1, &mut work_left),
+            Some(true)
+        );
+        let mut work_left = 100;
+        assert_eq!(
+            sloppy_phrase_matches(&[&a], &slots, 1, &mut work_left),
+            None
+        );
+        // A term with too few occurrences decides the row without searching.
+        let mut work_left = 0;
+        assert_eq!(
+            sloppy_phrase_matches(&[&a[..1]], &[0, 0], 5, &mut work_left),
+            Some(false)
+        );
     }
 
     #[test]

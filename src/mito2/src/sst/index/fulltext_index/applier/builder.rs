@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 use common_base::term_token::{extract_like_probes, extract_regex_probes};
 use common_base::tokenizer::TokenMatch;
+use common_query::token_phrase::phrase_slop;
 use common_telemetry::warn;
 use datafusion_common::ScalarValue;
 use datafusion_expr::expr::{Like, ScalarFunction};
@@ -46,7 +47,8 @@ pub struct FulltextRequest {
     /// every leaf probe of it must be present. Groups are conjoined with each other
     /// and with `terms`/`likes`.
     pub or_groups: Vec<Vec<OrBranch>>,
-    /// Conjuncts `token_function(column, literal)`, or disjunctions of them,
+    /// Conjuncts `token_function(column, literal)`, or
+    /// `phrase_function(column, phrase, slop)`, or disjunctions of them,
     /// of registered token functions whose tokenizer indexes the column,
     /// decided from the column's postings of that tokenizer. Each inner `Vec`
     /// holds the calls of one disjunction.
@@ -58,6 +60,8 @@ pub struct FulltextRequest {
 pub struct TokenQuery {
     pub kind: TokenMatch,
     pub literal: String,
+    /// The slop of a phrase; 0 for a prefix.
+    pub slop: u32,
 }
 
 /// A term to be matched in fulltext index.
@@ -432,11 +436,24 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         metadata: &RegionMetadata,
         f: &ScalarFunction,
     ) -> Result<Option<(IndexTarget, TokenQuery)>> {
-        let [column, Expr::Literal(literal, _)] = f.args.as_slice() else {
-            return Ok(None);
+        let (column, literal, slop) = match f.args.as_slice() {
+            [column, Expr::Literal(literal, _)] => (column, literal, None),
+            [column, Expr::Literal(literal, _), Expr::Literal(slop, _)] => {
+                (column, literal, Some(slop))
+            }
+            _ => return Ok(None),
         };
         let Some(function) = common_base::tokenizer::token_function(f.name()) else {
             return Ok(None);
+        };
+        let slop = match slop {
+            None => 0,
+            // A NULL or invalid slop is left to the function.
+            Some(slop) if function.kind == TokenMatch::Phrase => match phrase_slop(slop) {
+                Ok(Some(slop)) => slop,
+                _ => return Ok(None),
+            },
+            Some(_) => return Ok(None),
         };
         let (ScalarValue::Utf8(Some(literal))
         | ScalarValue::LargeUtf8(Some(literal))
@@ -456,6 +473,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
                 TokenQuery {
                     kind: function.kind,
                     literal: literal.clone(),
+                    slop,
                 },
             )
         }))

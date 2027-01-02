@@ -20,6 +20,7 @@ use std::sync::OnceLock;
 use bytes::Bytes;
 use common_base::range_read::RangeReader;
 use common_base::term_token::{has_whole_edge_tokens, tokenize};
+use common_base::tokenizer::sloppy_phrase_matches;
 use fst::{IntoStreamer, Map, Streamer};
 use roaring::RoaringBitmap;
 use snafu::ResultExt;
@@ -168,6 +169,9 @@ struct Phrase<'p> {
     distinct: Vec<&'p str>,
     /// The index into `distinct` of each word.
     slots: Vec<usize>,
+    /// How many moves the words may be from consecutive ordinals; see
+    /// [`sloppy_phrase_matches`]. Only phrases of a tokenizer have one.
+    slop: u32,
 }
 
 enum Parsed<'p> {
@@ -226,6 +230,7 @@ impl<'p> Phrase<'p> {
             separators,
             distinct,
             slots,
+            slop: 0,
         }))
     }
 }
@@ -486,12 +491,13 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         Ok(Some(found))
     }
 
-    /// Returns the rows whose terms hold `tokens` at consecutive ordinals, for
-    /// a blob written with a registered tokenizer, which records positions and
-    /// no pairs. Returns `None` if a token is one that lookups skip, such as
+    /// Returns the rows whose terms hold `tokens` at consecutive ordinals, or
+    /// within `slop` moves of them (see [`sloppy_phrase_matches`]), for a blob
+    /// written with a registered tokenizer, which records positions and no
+    /// pairs. Returns `None` if a token is one that lookups skip, such as
     /// a term too long to index or one with NUL, so its rows may be missing. When checking the positions would take more than scanning
     /// the candidate rows, returns the rows that hold every token instead.
-    pub async fn token_phrase(&self, tokens: &[&str]) -> Result<Option<PhraseRows>> {
+    pub async fn token_phrase(&self, tokens: &[&str], slop: u32) -> Result<Option<PhraseRows>> {
         // `find` reads no term with NUL, which pair keys hold.
         if tokens
             .iter()
@@ -514,6 +520,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             separators: None,
             distinct,
             slots,
+            slop,
         };
         let (word_rows, with_all_words) = self.word_rows(&phrase).await?;
         if with_all_words.is_empty() {
@@ -669,12 +676,14 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                 separator_end,
                 &phrase.slots,
                 separators,
+                phrase.slop,
                 rows,
                 budget,
             );
         }
-        let (slots, separators, rows) = (
+        let (slots, slop, separators, rows) = (
             phrase.slots.clone(),
+            phrase.slop,
             separators.map(<[u32]>::to_vec),
             rows.clone(),
         );
@@ -685,6 +694,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                 separator_end,
                 &slots,
                 separators.as_deref(),
+                slop,
                 &rows,
                 &mut left,
             )?;
@@ -934,12 +944,14 @@ fn advance(start: &mut usize, len: u32) -> Result<Range<usize>> {
 
 /// Returns the rows of `rows` where the words of a phrase, with `postings` of
 /// its distinct words in one segment, are at consecutive ordinals, each but
-/// the last followed by its separator. Returns `None` once `budget` runs out.
+/// the last followed by its separator, or within `slop` moves of them without
+/// separators. Returns `None` once `budget` runs out.
 fn match_rows(
     postings: &[SegmentPosting],
     separator_end: u32,
     slots: &[usize],
     separators: Option<&[u32]>,
+    slop: u32,
     rows: &RoaringBitmap,
     budget: &mut Budget,
 ) -> Result<Option<RoaringBitmap>> {
@@ -957,11 +969,33 @@ fn match_rows(
         // With distinct words, a start's searches find occurrences of later
         // words that no other start finds, plus at most one miss, so they never
         // exceed the occurrences of the row. Twice that only stops repeated
-        // words, whose searches per start grow with the phrase length.
+        // words, whose searches per start grow with the phrase length. A sloppy
+        // check spends the same allowance, one unit per binary search.
         budget.searches_left += 2 * cursors
             .iter()
             .map(|cursor| cursor.occurrences.len())
             .sum::<usize>();
+        if slop > 0 {
+            let ordinals: Vec<Vec<u32>> = cursors
+                .iter()
+                .map(|cursor| {
+                    cursor
+                        .occurrences
+                        .iter()
+                        .map(|&(ordinal, _)| ordinal)
+                        .collect()
+                })
+                .collect();
+            let ordinals: Vec<&[u32]> = ordinals.iter().map(Vec::as_slice).collect();
+            match sloppy_phrase_matches(&ordinals, slots, slop, &mut budget.searches_left) {
+                Some(true) => {
+                    found.insert(row);
+                }
+                Some(false) => {}
+                None => return Ok(None),
+            }
+            continue;
+        }
         let at = |word: usize| cursors[slots[word]].occurrences.as_slice();
         match row_matches(at, separators, slots.len(), &mut budget.searches_left) {
             Some(true) => {

@@ -26,6 +26,7 @@ pub mod series_frame;
 pub mod stream;
 #[cfg(any(test, feature = "testing"))]
 pub mod test_util;
+pub mod token_phrase;
 
 use std::fmt::{Debug, Display, Formatter};
 use std::future::Future;

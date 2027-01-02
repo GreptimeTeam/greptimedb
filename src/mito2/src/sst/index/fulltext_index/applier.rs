@@ -576,7 +576,8 @@ impl FulltextIndexApplier {
                 // The function is still evaluated on the selected rows, so a
                 // superset only prunes less.
                 let Some(call_rows) =
-                    token_query_rows(&reader, tokenizer, call.kind, &call.literal).await?
+                    token_query_rows(&reader, tokenizer, call.kind, &call.literal, call.slop)
+                        .await?
                 else {
                     continue 'disjunctions;
                 };
@@ -654,7 +655,7 @@ impl FulltextIndexApplier {
         let reader = NativeIndexReader::open(source, file_rows).await?;
         let term_rows = async |term: &str| match tokenizer {
             Some((tokenizer, kind)) => Ok(
-                match token_query_rows(&reader, tokenizer, kind, term).await? {
+                match token_query_rows(&reader, tokenizer, kind, term, 0).await? {
                     Some(PhraseRows::Exact(rows)) => Some(rows),
                     Some(PhraseRows::Superset(_)) | None => None,
                 },
@@ -1223,12 +1224,13 @@ async fn token_query_rows<R: RangeReader>(
     tokenizer: &dyn Tokenizer,
     kind: TokenMatch,
     literal: &str,
+    slop: u32,
 ) -> IndexResult<Option<PhraseRows>> {
     match kind {
         TokenMatch::Phrase => {
             let tokens = tokenizer.tokens(literal);
             let terms: Vec<&str> = tokens.iter().map(AsRef::as_ref).collect();
-            reader.token_phrase(&terms).await
+            reader.token_phrase(&terms, slop).await
         }
         TokenMatch::Prefix => Ok(reader
             .prefix(literal.as_bytes(), MAX_PREFIX_TERMS)
