@@ -58,18 +58,18 @@ Only explicit Legacy mode expands a bare selector into one query per matching
 metric. HTTP authorizes the entire expanded set **before executing any query**,
 so a denied table fails the whole request. TQL does not use this expansion.
 
-## Default routing gap on Flat-only deployments
+## Mixed sample kinds on Flat-only deployments
 
-Consider `count({__name__=~"api_.+"})` where the selector finds a float
-table and a native histogram table, both Flat. With no options set, the
-current Legacy HTTP handler can expand the expression per metric. Under
-#11315 automatic routing sends it directly to Native. Native requires the
-tables to agree on sample kind and rejects the statement without fallback.
+Suppose `{__name__=~"api_.+"}` selects two Flat tables, one with float
+samples and one with native histograms. Under #11315, automatic routing
+uses Native even though neither table uses Narthex. At an evaluation time
+with one sample from each table, `count({__name__=~"api_.+"})` returns a
+single result of `2`. Counting each metric separately would instead produce
+two independent counts.
 
-Prometheus allows a vector to contain both float and histogram samples.
-Native discovery needs to preserve both kinds and apply the enclosing
-operator's semantics to the combined vector. Evaluating `count` separately
-for each metric is not equivalent to counting the whole vector.
+Support depends on the operator. `count` and `group` only need to know
+which samples are present. Native still rejects `sum({__name__=~"api_.+"})`
+over this mixed input rather than falling back to Legacy.
 
 # Storage and write binding
 
