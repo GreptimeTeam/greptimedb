@@ -62,11 +62,10 @@ to no memtable.
 A round applies the ready batches at the front of the queue: it answers
 the waiters of the `RegionWriteCtx`s that failed, then merges the others of each region, including
 those that skip the WAL, into one. For memtables that take bulk parts, row writes that were not
-converted ahead are converted now. Small ones can share a conversion task and a part unless
-`TimePartitions::can_share_parts` excludes the region. A region with much of the load in flight
-keeps several tasks (`RegionWriteCtx::write_mutations`). `last_non_null` regions write theirs in
-sequence order instead. Each waiter gets the result of its own write after the memtable writes
-finish.
+converted ahead are converted now. Small ones can share a conversion task and a part. A region with
+much of the load in flight keeps several tasks (`RegionWriteCtx::write_mutations`). `last_non_null`
+regions write theirs in sequence order instead. Each waiter gets the result of its own write after
+the memtable writes finish.
 Every region state or schema change the worker makes drains the writes in flight first
 (`drain_writes`). Of the worker's own changes, only a memtable freeze may happen while a write is in
 flight, so a write applies to the region's current mutable memtable. Ending staging runs outside the

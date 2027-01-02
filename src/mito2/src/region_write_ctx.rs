@@ -817,9 +817,9 @@ struct GroupSize {
     num_bytes: usize,
 }
 
-/// Mutations with more bytes than this do not share a part, because an Arrow array of strings holds
-/// at most `i32::MAX` bytes.
-const MAX_SHARED_BYTES: usize = 1 << 30;
+/// The most encoded bytes of the mutations that share a task or a part, so that long values are not
+/// copied into one large part.
+const MAX_SHARED_BYTES: usize = 4 << 20;
 
 /// The most rows of the mutations that share a task in [RegionWriteCtx::write_mutations], so that a
 /// region with more rows still converts them in parallel.
@@ -838,7 +838,7 @@ fn group_writes(
     partitions: &TimePartitions,
     max_shared_bytes: usize,
 ) -> impl Iterator<Item = Group> {
-    let can_share = partitions.can_share_parts();
+    let can_share = partitions.uses_bulk_parts();
     let to_group = move |write| match write {
         Write::Mutation(kvs) => {
             let num_rows = kvs.num_rows();
@@ -871,15 +871,15 @@ fn group_writes(
     writes.into_iter().map(to_group).coalesce(join)
 }
 
-/// Splits mutations among tasks by their rows. A task gets one mutation, or adjacent ones that have
-/// at most [MAX_MERGED_ROWS] rows together. At least `min_tasks` tasks remain if there are as many
-/// mutations. Which mutations of a task share a part is up to [group_writes].
+/// Splits mutations among tasks by their size. A task gets one mutation, or adjacent ones that have
+/// at most [MAX_MERGED_ROWS] rows and [MAX_SHARED_BYTES] together. At least `min_tasks` tasks remain
+/// if there are as many mutations. Which mutations of a task share a part is up to [group_writes].
 fn split_mutations(
     mutations: Vec<KeyValues>,
     partitions: &TimePartitions,
     min_tasks: usize,
 ) -> impl Iterator<Item = SmallVec<[KeyValues; 1]>> {
-    let can_join = mutations.len() > min_tasks && partitions.can_share_parts();
+    let can_join = mutations.len() > min_tasks && partitions.uses_bulk_parts();
     let (mut max_joins, max_rows) = if can_join {
         let num_rows = mutations.iter().map(|kvs| kvs.num_rows()).sum::<usize>();
         // Each join leaves one task less.
@@ -888,18 +888,25 @@ fn split_mutations(
     } else {
         (0, 0)
     };
-    let join = move |(rows, mut task): (_, SmallVec<_>), (next_rows, mut next)| {
-        if max_joins > 0 && rows + next_rows <= max_rows {
+    let join = move |(rows, bytes, mut task): (_, _, SmallVec<_>),
+                     (next_rows, next_bytes, mut next)| {
+        if max_joins > 0 && rows + next_rows <= max_rows && bytes + next_bytes <= MAX_SHARED_BYTES {
             max_joins -= 1;
             task.append(&mut next);
-            Ok((rows + next_rows, task))
+            Ok((rows + next_rows, bytes + next_bytes, task))
         } else {
-            Err(((rows, task), (next_rows, next)))
+            Err(((rows, bytes, task), (next_rows, next_bytes, next)))
         }
     };
-    let to_task = |kvs: KeyValues| (kvs.num_rows(), smallvec![kvs]);
+    let to_task = move |kvs: KeyValues| {
+        let num_rows = kvs.num_rows();
+        // This runs on the region worker, so don't go through the values of large mutations.
+        let is_small = num_rows <= max_rows;
+        let num_bytes = is_small.then(|| kvs.mutation.encoded_len());
+        (num_rows, num_bytes.unwrap_or_default(), smallvec![kvs])
+    };
     let tasks = mutations.into_iter().map(to_task).coalesce(join);
-    tasks.map(|(_, task)| task)
+    tasks.map(|(.., task)| task)
 }
 
 /// Converts mutations to bulk parts in request order. Adjacent ones can share a part, see
@@ -1121,17 +1128,23 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use api::helper::encode_json_value;
     use api::v1::SemanticType;
+    use api::v1::value::ValueData;
     use common_recordbatch::DfRecordBatch;
     use datatypes::arrow::array::{
         ArrayRef, AsArray, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
         UInt32Array,
     };
     use datatypes::arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
+    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+    use datatypes::json::JsonSettings;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use datatypes::types::json_type::JsonNativeType;
+    use datatypes::vectors::json::array::JsonArray;
     use prost::Message;
+    use serde_json::json;
     use store_api::logstore::provider::Provider;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
     use tokio::sync::oneshot;
@@ -1922,7 +1935,14 @@ mod tests {
     }
 
     fn new_region_with(builder: MemtableBuilderRef, merge_mode: MergeMode) -> VersionControlRef {
-        let metadata = metadata_for_test();
+        new_region_of(metadata_for_test(), builder, merge_mode)
+    }
+
+    fn new_region_of(
+        metadata: RegionMetadataRef,
+        builder: MemtableBuilderRef,
+        merge_mode: MergeMode,
+    ) -> VersionControlRef {
         let mutable = TimePartitions::new(metadata.clone(), builder, 0, Some(ONE_DAY));
         let options = RegionOptions {
             merge_mode: Some(merge_mode),
@@ -2263,28 +2283,37 @@ mod tests {
     }
 
     #[test]
-    fn test_mutations_that_cannot_share_parts() {
+    fn test_split_mutations_by_bytes() {
         let metadata = metadata_for_test();
-        let mut builder = RegionMetadataBuilder::from_existing((*metadata).clone());
-        let json = ConcreteDataType::json2(JsonNativeType::Null);
-        builder.push_column_metadata(ColumnMetadata {
-            column_schema: ColumnSchema::new("j", json, true),
-            semantic_type: SemanticType::Field,
-            column_id: 100,
-        });
-        let json2 = new_partitions(Arc::new(builder.build().unwrap()));
-        let builder = Arc::new(TimeSeriesMemtableBuilder::default());
-        let no_bulk_insert = TimePartitions::new(metadata, builder, 0, None);
-        for partitions in [json2, no_bulk_insert] {
-            let mutations = || [0, 1].map(|ts| mutation([ts].into_iter()));
-            let writes = mutations().map(Write::Mutation);
-            assert_eq!(vec![1, 1], group_sizes(writes, &partitions, usize::MAX));
-            // They are also written in parallel.
-            assert_eq!(
-                2,
-                split_mutations(mutations().into(), &partitions, 1).count()
-            );
+        let partitions = new_partitions(metadata.clone());
+        for (lens, expected) in [
+            ([1; 4], 1),
+            ([MAX_SHARED_BYTES / 3; 4], 2),
+            ([MAX_SHARED_BYTES / 2; 4], 4),
+            // A mutation above the limit stays alone, and the small ones next to it share a task.
+            ([MAX_SHARED_BYTES, 1, 1, MAX_SHARED_BYTES], 3),
+        ] {
+            let mutations = lens.map(|len| {
+                let (ts, values) = (iter::once(0), iter::once(None));
+                build_key_values_with_ts_seq_values(&metadata, "a".repeat(len), 0, ts, values, 0)
+            });
+            let tasks = split_mutations(mutations.into(), &partitions, 1);
+            assert_eq!(expected, tasks.count(), "{lens:?}");
         }
+    }
+
+    #[test]
+    fn test_mutations_without_bulk_parts_share_nothing() {
+        let builder = Arc::new(TimeSeriesMemtableBuilder::default());
+        let partitions = TimePartitions::new(metadata_for_test(), builder, 0, None);
+        let mutations = || [0, 1].map(|ts| mutation([ts].into_iter()));
+        let writes = mutations().map(Write::Mutation);
+        assert_eq!(vec![1, 1], group_sizes(writes, &partitions, usize::MAX));
+        // They are also written in parallel.
+        assert_eq!(
+            2,
+            split_mutations(mutations().into(), &partitions, 1).count()
+        );
     }
 
     /// Every mutation gets the error of the part it shares, and the writes after it are unaffected.
@@ -2540,6 +2569,73 @@ mod tests {
                 assert!(error.contains("injected bulk write failure"), "{error}");
             } else {
                 assert_eq!(1, result.unwrap(), "write {i}");
+            }
+        }
+    }
+
+    /// JSON2 values that share a part read back as written, also if the same path has another type
+    /// in each write.
+    #[tokio::test]
+    async fn test_json2_writes_share_parts() {
+        let metadata = metadata_for_test();
+        let mut builder = RegionMetadataBuilder::from_existing((*metadata).clone());
+        let json = ConcreteDataType::json2(JsonNativeType::object());
+        let mut column_schema = ColumnSchema::new("j", json, true);
+        let settings = Arc::new(JsonMetadata::new(JsonSettings::new_v2()));
+        column_schema.with_extension_type(&Json2ExtensionType::new(settings));
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema,
+            semantic_type: SemanticType::Field,
+            column_id: 100,
+        });
+        let metadata = Arc::new(builder.build().unwrap());
+        let docs = [
+            json!({"a": 1, "b": "x", "c": {"d": [1, 2]}}),
+            json!({"a": "s", "b": null, "c": {}}),
+            json!({"a": {"x": 1.5}, "e": [{"x": 1}, {"x": 2}]}),
+            json!({"b": "y"}),
+        ];
+        for (merge_mode, is_ahead) in [
+            (MergeMode::LastRow, false),
+            (MergeMode::LastRow, true),
+            (MergeMode::LastNonNull, false),
+        ] {
+            let builder = Arc::new(BulkMemtableBuilder::default());
+            let region = new_region_of(metadata.clone(), builder, merge_mode);
+            let mut ctx = new_object_wal_ctx(&region);
+            ctx.set_load(1, 8);
+            let mut waiters = Vec::new();
+            for (ts, doc) in docs.iter().enumerate() {
+                waiters.push(push_value(&mut ctx, Via::Wal, &[ts as i64], Some(1.0)));
+                let rows = ctx.wal_entry.mutations.last_mut().unwrap().rows.as_mut();
+                let value = ValueData::JsonValue(encode_json_value(doc.clone().into()));
+                rows.unwrap().rows[0].values.push(api::v1::Value {
+                    value_data: Some(value),
+                });
+            }
+
+            if is_ahead {
+                convert_ahead(&mut ctx);
+            }
+            ctx.write_memtables().await;
+
+            let memtables = ctx.version.memtables.list_memtables_with_time_ranges();
+            let options = RangesOptions::default().with_keys_only(true);
+            // There is one range for each part.
+            let parts = memtables[0].0.ranges(None, options).unwrap();
+            assert_eq!((1, 1), (memtables.len(), parts.ranges.len()));
+            let mut read = Vec::new();
+            for batch in merged_batches(&ctx) {
+                let (i, field) = batch.schema_ref().column_with_name("j").unwrap();
+                let array = JsonArray::from(batch.column(i));
+                let array = array.project_to_v2(field, &DataType::Binary).unwrap();
+                let array = JsonArray::from(&array);
+                read.extend((0..batch.num_rows()).map(|i| array.try_get_value(i).unwrap()));
+            }
+            assert_eq!(docs, read[..], "{merge_mode:?}, ahead: {is_ahead}");
+            drop(ctx);
+            for waiter in waiters {
+                assert_eq!(1, waiter.await.unwrap().unwrap());
             }
         }
     }
