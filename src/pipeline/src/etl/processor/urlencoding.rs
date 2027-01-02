@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
+
 use snafu::OptionExt;
 use urlencoding::{decode_binary, encode_binary};
 use vrl::prelude::Bytes;
@@ -66,12 +68,15 @@ pub struct UrlEncodingProcessor {
 }
 
 impl UrlEncodingProcessor {
-    fn process_field(&self, val: &Bytes) -> Result<VrlValue> {
-        let processed = match self.method {
-            Method::Encode => Bytes::from_iter(encode_binary(val).bytes()),
-            Method::Decode => Bytes::from(decode_binary(val).to_vec()),
-        };
-        Ok(VrlValue::Bytes(processed))
+    fn process_field<'a>(&self, val: &'a Bytes) -> Cow<'a, Bytes> {
+        match self.method {
+            Method::Encode => Cow::Owned(Bytes::from_iter(encode_binary(val).bytes())),
+            Method::Decode => match decode_binary(val) {
+                Cow::Borrowed(_) => Cow::Borrowed(val),
+                // Dense escapes can leave up to two thirds of the input capacity unused.
+                Cow::Owned(decoded) => Cow::Owned(Bytes::from(decoded.into_boxed_slice())),
+            },
+        }
     }
 }
 
@@ -130,11 +135,18 @@ impl crate::etl::processor::Processor for UrlEncodingProcessor {
         for field in self.fields.iter() {
             let index = field.input_field();
             let val = val.as_object_mut().context(ValueMustBeMapSnafu)?;
-            match val.get(index) {
+            match val.get_mut(index) {
                 Some(VrlValue::Bytes(s)) => {
-                    let result = self.process_field(s)?;
+                    let result = self.process_field(s);
                     let output_index = field.target_or_input_field();
-                    val.insert(KeyString::from(output_index), result);
+                    if output_index == index {
+                        if let Cow::Owned(bytes) = result {
+                            *s = bytes;
+                        }
+                    } else {
+                        let value = VrlValue::Bytes(result.into_owned());
+                        val.insert(KeyString::from(output_index), value);
+                    }
                 }
                 Some(VrlValue::Null) | None => {
                     if !self.ignore_missing {
@@ -160,11 +172,13 @@ impl crate::etl::processor::Processor for UrlEncodingProcessor {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
 
     use vrl::prelude::Bytes;
     use vrl::value::Value as VrlValue;
 
-    use crate::etl::field::Fields;
+    use crate::etl::field::{Field, Fields};
+    use crate::etl::processor::Processor;
     use crate::etl::processor::urlencoding::UrlEncodingProcessor;
 
     #[test]
@@ -174,8 +188,11 @@ mod tests {
 
         {
             let processor = UrlEncodingProcessor::default();
-            let result = processor.process_field(&Bytes::from(encoded)).unwrap();
-            assert_eq!(VrlValue::Bytes(Bytes::from(decoded)), result)
+            let input = Bytes::from(encoded);
+            assert_eq!(
+                processor.process_field(&input).as_ref(),
+                &Bytes::from(decoded)
+            );
         }
         {
             let processor = UrlEncodingProcessor {
@@ -183,8 +200,47 @@ mod tests {
                 method: super::Method::Encode,
                 ignore_missing: false,
             };
-            let result = processor.process_field(&Bytes::from(decoded)).unwrap();
-            assert_eq!(VrlValue::Bytes(Bytes::from(encoded)), result)
+            let input = Bytes::from(decoded);
+            assert_eq!(
+                processor.process_field(&input).as_ref(),
+                &Bytes::from(encoded)
+            );
         }
+    }
+
+    #[test]
+    fn test_unchanged_url_fields() {
+        let processor = UrlEncodingProcessor {
+            fields: Fields::new(vec![
+                Field::new("url", None),
+                Field::new("url", Some("copy".to_owned())),
+            ]),
+            ..Default::default()
+        };
+        let input = Bytes::from_static(b"/api/logs?q=a+b");
+        assert!(matches!(processor.process_field(&input), Cow::Borrowed(_)));
+        let val = VrlValue::Object([("url".into(), VrlValue::Bytes(input.clone()))].into());
+        let output = processor.exec_mut(val).unwrap();
+        let map = output.as_object().unwrap();
+        assert_eq!(map.get("url"), Some(&VrlValue::Bytes(input.clone())));
+        assert_eq!(map.get("copy"), Some(&VrlValue::Bytes(input)));
+    }
+
+    #[test]
+    fn test_decode_binary_in_place() {
+        let processor = UrlEncodingProcessor {
+            fields: Fields::new(vec![
+                Field::new("url", Some("copy".to_owned())),
+                Field::new("copy", None),
+            ]),
+            ..Default::default()
+        };
+        let input = Bytes::from_static(b"a%25FF+%2G%");
+        let val = VrlValue::Object([("url".into(), VrlValue::Bytes(input.clone()))].into());
+        let output = processor.exec_mut(val).unwrap();
+        let map = output.as_object().unwrap();
+        let expected = VrlValue::Bytes(Bytes::from_static(b"a\xff+%2G%"));
+        assert_eq!(map.get("url"), Some(&VrlValue::Bytes(input)));
+        assert_eq!(map.get("copy"), Some(&expected));
     }
 }
