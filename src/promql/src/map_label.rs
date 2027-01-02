@@ -19,7 +19,7 @@ use std::fmt;
 use std::sync::{Arc, LazyLock};
 
 use datafusion::error::{DataFusionError, Result};
-use datatypes::series::{SeriesLabels, UNREAD_LABELS};
+use datatypes::series::SeriesLabels;
 use regex::Regex;
 
 #[cfg(test)]
@@ -242,10 +242,10 @@ impl LabelRewrite {
                 "invalid regular expression in label_replace(): {regex}"
             ))
         })?;
-        if dst.is_empty() || dst == UNREAD_LABELS {
-            return Err(DataFusionError::Plan(format!(
-                "invalid destination label name in label_replace(): {dst}"
-            )));
+        if dst.is_empty() {
+            return Err(DataFusionError::Plan(
+                "invalid destination label name in label_replace(): ".into(),
+            ));
         }
         Ok(Self(Change::Replace {
             dst: Arc::from(dst),
@@ -263,10 +263,10 @@ impl LabelRewrite {
                 "invalid source label name in label_join(): {src}"
             )));
         }
-        if dst.is_empty() || dst == UNREAD_LABELS {
-            return Err(DataFusionError::Plan(format!(
-                "invalid destination label name in label_join(): {dst}"
-            )));
+        if dst.is_empty() {
+            return Err(DataFusionError::Plan(
+                "invalid destination label name in label_join(): ".into(),
+            ));
         }
         Ok(Self(Change::Join {
             dst: Arc::from(dst),

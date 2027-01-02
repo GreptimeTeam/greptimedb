@@ -87,7 +87,7 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
     METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY, is_metric_engine_internal_column,
 };
-use table::metadata::TableInfo;
+use table::metadata::{TableInfo, TableMeta};
 
 use crate::dist_plan::requires_single_region_route;
 use crate::parser::AliasExpr;
@@ -629,9 +629,8 @@ impl PromPlanner {
         let table = self.table_from_source(&scan.source)?;
         let table_meta = &table.table_info().meta;
         let partitioned = table_meta.partition_column_names().next().is_some();
-        let verified_narthex_metric = has_verified_metric_rewrite
-            && table_meta.engine == METRIC_ENGINE_NAME
-            && table_meta.options.is_narthex_physical_table();
+        let narthex = reads_narthex(table_meta, &tags)?;
+        let verified_narthex_metric = has_verified_metric_rewrite && narthex;
         // Checked here because a physical-planning refusal is an error, not a fallback. A
         // file-engine table reads through a `RowSeriesSource`, which sorts its rows into series; a
         // metric-engine selector needs its verified logical rewrite or names the physical table.
@@ -980,8 +979,7 @@ impl PromPlanner {
             });
             discovered_partitioned |= partitioned;
             discovered_split_series |= split_series;
-            discovered_narthex &= table_meta.engine == METRIC_ENGINE_NAME
-                && table_meta.options.is_narthex_physical_table();
+            discovered_narthex &= reads_narthex(table_meta, &tags)?;
             selector_tags.extend(tags.iter().cloned());
             selector_tags.push(METRIC_NAME.to_string());
             let key = (physical_info.meta.engine == METRIC_ENGINE_NAME
@@ -2191,16 +2189,6 @@ impl PromPlanner {
                         || inputs.iter().any(|input| is_typed_empty_input(&input.scan)))));
         // Every proof above used the complete labels. From here on the inputs read only the labels
         // the tree needs. One node over several bare scans binds one tag list for all of them.
-        if runtime_source_tags
-            .iter()
-            .flatten()
-            .any(|tag| tag == UNREAD_LABELS)
-        {
-            return Err(DataFusionError::Plan(format!(
-                "invalid label name {UNREAD_LABELS:?}"
-            )))
-            .context(DataFusionPlanningSnafu);
-        }
         let demands =
             source_label_demands(&tree, demand, &runtime_source_tags, &runtime_source_metrics);
         let mut bare_scans = bare_scans;
@@ -3861,6 +3849,19 @@ fn fused_output_schema(
     segment::fused_output_schema(&value_names, tags, time_index, field_kind)
         .map(Some)
         .context(DataFusionPlanningSnafu)
+}
+
+/// Whether the metric engine stores the table in Narthex. Its scan binds [`UNREAD_LABELS`] to the
+/// digest it computes, so a column of that name cannot be read.
+fn reads_narthex(table: &TableMeta, tags: &[String]) -> Result<bool> {
+    let narthex = table.engine == METRIC_ENGINE_NAME && table.options.is_narthex_physical_table();
+    if narthex && tags.iter().any(|tag| tag == UNREAD_LABELS) {
+        return Err(DataFusionError::Plan(format!(
+            "invalid label name {UNREAD_LABELS:?}"
+        )))
+        .context(DataFusionPlanningSnafu);
+    }
+    Ok(narthex)
 }
 
 /// Drops the labels that `demands` does not name from the verified Narthex inputs, and from the

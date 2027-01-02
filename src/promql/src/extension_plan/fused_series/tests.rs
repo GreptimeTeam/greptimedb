@@ -103,7 +103,7 @@ mod frame_output;
 
 use super::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec, OutputColumn,
-    POLL_BUDGET, canonical_histogram, series_to_record_batch,
+    POLL_BUDGET, canonical_histogram, row_batches, series_to_record_batch,
 };
 use crate::evaluated::EvaluatedChunk;
 use crate::extension_plan::raw_series_source::tests::{per_series_scan, raw_source};
@@ -6032,6 +6032,41 @@ fn absent_tags_share_a_null_array_but_empty_strings_are_present() {
         .unwrap();
     assert_eq!(zone.null_count(), 0);
     assert_eq!(zone.value(0), "");
+}
+
+/// Long labels end a batch before its rows do, and the series that did not fit starts the next one.
+#[tokio::test]
+async fn a_batch_holds_a_bounded_size_of_labels() {
+    let long = "x".repeat(20 << 20);
+    let chunks = ["a", long.as_str(), long.as_str(), "b"].map(|host| {
+        EvaluatedChunk::try_new(
+            Series {
+                metric: metric(&[(HOST, host)], None),
+                time: TimeAxis::from_grid_spans(grid(), vec![GridSpan::new(0, 1)]).unwrap(),
+                fields: SeriesFields::one(Samples::from_float(Float64Array::from(vec![1.0]))),
+            },
+            true,
+        )
+    });
+    let schema = Arc::new(Schema::new(vec![Field::new(HOST, DataType::Utf8, true)]));
+    let batches: Vec<_> = row_batches(
+        futures::stream::iter(chunks).boxed(),
+        Arc::from([OutputColumn::Tag(0)]),
+        Arc::from([HOST.to_string()]),
+        schema,
+    )
+    .try_collect()
+    .await
+    .unwrap();
+    let lengths = batches.iter().map(|batch| {
+        let hosts = batch.column(0).as_any().downcast_ref::<StringArray>();
+        let hosts = hosts.unwrap().iter().flatten();
+        hosts.map(str::len).collect::<Vec<_>>()
+    });
+    assert_eq!(
+        vec![vec![1], vec![20 << 20], vec![20 << 20, 1]],
+        lengths.collect::<Vec<_>>()
+    );
 }
 
 /// Series of one batch keep their own labels and rows, and a tag that only some have is null for the

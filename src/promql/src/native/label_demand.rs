@@ -303,7 +303,6 @@ impl Demands<'_> {
         })
     }
 
-    /// Notes that the query reads or writes `label`.
     fn name(&mut self, label: &str) {
         self.names_stand_in |= is_stand_in(label);
     }

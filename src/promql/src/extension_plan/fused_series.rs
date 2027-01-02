@@ -3197,12 +3197,15 @@ const ROW_BATCH_ROWS: usize = 8192;
 /// The string offsets of one batch. Each row has one in every tag column, of which a physical table
 /// can have thousands.
 const ROW_BATCH_OFFSET_BYTES: usize = 8 << 20;
+/// The label values of one batch, which repeat in every row. A string column cannot hold 2 GiB.
+const ROW_BATCH_LABEL_BYTES: usize = 32 << 20;
 
 /// Converts the evaluated series that have rows to batches.
 ///
 /// A batch has an array per tag column, so a batch per series would take far more memory than its
 /// labels. The first answer still leaves without waiting for a series behind it: each batch aims
-/// for twice the rows of the one before, and ends with a whole chunk.
+/// for twice the rows of the one before, and ends with a whole chunk. Only a batch of one chunk can
+/// exceed [`ROW_BATCH_LABEL_BYTES`].
 fn row_batches(
     chunks: BoxStream<'static, DataFusionResult<EvaluatedChunk>>,
     classification: Arc<[OutputColumn]>,
@@ -3211,24 +3214,39 @@ fn row_batches(
 ) -> impl Stream<Item = DataFusionResult<RecordBatch>> + Send {
     let max_rows = ROW_BATCH_OFFSET_BYTES / (size_of::<i32>() * tags.len().max(1));
     let max_rows = max_rows.clamp(1, ROW_BATCH_ROWS);
-    futures::stream::try_unfold((chunks, 1), move |(mut chunks, target)| {
+    futures::stream::try_unfold((chunks, None, 1), move |(mut chunks, mut held, target)| {
         let (classification, tags, schema) = (classification.clone(), tags.clone(), schema.clone());
         async move {
             let mut batch = Vec::new();
-            let mut rows = 0;
-            while rows < target
-                && let Some(chunk) = chunks.try_next().await?
-            {
-                if !chunk.series.time.is_empty() {
-                    rows += chunk.series.time.len();
-                    batch.push(chunk);
+            let (mut rows, mut bytes) = (0, 0);
+            while rows < target {
+                let chunk = match held.take() {
+                    Some(chunk) => chunk,
+                    None => match chunks.try_next().await? {
+                        Some(chunk) => chunk,
+                        None => break,
+                    },
+                };
+                let chunk_rows = chunk.series.time.len();
+                if chunk_rows == 0 {
+                    continue;
                 }
+                let metric = &chunk.series.metric;
+                let mut row_bytes = metric.name().map_or(0, str::len);
+                metric.for_each_tag(|_, value| row_bytes += value.len());
+                bytes += chunk_rows * row_bytes;
+                if !batch.is_empty() && bytes > ROW_BATCH_LABEL_BYTES {
+                    held = Some(chunk);
+                    break;
+                }
+                rows += chunk_rows;
+                batch.push(chunk);
             }
             if batch.is_empty() {
                 return Ok(None);
             }
             let batch = series_to_record_batch(&classification, &tags, &schema, &batch)?;
-            Ok(Some((batch, (chunks, (2 * target).min(max_rows)))))
+            Ok(Some((batch, (chunks, held, (2 * target).min(max_rows)))))
         }
     })
 }
@@ -3246,7 +3264,7 @@ pub(crate) fn series_to_record_batch(
         .map(chunk_timestamps)
         .collect::<DataFusionResult<Vec<_>>>()?;
     let rows = timestamps.iter().map(|times| times.len()).sum::<usize>();
-    let tag_columns = tag_columns(tags, chunks, &timestamps, rows)?;
+    let tag_columns = tag_columns(tags, chunks, &timestamps, rows);
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(classification.len());
     for (position, column) in classification.iter().enumerate() {
         columns.push(match column {
@@ -3325,7 +3343,7 @@ fn tag_columns(
     chunks: &[EvaluatedChunk],
     timestamps: &[ScalarBuffer<i64>],
     rows: usize,
-) -> DataFusionResult<Vec<ArrayRef>> {
+) -> Vec<ArrayRef> {
     let positions = tags
         .iter()
         .enumerate()
@@ -3353,7 +3371,7 @@ fn tag_columns(
         start += times.len();
     }
     let absent: ArrayRef = Arc::new(StringArray::new_null(rows));
-    Ok(builders
+    builders
         .into_iter()
         .map(|builder| match builder {
             Some(mut builder) => {
@@ -3362,7 +3380,7 @@ fn tag_columns(
             }
             None => Arc::clone(&absent),
         })
-        .collect())
+        .collect()
 }
 
 /// Converts one evaluated series field into the column `kind` names.

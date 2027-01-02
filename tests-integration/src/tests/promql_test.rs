@@ -23656,9 +23656,27 @@ async fn setup_time_split_database(instance: &Arc<Instance>, db: &str, narthex: 
     }
 }
 
-/// `(time, labels without __name__, value)` of `query` over `[60s, 600s]` in `db`, and whether
-/// the plan ran on the native route.
+/// [`time_split_named_rows`] without `__name__`, which the default route also publishes.
 async fn time_split_rows(
+    instance: &Arc<Instance>,
+    db: &str,
+    native: bool,
+    query: &str,
+) -> (
+    Vec<(i64, std::collections::BTreeMap<String, String>, f64)>,
+    bool,
+) {
+    let (mut rows, ran_natively) = time_split_named_rows(instance, db, native, query).await;
+    for (_, labels, _) in &mut rows {
+        labels.remove("__name__");
+    }
+    rows.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
+    (rows, ran_natively)
+}
+
+/// `(time, labels, value)` of `query` over `[60s, 600s]` in `db`, and whether the plan ran on the
+/// native route.
+async fn time_split_named_rows(
     instance: &Arc<Instance>,
     db: &str,
     native: bool,
@@ -23687,11 +23705,7 @@ async fn time_split_rows(
             .iter()
             .any(|node| node.name() == "FusedSeriesExec")
     });
-    let (_, mut rows) = native_labelled_rows(output).await;
-    for (_, labels, _) in &mut rows {
-        labels.remove("__name__");
-    }
-    rows.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
+    let (_, rows) = native_labelled_rows(output).await;
     (rows, ran_natively)
 }
 
@@ -23958,6 +23972,17 @@ async fn assert_wide_label_queries_match_reference(instance: &Arc<Instance>) {
             );
         }
     }
+    for (query, name) in [
+        ("wide_a > 20", Some("wide_a")),
+        ("rate(wide_a[2m]) > 0.1", None),
+    ] {
+        let (rows, _) = time_split_named_rows(instance, "wide_narthex", true, query).await;
+        assert!(!rows.is_empty(), "{query}");
+        for (_, labels, _) in rows {
+            let actual = labels.get("__name__").map(String::as_str);
+            assert_eq!(actual, name, "{query}: {labels:?}");
+        }
+    }
     // Both series of one label set count, on whichever side of a region boundary.
     for (query, expected) in [
         ("count(sum without (label_01) (wide_empty))", 1.0),
@@ -24039,6 +24064,23 @@ async fn native_promql_over_wide_labels_matches_reference() {
         .build()
         .await;
     assert_wide_label_queries_match_reference(standalone.fe_instance()).await;
+    // A label of another table can have the name, and the form, of the digest.
+    let ctx = QueryContext::arc();
+    for sql in [
+        "CREATE TABLE moo (`<unread labels>` STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, \
+         PRIMARY KEY(`<unread labels>`))",
+        "INSERT INTO moo VALUES (NULL, 60000, 1), ('00000000000000000000000000000000', 60000, 2), \
+         ('x', 60000, 3)",
+    ] {
+        execute_all(standalone.fe_instance(), sql, ctx.clone()).await;
+    }
+    for query in ["count(moo)", "count(moo and moo)", "count(moo / moo)"] {
+        let (rows, ran_natively) =
+            time_split_rows(standalone.fe_instance(), "public", true, query).await;
+        assert!(ran_natively, "{query}: the native route must run");
+        assert!(!rows.is_empty(), "{query}");
+        assert!(rows.iter().all(|row| row.2 == 3.0), "{query}: {rows:?}");
+    }
     // The region reads the labels after evaluation when it can drop series itself.
     for (query, late) in [
         ("wide_a > 20", true),

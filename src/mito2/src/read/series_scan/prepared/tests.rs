@@ -5471,11 +5471,11 @@ async fn narrowed_series_keep_their_identity_and_late_labels() {
     assert_eq!(complete.len(), tags.len());
 
     let tsid = ReservedColumnId::tsid();
-    let by_id = read(&bind(
+    let narrowed = bind(
         metadata.clone(),
         &[(0, "tag_0"), (tsid, DATA_SCHEMA_TSID_COLUMN_NAME)],
-    ))
-    .await;
+    );
+    let by_id = read(&narrowed).await;
     for (id, series) in &by_id {
         assert_eq!(series.get("tag_0"), complete[id].get("tag_0"));
         assert_eq!(series.get("tag_1"), None);
@@ -5497,19 +5497,15 @@ async fn narrowed_series_keep_their_identity_and_late_labels() {
         }
     }
 
-    // A scan returns series before their labels are read.
-    scan.prepare_series(
-        &ctx,
-        &ExecutionPlanMetricsSet::new(),
-        &labels(metadata.clone()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    // As in a query, the scan that returns the series does not read `tag_1`.
     let reader = scan
         .series_label_reader(&ctx, 0, &labels(metadata.clone()))
         .unwrap()
         .expect("the scan reads one logical table");
+    scan.prepare_series(&ctx, &ExecutionPlanMetricsSet::new(), &narrowed)
+        .await
+        .unwrap()
+        .unwrap();
     for ids in [&[1, 2][..], &[0, 1, 2, 3], &[3], &[]] {
         let late = reader.read_labels(ids).await.unwrap();
         assert_eq!(late.len(), ids.len());

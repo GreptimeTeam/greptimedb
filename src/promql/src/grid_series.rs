@@ -27,7 +27,7 @@ use datatypes::series::samples::{
     DenseSamplesRef, HistogramSamples, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
 use datatypes::series::time::{EvalGrid, GridRange, GridSpan, TimeAxis};
-use datatypes::series::{SeriesLabels, UNREAD_LABELS};
+use datatypes::series::{SeriesLabels, UNREAD_LABELS, unread_labels_digest};
 
 use crate::histogram_eval::float_histogram::FloatHistogram;
 
@@ -559,7 +559,7 @@ pub(crate) fn render_label_set(labels: &LabelSet) -> String {
     let labels: Vec<String> = labels
         .iter()
         .map(|(name, value)| match name.as_ref() {
-            UNREAD_LABELS => "...".to_string(),
+            UNREAD_LABELS if unread_labels_digest(value).is_some() => "...".to_string(),
             _ => format!("{name}=\"{value}\""),
         })
         .collect();
