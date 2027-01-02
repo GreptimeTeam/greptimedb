@@ -69,7 +69,7 @@ impl Function for JsonPathExistsFunction {
         &self,
         args: ScalarFunctionArgs,
     ) -> datafusion_common::Result<ColumnarValue> {
-        if args.args.len() == 3 {
+        if matches!(args.args.len(), 3 | 4) {
             return JsonPathCheck::Exists.invoke(NAME, args);
         }
         let [jsons, paths] = extract_args(self.name(), &args)?;

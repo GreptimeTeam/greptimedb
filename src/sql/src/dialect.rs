@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use sqlparser::dialect::Precedence;
 pub use sqlparser::dialect::{Dialect, GenericDialect, MySqlDialect, PostgreSqlDialect};
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::Token;
 
 /// GreptimeDb dialect
 #[derive(Debug, Clone)]
@@ -37,11 +40,51 @@ impl Dialect for GreptimeDbDialect {
         ch == '`' || ch == '"'
     }
 
+    fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {
+        // PostgreSQL binds these operators more tightly than comparisons and
+        // IS NULL. Otherwise `j @@ '$.active' = true` compares the path to true.
+        match parser.peek_token_ref().token {
+            Token::AtQuestion | Token::AtAt => Some(Ok(self.prec_value(Precedence::Eq) + 1)),
+            _ => None,
+        }
+    }
+
     fn supports_filter_during_aggregation(&self) -> bool {
         true
     }
 
     fn supports_struct_literal(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlparser::ast::{BinaryOperator, Expr};
+
+    use super::*;
+
+    #[test]
+    fn test_json_path_operator_precedence() {
+        for (op, expected) in [
+            ("@?", BinaryOperator::AtQuestion),
+            ("@@", BinaryOperator::AtAt),
+        ] {
+            for suffix in ["= true", "IS NULL", "AND other"] {
+                let sql = format!("j {op} '$.active' {suffix}");
+                let expr = Parser::new(&GreptimeDbDialect {})
+                    .try_with_sql(&sql)
+                    .unwrap()
+                    .parse_expr()
+                    .unwrap();
+                let (Expr::BinaryOp { left, .. } | Expr::IsNull(left)) = expr else {
+                    panic!("unexpected expression: {sql}");
+                };
+                assert!(
+                    matches!(*left, Expr::BinaryOp { op, .. } if op == expected),
+                    "{sql}"
+                );
+            }
+        }
     }
 }

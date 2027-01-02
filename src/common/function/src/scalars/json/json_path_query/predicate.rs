@@ -16,8 +16,7 @@ use jsonb::core::JsonbItemType;
 use jsonb::{OwnedJsonb, RawJsonb};
 
 use crate::scalars::json::json_path_query::{
-    Accessor, Comparison, EvalResult, Evaluation, Expression, PathError, Predicate, Scope, Source,
-    item,
+    Accessor, Comparison, EvalResult, Evaluation, Expression, Predicate, Scope, Source, item,
 };
 
 // None is SQL/JSON unknown. Only a top-level predicate materializes it as JSON null.
@@ -26,10 +25,14 @@ type Truth = Option<bool>;
 impl Evaluation<'_> {
     pub(crate) fn test(&mut self, predicate: &Predicate, scope: Scope<'_>) -> EvalResult<Truth> {
         self.charge(1)?;
+        let scope = Scope {
+            suppress_errors: true,
+            ..scope
+        };
         match self.test_inner(predicate, scope) {
             // Structural, arithmetic and conversion errors become unknown here.
             // Invalid parameters, evaluation limits and corrupt data still fail.
-            Err(PathError::Structural { .. } | PathError::Item { .. }) => Ok(None),
+            Err(e) if e.suppressible() => Ok(None),
             result => result,
         }
     }
@@ -80,50 +83,86 @@ impl Evaluation<'_> {
     /// failure must not turn a successful probe into unknown. Strict probes,
     /// query_first and ordinary operands still evaluate the whole sequence.
     pub(crate) fn exists(&mut self, expr: &Expression, scope: Scope<'_>) -> EvalResult<bool> {
-        if self.strict {
-            return Ok(!self.evaluate(expr, scope)?.is_empty());
-        }
-        let Expression::Path(source, steps) = expr else {
-            if let Expression::Unary { operand, .. } = expr {
-                // A terminal unary sign only needs to find a numeric item.
-                for item in self.operands(operand, scope)? {
-                    if item.as_raw().is_number()? {
-                        return Ok(true);
-                    }
+        if !self.strict
+            && let Expression::Unary { operand, .. } = expr
+        {
+            // A terminal unary sign only needs to find a numeric item.
+            for item in self.operands(operand, scope)? {
+                if item.as_raw().is_number()? {
+                    return Ok(true);
                 }
-                return Ok(false);
             }
-            return Ok(!self.evaluate(expr, scope)?.is_empty());
-        };
-        match source {
-            Source::Root => self.probe(self.root.to_owned(), steps, scope),
-            Source::Current => self.probe(scope.current.to_owned(), steps, scope),
-            Source::Variable(name) => self.probe(self.variable(name)?, steps, scope),
-            Source::Computed(inner) => {
-                if let Expression::Unary { negative, operand } = inner.as_ref() {
-                    for mut item in self.operands(operand, scope)? {
-                        item::sign(&mut item, *negative)?;
-                        if self.probe(item, steps, scope)? {
-                            return Ok(true);
-                        }
-                    }
-                } else {
-                    for item in self.evaluate(inner, scope)? {
-                        if self.probe(item, steps, scope)? {
-                            return Ok(true);
-                        }
-                    }
-                }
-                Ok(false)
-            }
+            return Ok(false);
         }
+        let mut found = false;
+        let stop = !self.strict;
+        self.visit(expr, scope, &mut |_| {
+            found = true;
+            stop
+        })?;
+        Ok(found)
     }
 
-    fn probe(
+    /// Visit complete results in path order. Returning true from `emit` stops
+    /// traversal (lax existence); otherwise even later errors are observable.
+    pub(super) fn visit(
+        &mut self,
+        expr: &Expression,
+        scope: Scope<'_>,
+        emit: &mut impl FnMut(OwnedJsonb) -> bool,
+    ) -> EvalResult<()> {
+        let Expression::Path(source, steps) = expr else {
+            return self.visit_computed(expr, &[], scope, emit);
+        };
+        let root = match source {
+            Source::Root => self.root.to_owned(),
+            Source::Current => scope.current.to_owned(),
+            Source::Variable(name) => self.variable(name)?,
+            Source::Computed(inner) => return self.visit_computed(inner, steps, scope, emit),
+        };
+        self.visit_path(root, steps, scope, emit)?;
+        Ok(())
+    }
+
+    fn visit_computed(
+        &mut self,
+        base: &Expression,
+        steps: &[Accessor],
+        scope: Scope<'_>,
+        emit: &mut impl FnMut(OwnedJsonb) -> bool,
+    ) -> EvalResult<()> {
+        // Finish the operand before applying a unary sign, but emit each
+        // signed value through its remaining accessors before signing the next.
+        let (items, sign) = match base {
+            Expression::Unary { negative, operand } => {
+                let items = self.operands(operand, scope)?;
+                self.charge(items.len())?;
+                (items, Some(*negative))
+            }
+            _ => (self.evaluate(base, scope)?, None),
+        };
+        for mut item in items {
+            if let Some(negative) = sign {
+                item::sign(&mut item, negative)?;
+            }
+            let stop = if steps.is_empty() {
+                emit(item)
+            } else {
+                self.visit_path(item, steps, scope, emit)?
+            };
+            if stop {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_path(
         &mut self,
         root: OwnedJsonb,
         steps: &[Accessor],
         scope: Scope<'_>,
+        emit: &mut impl FnMut(OwnedJsonb) -> bool,
     ) -> EvalResult<bool> {
         self.charge(1 + root.len() / 64)?;
         root.as_raw().jsonb_item_type()?;
@@ -135,13 +174,31 @@ impl Evaluation<'_> {
             Array(usize),
             Subscript(usize),
         }
-        let mut pending = vec![(root, steps, State::Start)];
+        #[derive(Clone, Copy)]
+        struct Branch {
+            descended: bool,
+            /// Pending siblings to retain if the level-zero attempt of `.**` fails.
+            resume_at: Option<usize>,
+        }
+        let branch = Branch {
+            descended: scope.descended,
+            resume_at: None,
+        };
+        let mut pending = vec![(root, steps, State::Start, branch)];
         let mut next = Vec::new();
-        while let Some((item, steps, state)) = pending.pop() {
+        while let Some((item, steps, state, mut branch)) = pending.pop() {
             let Some((step, rest)) = steps.split_first() else {
-                return Ok(true);
+                if emit(item) {
+                    return Ok(true);
+                }
+                continue;
             };
-            if matches!(state, State::Start | State::Array(_))
+            let scope = Scope {
+                descended: branch.descended,
+                ..scope
+            };
+            if !self.strict
+                && matches!(state, State::Start | State::Array(_))
                 && (step.unwraps_array() || matches!(step, Accessor::Array(None)))
                 && let Some(len) = item.as_raw().array_length()?
             {
@@ -152,9 +209,9 @@ impl Evaluation<'_> {
                 }
                 let child = |v| {
                     if implicit {
-                        (v, steps, State::Unwrapped)
+                        (v, steps, State::Unwrapped, branch)
                     } else {
-                        (v, rest, State::Start)
+                        (v, rest, State::Start, branch)
                     }
                 };
                 // jsonb's indexed lookup scans from the start. Probe a bounded
@@ -163,7 +220,7 @@ impl Evaluation<'_> {
                 if index < LAZY_PREFIX {
                     if let Some(value) = item.as_raw().get_by_index(index)? {
                         if index + 1 < len {
-                            pending.push((item, steps, State::Array(index + 1)));
+                            pending.push((item, steps, State::Array(index + 1), branch));
                         }
                         pending.push(child(value));
                     }
@@ -172,7 +229,12 @@ impl Evaluation<'_> {
                 }
                 continue;
             }
-            if let Accessor::Array(Some(indices)) = step
+            // PostgreSQL tries level zero separately. In a non-throwing context
+            // a container still searches its children if that attempt fails.
+            let try_self = scope.suppress_errors
+                && step.includes_self()
+                && (item.as_raw().is_array()? || item.as_raw().is_object()?);
+            let result = if let Accessor::Array(Some(indices)) = step
                 && indices.len() > 1
             {
                 // Delay the next bound: it may itself fail (e.g. $[0, 1/0]).
@@ -182,14 +244,31 @@ impl Evaluation<'_> {
                     0
                 };
                 self.charge(1 + item.len() / 64)?;
-                self.array(Some(&indices[i..=i]), item.as_raw(), scope, &mut next)?;
+                let result = self.array(Some(&indices[i..=i]), item.as_raw(), scope, &mut next);
                 if i + 1 < indices.len() {
-                    pending.push((item, steps, State::Subscript(i + 1)));
+                    pending.push((item, steps, State::Subscript(i + 1), branch));
                 }
+                result
             } else {
-                self.apply_one(step, item.as_raw(), scope, &mut next)?;
+                self.apply_one(step, item.as_raw(), scope, &mut next)
+            };
+            if let Err(error) = result {
+                if let Some(mark) = branch.resume_at
+                    && error.suppressible()
+                {
+                    pending.truncate(mark);
+                    next.clear();
+                    continue;
+                }
+                return Err(error);
             }
-            pending.extend(next.drain(..).rev().map(|v| (v, rest, State::Start)));
+            branch.descended |= matches!(step, Accessor::Descendants(_));
+            for (i, value) in next.drain(..).enumerate().rev() {
+                if try_self && i == 0 {
+                    branch.resume_at = Some(pending.len());
+                }
+                pending.push((value, rest, State::Start, branch));
+            }
         }
         Ok(false)
     }

@@ -1,0 +1,151 @@
+-- A suppressed error ends the sequence, retaining only completed matches.
+SELECT json_to_string(json_path_query_array(parse_json('[1,"bad",2]'), 'strict $[*].number().boolean()', parse_json('{}'), true)) AS items,
+       json_to_string(json_path_query_first(parse_json('[1,"bad",2]'), 'strict $[*].number().boolean()', parse_json('{}'), true)) AS first_item,
+       json_path_exists(parse_json('[1,"bad",2]'), 'strict $[*].number().boolean()', parse_json('{}'), true) AS strict_exists,
+       json_path_exists(parse_json('[1,"bad",2]'), '$.number().boolean()', parse_json('{}'), true) AS lax_exists,
+       json_path_match(parse_json('[1,"bad",2]'), 'strict $[*].number().boolean()', parse_json('{}'), true) AS truth;
+
++--------+------------+---------------+------------+-------+
+| items  | first_item | strict_exists | lax_exists | truth |
++--------+------------+---------------+------------+-------+
+| [true] | true       |               | true       | true  |
++--------+------------+---------------+------------+-------+
+
+SELECT json_to_string(json_path_query(parse_json('[null,2,3]'), 'strict $[1,0,1,4,2]', parse_json('{}'), true)) AS item;
+
++------+
+| item |
++------+
+| 2    |
+| null |
+| 2    |
++------+
+
+-- A range is checked as a whole. A predicate error is still unknown (JSON null).
+SELECT json_to_string(json_path_query_array(parse_json('[true]'), 'strict $[0 to 1]', parse_json('{}'), true)) AS invalid_range,
+       json_to_string(json_path_query_array(parse_json('[true]'), 'strict $[0,1] == true', parse_json('{}'), true)) AS unknown_item,
+       json_path_match(parse_json('[true,false]'), '$[*]', parse_json('{}'), true) AS multiple_items,
+       json_path_match(parse_json('1'), '$', parse_json('{}'), true) AS not_boolean;
+
++---------------+--------------+----------------+-------------+
+| invalid_range | unknown_item | multiple_items | not_boolean |
++---------------+--------------+----------------+-------------+
+| []            | [null]       |                |             |
++---------------+--------------+----------------+-------------+
+
+SELECT json_to_string(json_path_query_array(parse_json('1'), '1/0', parse_json('{}'), true)) AS no_items,
+       json_path_query_first(parse_json('1'), '1/0', parse_json('{}'), true) IS NULL AS no_first,
+       json_path_exists(parse_json('1'), '1/0', parse_json('{}'), true) IS NULL AS failed_exists,
+       json_path_exists(parse_json('{}'), '$.x', parse_json('{}'), true) AS empty_exists;
+
++----------+----------+---------------+--------------+
+| no_items | no_first | failed_exists | empty_exists |
++----------+----------+---------------+--------------+
+| []       | true     | true          | false        |
++----------+----------+---------------+--------------+
+
+-- Recursive descent tries the starting container separately from its children.
+SELECT json_to_string(json_path_query_array(parse_json('[1,"bad",2]'), 'strict $.**.number()', parse_json('{}'), true)) AS child_prefix,
+       json_path_exists(parse_json('{"x":"bad"}'), 'strict $.**.x.number()', parse_json('{}'), true) AS no_child;
+
++--------------+----------+
+| child_prefix | no_child |
++--------------+----------+
+| [1]          | false    |
++--------------+----------+
+
+-- False preserves errors. Invalid syntax, bindings and flag types never become empty results.
+SELECT json_path_query_first(parse_json('[1]'), 'strict $[0,1]', parse_json('{}'), false);
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "strict $[0,1]": array subscript is out of bounds
+
+SELECT json_path_match(parse_json('[1]'), '$', parse_json('{}'), false);
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$": expected a single Boolean result
+
+SELECT json_path_query_array(parse_json('{}'), '$[', parse_json('{}'), true);
+
+Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "$[": unterminated subscript
+
+SELECT json_path_query_array(parse_json('[1]'), '$[0,$missing]', parse_json('{}'), true);
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$[0,$missing]": undefined JSONPath variable "missing"
+
+SELECT json_path_exists(parse_json('{}'), '$', parse_json('[]'), true);
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$": variables must be a JSON object
+
+SELECT json_path_match(parse_json('{}'), '$', parse_json('{}'), 'true');
+
+Error: 3000(PlanQuery), Failed to plan SQL: Error during planning: json_path_match expects a JSON value, a string path, an optional JSON variables object and an optional Boolean silent flag
+
+SELECT json_path_query_array(parse_json('{}'), '$', parse_json('{}'), NULL) IS NULL AS null_flag;
+
++-----------+
+| null_flag |
++-----------+
+| true      |
++-----------+
+
+CREATE TABLE silent_paths (
+    ts TIMESTAMP TIME INDEX,
+    j JSON2(max_auto_expanded_paths=0),
+    params JSON2,
+    quiet BOOLEAN
+) WITH (append_mode='true');
+
+Affected Rows: 0
+
+INSERT INTO silent_paths VALUES
+    (1, '{"a":[1,"bad",2]}', '{"start":0}', true),
+    (2, '{"a":[1,0]}', '{"start":1}', false),
+    (3, '{"a":[1]}', '{"start":0}', NULL),
+    (4, '{"a":["bad",1]}', '{"start":0}', true),
+    (5, '{"a":[1]}', NULL, true),
+    (6, NULL, '{}', true);
+
+Affected Rows: 6
+
+SELECT ts, json_to_string(json_path_query_array(j, 'strict $.a[$start to last].number()', params, quiet)) AS items,
+       json_path_exists(j, 'strict $.a[$start to last].number()', params, quiet) AS found,
+       json_path_match(j, 'strict $.a[$start to last].number().boolean()', params, quiet) AS truth
+FROM silent_paths ORDER BY ts;
+
++-------------------------+-------+-------+-------+
+| ts                      | items | found | truth |
++-------------------------+-------+-------+-------+
+| 1970-01-01T00:00:00.001 | [1]   |       | true  |
+| 1970-01-01T00:00:00.002 | [0]   | true  | false |
+| 1970-01-01T00:00:00.003 |       |       |       |
+| 1970-01-01T00:00:00.004 | []    |       |       |
+| 1970-01-01T00:00:00.005 |       |       |       |
+| 1970-01-01T00:00:00.006 |       |       |       |
++-------------------------+-------+-------+-------+
+
+ADMIN FLUSH_TABLE('silent_paths');
+
++-----------------------------------+
+| ADMIN FLUSH_TABLE('silent_paths') |
++-----------------------------------+
+| 0                                 |
++-----------------------------------+
+
+SELECT ts, json_to_string(json_path_query(j, 'strict $.a[$start to last].number()', params, quiet)) AS item
+FROM silent_paths ORDER BY ts;
+
++-------------------------+------+
+| ts                      | item |
++-------------------------+------+
+| 1970-01-01T00:00:00.001 | 1    |
+| 1970-01-01T00:00:00.002 | 0    |
++-------------------------+------+
+
+-- The flag is per row, even with a cached constant path.
+SELECT json_path_exists(j, 'strict $.missing', params, quiet) FROM silent_paths;
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "strict $.missing": object has no member "missing"
+
+DROP TABLE silent_paths;
+
+Affected Rows: 0
+
