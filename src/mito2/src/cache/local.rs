@@ -46,6 +46,7 @@ use common_telemetry::{error, info, warn};
 use futures::Stream;
 use moka::notification::RemovalCause;
 use object_store::{ATOMIC_WRITE_DIR, ErrorKind, ObjectStore};
+use prometheus::IntCounter;
 use snafu::{Location, OptionExt, ResultExt, Snafu};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -1007,41 +1008,46 @@ impl ReaderState {
             gate.enter();
         }
         let started = Instant::now();
-        let mut buffer = vec![0; len];
-        let mut filled = 0;
-        while filled < len {
-            let offset = start + filled as u64;
-            match read_at(&self.file, &mut buffer[filled..], offset) {
-                Ok(0) => {
-                    LOCAL_FILE_CACHE_IO_DURATION_SECONDS
-                        .with_label_values(&["read"])
-                        .observe(started.elapsed().as_secs_f64());
-                    LOCAL_FILE_CACHE_IO_ERRORS_TOTAL
-                        .with_label_values(&["read"])
-                        .inc();
-                    return Err(io_error(io::Error::from(io::ErrorKind::UnexpectedEof)));
-                }
-                Ok(read) => filled += read,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => {
-                    LOCAL_FILE_CACHE_IO_DURATION_SECONDS
-                        .with_label_values(&["read"])
-                        .observe(started.elapsed().as_secs_f64());
-                    LOCAL_FILE_CACHE_IO_ERRORS_TOTAL
-                        .with_label_values(&["read"])
-                        .inc();
-                    return Err(io_error(error));
-                }
-            }
-        }
+        let transferred = LOCAL_FILE_CACHE_IO_BYTES_TOTAL.with_label_values(&["read"]);
+        let result = read_exact_at(&self.file, start, len, &transferred);
         LOCAL_FILE_CACHE_IO_DURATION_SECONDS
             .with_label_values(&["read"])
             .observe(started.elapsed().as_secs_f64());
-        LOCAL_FILE_CACHE_IO_BYTES_TOTAL
-            .with_label_values(&["read"])
-            .inc_by(len as u64);
-        Ok(Bytes::from(buffer))
+        if result.is_err() {
+            LOCAL_FILE_CACHE_IO_ERRORS_TOTAL
+                .with_label_values(&["read"])
+                .inc();
+        }
+        result.map_err(io_error)
     }
+}
+
+/// Reads exactly `len` bytes at `start`, retrying interruptions.
+///
+/// Bytes the kernel delivered are counted even when the read then fails.
+fn read_exact_at(
+    file: &File,
+    start: u64,
+    len: usize,
+    transferred: &IntCounter,
+) -> io::Result<Bytes> {
+    let mut buffer = vec![0; len];
+    let mut filled = 0;
+    let result = loop {
+        if filled == len {
+            break Ok(());
+        }
+        match read_at(file, &mut buffer[filled..], start + filled as u64) {
+            Ok(0) => break Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => break Err(error),
+        }
+    };
+    if filled > 0 {
+        transferred.inc_by(filled as u64);
+    }
+    result.map(|()| Bytes::from(buffer))
 }
 
 /// Reads at an absolute offset without moving the shared file position.
@@ -1172,24 +1178,20 @@ impl StagedFile {
     }
 
     fn append(&mut self, chunk: &[u8]) -> Result<(), LocalFileError> {
+        let Some(file) = self.file.as_mut() else {
+            // A closed writer touches no disk, so it fails before the operation is timed.
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe)).context(IoSnafu);
+        };
         let started = Instant::now();
-        let result = self
-            .file
-            .as_mut()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
-            .context(IoSnafu)?
-            .write_all(chunk)
-            .context(IoSnafu);
+        let transferred = LOCAL_FILE_CACHE_IO_BYTES_TOTAL.with_label_values(&["write"]);
+        let result = write_exact(file, chunk, &transferred).context(IoSnafu);
         LOCAL_FILE_CACHE_IO_DURATION_SECONDS
             .with_label_values(&["stage_write"])
             .observe(started.elapsed().as_secs_f64());
-        match &result {
-            Ok(()) => LOCAL_FILE_CACHE_IO_BYTES_TOTAL
-                .with_label_values(&["write"])
-                .inc_by(chunk.len() as u64),
-            Err(_) => LOCAL_FILE_CACHE_IO_ERRORS_TOTAL
+        if result.is_err() {
+            LOCAL_FILE_CACHE_IO_ERRORS_TOTAL
                 .with_label_values(&["stage_write"])
-                .inc(),
+                .inc();
         }
         result
     }
@@ -1249,6 +1251,27 @@ impl StagedFile {
         drop(self.file.take());
         Some((self.path.take()?, self.directory.clone()))
     }
+}
+
+/// Writes all of `chunk` like [`std::io::Write::write_all`] and counts the bytes the writer
+/// accepted, including the prefix of a failed write.
+fn write_exact(writer: &mut impl Write, chunk: &[u8], transferred: &IntCounter) -> io::Result<()> {
+    let mut written = 0;
+    let result = loop {
+        if written == chunk.len() {
+            break Ok(());
+        }
+        match writer.write(&chunk[written..]) {
+            Ok(0) => break Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(count) => written += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => break Err(error),
+        }
+    };
+    if written > 0 {
+        transferred.inc_by(written as u64);
+    }
+    result
 }
 
 impl Drop for StagedFile {
@@ -2377,6 +2400,84 @@ mod tests {
             reader.read_range(0..3).await,
             Err(LocalFileError::Io { .. })
         ));
+
+        // The kernel delivered one byte before the EOF, so that byte is counted even though the
+        // caller only sees the error. A fresh counter isolates this observation from other tests.
+        let transferred = IntCounter::new("read_exact_at_truncated", "test").unwrap();
+        let file = File::open(path(dir.path(), object)).unwrap();
+        let error = read_exact_at(&file, 0, 3, &transferred).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(transferred.get(), 1, "only the delivered prefix is counted");
+
+        // A complete read adds its bytes once.
+        let delivered = IntCounter::new("read_exact_at_success", "test").unwrap();
+        let bytes = read_exact_at(&file, 0, 1, &delivered).unwrap();
+        assert_eq!(bytes.as_ref(), b"a");
+        assert_eq!(delivered.get(), 1);
+    }
+
+    /// Replays scripted write results, so accounting is observed without a filesystem.
+    struct ScriptedWriter {
+        steps: std::collections::VecDeque<Result<usize, io::ErrorKind>>,
+        accepted: Vec<u8>,
+    }
+
+    impl ScriptedWriter {
+        fn new(steps: impl IntoIterator<Item = Result<usize, io::ErrorKind>>) -> Self {
+            Self {
+                steps: steps.into_iter().collect(),
+                accepted: Vec::new(),
+            }
+        }
+    }
+
+    impl Write for ScriptedWriter {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            match self.steps.pop_front().expect("the script ran out") {
+                Ok(count) => {
+                    let count = count.min(buffer.len());
+                    self.accepted.extend_from_slice(&buffer[..count]);
+                    Ok(count)
+                }
+                Err(kind) => Err(io::Error::from(kind)),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn staged_writes_credit_only_the_bytes_they_wrote() {
+        type Step = Result<usize, io::ErrorKind>;
+        // Each case is a write script, the bytes it must count, and the result the caller sees.
+        let cases: [(&[Step], u64, Option<io::ErrorKind>); 4] = [
+            (
+                &[Ok(2), Err(io::ErrorKind::Other)],
+                2,
+                Some(io::ErrorKind::Other),
+            ),
+            (&[Ok(4), Ok(0)], 4, Some(io::ErrorKind::WriteZero)),
+            (&[Err(io::ErrorKind::Other)], 0, Some(io::ErrorKind::Other)),
+            (
+                &[Ok(2), Err(io::ErrorKind::Interrupted), Ok(5), Ok(3)],
+                10,
+                None,
+            ),
+        ];
+
+        for (index, (script, bytes, expected)) in cases.into_iter().enumerate() {
+            let transferred = IntCounter::new("write_exact_case", "test").unwrap();
+            let mut writer = ScriptedWriter::new(script.iter().copied());
+            let result = write_exact(&mut writer, b"0123456789", &transferred);
+            match expected {
+                Some(kind) => assert_eq!(result.unwrap_err().kind(), kind),
+                None => assert!(result.is_ok(), "the write must complete"),
+            }
+            assert_eq!(transferred.get(), bytes, "case {index}");
+            assert_eq!(writer.accepted.len() as u64, bytes, "case {index}");
+        }
     }
 
     #[tokio::test]

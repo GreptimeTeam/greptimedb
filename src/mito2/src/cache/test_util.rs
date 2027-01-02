@@ -22,6 +22,8 @@ use std::sync::Arc;
 #[cfg(feature = "enterprise")]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "enterprise")]
+use tokio_util::sync::CancellationToken;
 
 use bytes::Bytes;
 use datatypes::arrow::array::{ArrayRef, Int64Array};
@@ -243,6 +245,8 @@ pub(crate) struct InMemoryRemoteCache {
     settled_streams: AtomicUsize,
     /// Engine-side terminal bypass outcomes recorded against this cache instance.
     bypass_outcomes: Mutex<Vec<(&'static str, &'static str)>>,
+    /// Cancellation a test requests as soon as the next write stream opens.
+    cancel_on_open: Mutex<Option<CancellationToken>>,
 }
 
 /// One batch read the cache was asked to answer.
@@ -268,6 +272,7 @@ impl Default for InMemoryRemoteCache {
             opened_streams: AtomicUsize::new(0),
             settled_streams: AtomicUsize::new(0),
             bypass_outcomes: Mutex::new(Vec::new()),
+            cancel_on_open: Mutex::new(None),
         }
     }
 }
@@ -319,6 +324,14 @@ impl InMemoryRemoteCache {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         *self.hold.lock().unwrap() = Some(receiver);
         sender
+    }
+
+    /// Requests `cancellation` when the next write stream opens, before it can take a frame.
+    ///
+    /// A stream is counted as opened on the writer's thread, so a test can stop an upload
+    /// deterministically after its stream exists and before it queues a `Finish`.
+    pub(crate) fn cancel_when_a_stream_opens(&self, cancellation: CancellationToken) {
+        *self.cancel_on_open.lock().unwrap() = Some(cancellation);
     }
 
     /// Returns every published object with its path.
@@ -553,6 +566,10 @@ impl RemoteCache for InMemoryRemoteCache {
 
     fn note_write_stream_opened(&self, _object: &CacheObject<'_>) {
         self.opened_streams.fetch_add(1, Ordering::Relaxed);
+        // Taken before any frame moves, so the owner stops before the stream can finish.
+        if let Some(cancellation) = self.cancel_on_open.lock().unwrap().take() {
+            cancellation.cancel();
+        }
     }
 
     fn note_write_stream_closed(&self, _object: &CacheObject<'_>) {

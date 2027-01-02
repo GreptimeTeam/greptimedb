@@ -2480,7 +2480,7 @@ mod tests {
     #[cfg(feature = "enterprise")]
     use crate::cache::remote_cache::RemoteCacheRef;
     #[cfg(feature = "enterprise")]
-    use crate::cache::test_util::InMemoryRemoteCache;
+    use crate::cache::test_util::{InMemoryRemoteCache, finished_size};
     #[cfg(feature = "enterprise")]
     use crate::engine::MitoEngine;
     #[cfg(feature = "enterprise")]
@@ -4161,7 +4161,8 @@ mod tests {
         engine: MitoEngine,
         region: MitoRegionRef,
         memory: Arc<InMemoryRemoteCache>,
-        written: DoFlushMemtablesResult,
+        /// The outputs of the flush, or the error that ended it before publication.
+        written: Result<DoFlushMemtablesResult, Error>,
         uncommitted: UncommittedSsts,
         /// Owns the data home the flush wrote to; dropped after the engine.
         _env: TestEnv,
@@ -4175,6 +4176,19 @@ mod tests {
         /// are raised so the flush streams its samples instead. `write_cache` uploads the parts
         /// through the region's local write cache rather than to the object store directly.
         async fn flush(
+            encode: bool,
+            write_cache: bool,
+            window: Option<&str>,
+            timestamp_millis: i64,
+        ) -> Self {
+            Self::flush_with(false, encode, write_cache, window, timestamp_millis).await
+        }
+
+        /// Like [Self::flush], but `cancel_samples` cancels the flush as soon as its first
+        /// shared-cache stream opens, before the upload can queue a `Finish`. Only that case
+        /// may return without outputs.
+        async fn flush_with(
+            cancel_samples: bool,
             encode: bool,
             write_cache: bool,
             window: Option<&str>,
@@ -4225,7 +4239,11 @@ mod tests {
             }
             region.version_control.freeze_mutable().unwrap();
 
+            let state = CancellableTaskState::new();
             let memory = Arc::new(InMemoryRemoteCache::default());
+            if cancel_samples {
+                memory.cancel_when_a_stream_opens(state.cancel_token());
+            }
             let cache: RemoteCacheRef = memory.clone();
             let write_cache = if write_cache {
                 // Narthex publishes a closed staging file with an atomic rename.
@@ -4259,12 +4277,15 @@ mod tests {
                 .do_flush_memtables(
                     &region.version(),
                     WriteOptions::default(),
-                    &CancellableTaskState::new(),
+                    &state,
                     &uncommitted,
                 )
-                .await
-                .unwrap();
-            assert_eq!(written.encoded_part_count > 0, encode);
+                .await;
+            if !cancel_samples {
+                // A positive flush must report its outputs instead of an error.
+                let outputs = written.as_ref().expect("the flush must complete");
+                assert_eq!(outputs.encoded_part_count > 0, encode);
+            }
             Self {
                 engine,
                 region,
@@ -4275,17 +4296,18 @@ mod tests {
             }
         }
 
+        /// The outputs of a flush that completed.
+        fn flushed(&self) -> &DoFlushMemtablesResult {
+            self.written.as_ref().expect("the flush completed")
+        }
+
         /// Compare against both inventories, including every file in an encoded flush.
         async fn store_parts(&self) -> ObjectParts {
             let layer = &self.region.access_layer;
             let dir = layer.build_region_dir(self.region.region_id);
+            let written = self.flushed();
             let mut parts = Vec::new();
-            for file in self
-                .written
-                .file_metas
-                .iter()
-                .chain(&self.written.series_indexes)
-            {
+            for file in written.file_metas.iter().chain(&written.series_indexes) {
                 for (path, size) in file.narthex_objects(&dir).unwrap() {
                     let bytes = layer.object_store().read(&path).await.unwrap().to_bytes();
                     assert_eq!(bytes.len() as u64, size);
@@ -4382,7 +4404,7 @@ mod tests {
     ) {
         // Both the fixed input timestamps and the test clock lie in the epoch window.
         let flush = CachedNarthexFlush::flush(encoded, staged, Some("36500d"), 1000).await;
-        assert_eq!(flush.written.encoded_part_count > 0, encoded);
+        assert_eq!(flush.flushed().encoded_part_count > 0, encoded);
         let parts = flush.store_parts().await;
         assert!(parts.iter().any(|(path, _)| path.ends_with(".samples")));
         assert!(parts.iter().any(|(path, _)| path.ends_with(".series")));
@@ -4417,6 +4439,45 @@ mod tests {
         let flush = CachedNarthexFlush::flush(encoded, false, None, now).await;
         assert!(!flush.store_parts().await.is_empty());
         flush.memory.assert_nothing_published().await;
+        flush.finish().await;
+    }
+
+    /// A cancelled encoded samples flush stops its resident cache copy between the stream open
+    /// and the `Finish`, so the shared cache never publishes that part.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_cancelled_narthex_flush_never_finishes_its_samples_stream() {
+        // The first shared-cache stream is the resident samples part, and the flush is cancelled
+        // as soon as it opens. A flush that dropped that cancellation token would not end the
+        // copy as cancelled.
+        let flush = CachedNarthexFlush::flush_with(true, true, false, Some("36500d"), 1000).await;
+        match &flush.written {
+            Err(Error::FlushCancelled { .. }) => {}
+            Err(error) => panic!("the flush must be cancelled, not failed: {error:?}"),
+            Ok(_) => panic!("the flush must be cancelled"),
+        }
+
+        assert!(
+            flush.memory.opened_streams() >= 1,
+            "the samples stream must open"
+        );
+        flush.memory.assert_nothing_published().await;
+        let outcomes = flush.memory.take_bypass_outcomes();
+        // One terminal outcome per opened stream, and every one of them a cancellation.
+        assert_eq!(outcomes.len(), flush.memory.opened_streams());
+        let cancelled = outcomes
+            .iter()
+            .filter(|(_, outcome)| *outcome == "cancelled")
+            .count();
+        assert_eq!(cancelled, outcomes.len(), "all streams are cancelled");
+        let cancelled_samples = outcomes
+            .iter()
+            .filter(|(kind, outcome)| *kind == "narthex_samples" && *outcome == "cancelled")
+            .count();
+        assert!(cancelled_samples >= 1, "the samples stream is cancelled");
+        for stream in flush.memory.streams() {
+            assert_eq!(finished_size(&stream), None);
+        }
         flush.finish().await;
     }
 }
