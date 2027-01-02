@@ -22349,12 +22349,9 @@ pub async fn test_elasticsearch_bulk_failures(store_type: StorageType) {
     .await;
     assert_eq!(res.status(), StatusCode::OK);
     let response: Value = serde_json::from_str(&res.text().await).unwrap();
-    let statuses: Vec<u64> = items(&response)
-        .iter()
-        .map(|(_, status, _)| *status)
-        .collect();
-    assert_eq!(statuses[1..], [201, 201], "{response}");
-    assert_ne!(statuses[0], 201, "{response}");
+    let split = items(&response);
+    assert!(split[0].1 >= 400 && !split[0].2.is_empty(), "{response}");
+    assert_eq!((split[1].1, split[2].1), (201, 201), "{response}");
     validate_data(
         "test_elasticsearch_bulk_failures_split",
         &client,
