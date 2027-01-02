@@ -1,0 +1,199 @@
+-- Typed JSON2 members and unexpanded arrays participate in one expression.
+CREATE TABLE json_path_samples (
+    ts TIMESTAMP TIME INDEX,
+    j JSON2(max_auto_expanded_paths=0, baseline BIGINT),
+    params JSON2
+) WITH (append_mode='true');
+
+Affected Rows: 0
+
+INSERT INTO json_path_samples VALUES
+    (1, '{"baseline":10,"values":[10,12,"15",null,"bad",6]}', '{"delta":3}'),
+    (2, '{"baseline":8,"values":[7,8,9]}', '{"delta":1}'),
+    (3, '{"baseline":0,"values":[]}', '{"delta":1}'),
+    (4, '{"baseline":1}', '{"delta":1}'),
+    (5, NULL, '{}');
+
+Affected Rows: 5
+
+SELECT ts,
+       json_to_string(json_path_query_first(j, '$.values.size()')) AS n,
+       json_to_string(json_path_query_array(j, '$.values[*].type()')) AS kinds,
+       json_to_string(json_path_query_array(j, '$.values[*] ? ((@.number() - $.baseline).abs() >= $delta)', params)) AS outliers,
+       json_to_string(json_path_query_first(j, '$.values[last / 2]')) AS middle_item
+FROM json_path_samples ORDER BY ts;
+
++-------------------------+---+-------------------------------------------------------+----------+-------------+
+| ts                      | n | kinds                                                 | outliers | middle_item |
++-------------------------+---+-------------------------------------------------------+----------+-------------+
+| 1970-01-01T00:00:00.001 | 6 | ["number","number","string","null","string","number"] | ["15",6] | "15"        |
+| 1970-01-01T00:00:00.002 | 3 | ["number","number","number"]                          | [7,9]    | 8           |
+| 1970-01-01T00:00:00.003 | 0 | []                                                    | []       |             |
+| 1970-01-01T00:00:00.004 |   | []                                                    | []       |             |
+| 1970-01-01T00:00:00.005 |   |                                                       |          |             |
++-------------------------+---+-------------------------------------------------------+----------+-------------+
+
+SELECT ts,
+       json_path_match(j, '$.baseline.boolean()', params) AS active,
+       json_to_string(json_path_query_array(j, '$.values[*] ? (@.string() starts with "1").string()')) AS starting_with_one,
+       json_to_string(json_path_query_first(j, '$delta.string()', params)) AS delta_text
+FROM json_path_samples ORDER BY ts;
+
++-------------------------+--------+-------------------+------------+
+| ts                      | active | starting_with_one | delta_text |
++-------------------------+--------+-------------------+------------+
+| 1970-01-01T00:00:00.001 | true   | ["10","12","15"]  | "3"        |
+| 1970-01-01T00:00:00.002 | true   | []                | "1"        |
+| 1970-01-01T00:00:00.003 | false  | []                | "1"        |
+| 1970-01-01T00:00:00.004 | true   | []                | "1"        |
+| 1970-01-01T00:00:00.005 |        |                   |            |
++-------------------------+--------+-------------------+------------+
+
+ADMIN FLUSH_TABLE('json_path_samples');
+
++----------------------------------------+
+| ADMIN FLUSH_TABLE('json_path_samples') |
++----------------------------------------+
+| 0                                      |
++----------------------------------------+
+
+SELECT ts,
+       json_to_string(json_path_query_first(j, '$.values.size()')) AS n,
+       json_to_string(json_path_query_array(j, '$.values[*].type()')) AS kinds,
+       json_to_string(json_path_query_array(j, '$.values[*] ? ((@.number() - $.baseline).abs() >= $delta)', params)) AS outliers,
+       json_to_string(json_path_query_first(j, '$.values[last / 2]')) AS middle_item
+FROM json_path_samples ORDER BY ts;
+
++-------------------------+---+-------------------------------------------------------+----------+-------------+
+| ts                      | n | kinds                                                 | outliers | middle_item |
++-------------------------+---+-------------------------------------------------------+----------+-------------+
+| 1970-01-01T00:00:00.001 | 6 | ["number","number","string","null","string","number"] | ["15",6] | "15"        |
+| 1970-01-01T00:00:00.002 | 3 | ["number","number","number"]                          | [7,9]    | 8           |
+| 1970-01-01T00:00:00.003 | 0 | []                                                    | []       |             |
+| 1970-01-01T00:00:00.004 |   | []                                                    | []       |             |
+| 1970-01-01T00:00:00.005 |   |                                                       |          |             |
++-------------------------+---+-------------------------------------------------------+----------+-------------+
+
+-- Conversion and arithmetic errors are unknown inside a predicate.
+SELECT ts,
+       json_path_exists(j, '$.values[*] ? ((@.number() > 0) is unknown)', params) AS invalid_sample,
+       json_path_match(j, '$.values.size() / $.baseline > 0', params) AS positive_ratio
+FROM json_path_samples ORDER BY ts;
+
++-------------------------+----------------+----------------+
+| ts                      | invalid_sample | positive_ratio |
++-------------------------+----------------+----------------+
+| 1970-01-01T00:00:00.001 | true           | true           |
+| 1970-01-01T00:00:00.002 | false          | true           |
+| 1970-01-01T00:00:00.003 | false          |                |
+| 1970-01-01T00:00:00.004 | false          |                |
+| 1970-01-01T00:00:00.005 |                |                |
++-------------------------+----------------+----------------+
+
+-- Boolean and string methods accept typed and unexpanded scalars.
+SELECT ts,
+       json_path_match(j, '$.baseline.boolean()', params) AS active,
+       json_to_string(json_path_query_array(j, '$.values[*] ? (@.string() starts with "1").string()')) AS starting_with_one,
+       json_to_string(json_path_query_first(j, '$delta.string()', params)) AS delta_text
+FROM json_path_samples ORDER BY ts;
+
++-------------------------+--------+-------------------+------------+
+| ts                      | active | starting_with_one | delta_text |
++-------------------------+--------+-------------------+------------+
+| 1970-01-01T00:00:00.001 | true   | ["10","12","15"]  | "3"        |
+| 1970-01-01T00:00:00.002 | true   | []                | "1"        |
+| 1970-01-01T00:00:00.003 | false  | []                | "1"        |
+| 1970-01-01T00:00:00.004 | true   | []                | "1"        |
+| 1970-01-01T00:00:00.005 |        |                   |            |
++-------------------------+--------+-------------------+------------+
+
+DROP TABLE json_path_samples;
+
+Affected Rows: 0
+
+SELECT json_to_string(json_path_query_array(parse_json('[-1.5,1.5,2.1]'), '$.integer()')) AS rounded,
+       json_to_string(json_path_query_first(parse_json('"9007199254740993"'), '$.bigint()+2')) AS exact_integer,
+       json_to_string(json_path_query_array(parse_json('["1.25","-1.25"]'), '$.decimal(3,1)')) AS decimals,
+       json_to_string(json_path_query_array(parse_json('[1.2,-1.2]'), '$.floor()')) AS floors,
+       json_to_string(json_path_query_array(parse_json('[1.2,-1.2]'), '$.ceiling()')) AS ceilings;
+
++----------+------------------+------------+--------+----------+
+| rounded  | exact_integer    | decimals   | floors | ceilings |
++----------+------------------+------------+--------+----------+
+| [-2,2,2] | 9007199254740995 | [1.3,-1.3] | [1,-2] | [2,-1]   |
++----------+------------------+------------+--------+----------+
+
+SELECT json_to_string(json_path_query_array(parse_json('[1,2,3]'), '-$[*]')) AS negated,
+       json_to_string(json_path_query_first(parse_json('"2.5"'), '($.double()+1)*2%4')) AS computed,
+       json_to_string(json_path_query_first(parse_json('null'), '0.1+0.2==0.3')) AS exact_fraction;
+
++------------+----------+----------------+
+| negated    | computed | exact_fraction |
++------------+----------+----------------+
+| [-1,-2,-3] | 3        | true           |
++------------+----------+----------------+
+
+-- Keep the fractional intermediate in binary JSON, not a floating-point display string.
+SELECT json_to_string(json_path_query_first(
+    json_path_query_first(parse_json('9007199254740993'), '$/2'), '$*2'
+)) AS exact_roundtrip;
+
++------------------+
+| exact_roundtrip  |
++------------------+
+| 9007199254740993 |
++------------------+
+
+-- A lax existence check only evaluates through the first complete match.
+SELECT json_path_exists(parse_json('[1,"bad"]'), '$[*].integer()', parse_json('{}')) AS found,
+       json_path_match(parse_json('[1,"bad"]'), 'strict exists($[*].integer())', parse_json('{}')) AS strict_result,
+       json_path_exists(parse_json('[1]'), '$[0,1/0]', parse_json('{}')) AS first_bound;
+
++-------+---------------+-------------+
+| found | strict_result | first_bound |
++-------+---------------+-------------+
+| true  |               | true        |
++-------+---------------+-------------+
+
+SELECT json_to_string(json_path_query_array(parse_json('["y","TR","off",0,2,false]'), '$.boolean()')) AS flags,
+       json_to_string(json_path_query_array(parse_json('["yes","o",null,"2",-1]'), '$[*] ? ((@.boolean() == true) is unknown)')) AS invalid_flags,
+       json_to_string(json_path_query_first(parse_json('9007199254740993'), '($/2).string()')) AS exact_text;
+
++------------------------------------+----------------+----------------------+
+| flags                              | invalid_flags  | exact_text           |
++------------------------------------+----------------+----------------------+
+| [true,true,false,false,true,false] | ["o",null,"2"] | "4503599627370496.5" |
++------------------------------------+----------------+----------------------+
+
+SELECT json_path_query_first(parse_json('"o"'), '$.boolean()');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$.boolean()": invalid input for boolean()
+
+SELECT json_path_query_first(parse_json('null'), '$.string()');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$.string()": string() requires a string, Boolean or number
+
+SELECT json_path_query_first(parse_json('1'), 'strict $.size()');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "strict $.size()": size() requires an array
+
+SELECT json_path_query_array(parse_json('[1,2]'), '$[*]+1');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$[*]+1": arithmetic requires a single numeric operand
+
+SELECT json_path_query_first(parse_json('0'), '1/$');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "1/$": division by zero
+
+SELECT json_path_query_first(parse_json('[1,"oops"]'), '$[*].number()');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$[*].number()": expected a finite number in decimal range
+
+SELECT json_path_query_array(parse_json('2147483648'), '$.integer()');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$.integer()": numeric result out of range
+
+SELECT json_path_query_array(parse_json('{}'), '$.missing.unknown()');
+
+Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "$.missing.unknown()": unsupported item method "unknown"
+

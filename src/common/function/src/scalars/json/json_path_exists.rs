@@ -16,13 +16,15 @@ use std::fmt::{self, Display};
 use std::sync::Arc;
 
 use arrow::compute;
+use arrow_schema::FieldRef;
 use datafusion_common::DataFusionError;
 use datafusion_common::arrow::array::{Array, AsArray, BooleanBuilder};
 use datafusion_common::arrow::datatypes::DataType;
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, Signature};
+use datafusion_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, Signature};
 
 use crate::function::{Function, extract_args};
 use crate::helper;
+use crate::scalars::json::json_path_query::JsonPathCheck;
 
 /// Check if the given JSON data contains the given JSON path.
 #[derive(Clone, Debug)]
@@ -33,10 +35,10 @@ pub(crate) struct JsonPathExistsFunction {
 impl Default for JsonPathExistsFunction {
     fn default() -> Self {
         Self {
-            signature: helper::one_of_sigs2(
+            signature: JsonPathCheck::signature(helper::one_of_sigs2(
                 vec![DataType::Binary, DataType::BinaryView, DataType::Null],
                 vec![DataType::Utf8, DataType::Utf8View, DataType::Null],
-            ),
+            )),
         }
     }
 }
@@ -52,6 +54,13 @@ impl Function for JsonPathExistsFunction {
         Ok(DataType::Boolean)
     }
 
+    fn return_field_from_args(
+        &self,
+        args: ReturnFieldArgs<'_>,
+    ) -> datafusion_common::Result<FieldRef> {
+        JsonPathCheck::return_field(NAME, args)
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }
@@ -60,6 +69,9 @@ impl Function for JsonPathExistsFunction {
         &self,
         args: ScalarFunctionArgs,
     ) -> datafusion_common::Result<ColumnarValue> {
+        if args.args.len() == 3 {
+            return JsonPathCheck::Exists.invoke(NAME, args);
+        }
         let [jsons, paths] = extract_args(self.name(), &args)?;
 
         let size = jsons.len();

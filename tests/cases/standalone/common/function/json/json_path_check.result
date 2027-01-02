@@ -1,0 +1,125 @@
+-- Two arguments retain the JSONB dialect and its existing null/error behavior.
+SELECT json_path_exists(parse_json('[1,2]'), '[0]') AS relative_path,
+       json_path_match(parse_json('{}'), '$[') AS bad_path,
+       json_path_match(parse_json('null'), '$ == null') AS legacy_null;
+
++---------------+----------+-------------+
+| relative_path | bad_path | legacy_null |
++---------------+----------+-------------+
+| true          |          |             |
++---------------+----------+-------------+
+
+-- Passing a variables object selects SQL/JSON semantics, including when empty.
+SELECT json_path_exists(parse_json('1'), '$ > 2', parse_json('{}')) AS has_false,
+       json_path_match(parse_json('1'), '$ > 2', parse_json('{}')) AS is_true,
+       json_path_exists(parse_json('{}'), 'strict $.x == 1', parse_json('{}')) AS has_unknown,
+       json_path_match(parse_json('{}'), 'strict $.x == 1', parse_json('{}')) AS unknown_value,
+       json_path_match(parse_json('null'), '$ == null', parse_json('{}')) AS explicit_null;
+
++-----------+---------+-------------+---------------+---------------+
+| has_false | is_true | has_unknown | unknown_value | explicit_null |
++-----------+---------+-------------+---------------+---------------+
+| true      | false   | true        |               | true          |
++-----------+---------+-------------+---------------+---------------+
+
+CREATE TABLE json_path_checks (
+    ts TIMESTAMP TIME INDEX,
+    j JSON2(max_auto_expanded_paths=0, active BOOLEAN),
+    params JSON2
+) WITH (append_mode='true');
+
+Affected Rows: 0
+
+INSERT INTO json_path_checks VALUES
+    (1, '{"active":true,"events":[{"n":1},{"n":5}]}', '{"min":3}'),
+    (2, '{"active":false,"events":[{"n":5}]}', '{"min":7}'),
+    (3, '{"active":null,"events":[]}', '{}'),
+    (4, '{"active":true,"events":[{"n":2}]}', NULL),
+    (5, NULL, '{"min":1}');
+
+Affected Rows: 5
+
+SELECT ts,
+       json_path_exists(j, '$.events[*] ? (@.n > $min)', params) AS has_event,
+       json_path_match(j, '$.events[*].n > $min', parse_json('{"min":4}')) AS above_four,
+       json_path_match(j, '$.active', parse_json('{}')) AS active
+FROM json_path_checks ORDER BY ts;
+
++-------------------------+-----------+------------+--------+
+| ts                      | has_event | above_four | active |
++-------------------------+-----------+------------+--------+
+| 1970-01-01T00:00:00.001 | true      | true       | true   |
+| 1970-01-01T00:00:00.002 | false     | true       | false  |
+| 1970-01-01T00:00:00.003 | false     | false      |        |
+| 1970-01-01T00:00:00.004 |           | false      | true   |
+| 1970-01-01T00:00:00.005 |           |            |        |
++-------------------------+-----------+------------+--------+
+
+ADMIN FLUSH_TABLE('json_path_checks');
+
++---------------------------------------+
+| ADMIN FLUSH_TABLE('json_path_checks') |
++---------------------------------------+
+| 0                                     |
++---------------------------------------+
+
+SELECT ts FROM json_path_checks
+WHERE json_path_exists(j, '$.events[*] ? (@.n > $min)', params)
+  AND json_path_match(j, '$.active', parse_json('{}'))
+ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
++-------------------------+
+
+-- Change the compiled predicate per row; NULL arguments suppress evaluation.
+SELECT ts, json_path_match(j, CASE WHEN ts = 1 THEN '$.events[*].n > $min'
+                                   WHEN ts = 2 THEN '$.active'
+                                   WHEN ts = 3 THEN NULL
+                                   ELSE '$[' END, params) AS matched
+FROM json_path_checks ORDER BY ts;
+
++-------------------------+---------+
+| ts                      | matched |
++-------------------------+---------+
+| 1970-01-01T00:00:00.001 | true    |
+| 1970-01-01T00:00:00.002 | false   |
+| 1970-01-01T00:00:00.003 |         |
+| 1970-01-01T00:00:00.004 |         |
+| 1970-01-01T00:00:00.005 |         |
++-------------------------+---------+
+
+DROP TABLE json_path_checks;
+
+Affected Rows: 0
+
+SELECT json_path_match(parse_json('[]'), '$[*]', parse_json('{}'));
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$[*]": expected a single Boolean result
+
+SELECT json_path_match(parse_json('[true,false]'), '$[*]', parse_json('{}'));
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$[*]": expected a single Boolean result
+
+SELECT json_path_match(parse_json('1'), '$', parse_json('{}'));
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$": expected a single Boolean result
+
+SELECT json_path_exists(parse_json('{}'), 'strict $.x', parse_json('{}'));
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "strict $.x": object has no member "x"
+
+SELECT json_path_match(parse_json('{}'), '$[', parse_json('{}'));
+
+Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "$[": unterminated subscript
+
+SELECT json_path_exists(parse_json('{}'), '$', parse_json('[]'));
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$": variables must be a JSON object
+
+SELECT json_path_match(parse_json('{}'), '$ == $missing', parse_json('{}'));
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$ == $missing": undefined JSONPath variable "missing"
+
