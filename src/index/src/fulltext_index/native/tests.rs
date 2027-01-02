@@ -29,6 +29,54 @@ fn assert_invalid<T>(result: Result<T>) {
 }
 
 #[tokio::test]
+async fn reuses_frames_in_the_footer_read() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use common_base::range_read::{Metadata, RangeReader};
+
+    struct Source {
+        blob: Vec<u8>,
+        reads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl RangeReader for Source {
+        async fn metadata(&self) -> std::io::Result<Metadata> {
+            self.blob.metadata().await
+        }
+
+        async fn read(&self, range: std::ops::Range<u64>) -> std::io::Result<bytes::Bytes> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.blob.read(range).await
+        }
+    }
+
+    // Enough direct postings to place the first frame outside the footer read.
+    let mut writer = NativeIndexWriter::new(true, MAX_TERM_BUDGET);
+    let terms: String = (0..40).map(|i| format!("term{i:02} ")).collect();
+    for _ in 0..DIRECT_MIN_ROWS {
+        writer.push(&terms).unwrap();
+    }
+    writer.push("zulu").unwrap();
+    let source = Source {
+        blob: writer.finish().unwrap(),
+        reads: AtomicUsize::new(0),
+    };
+    let reader = NativeIndexReader::open(&source, DIRECT_MIN_ROWS as usize + 1)
+        .await
+        .unwrap();
+    assert_eq!(reader.find("term39").await.unwrap().len(), DIRECT_MIN_ROWS);
+    assert_eq!(
+        reader.find("zulu").await.unwrap(),
+        RoaringBitmap::from_iter([DIRECT_MIN_ROWS as u32])
+    );
+    // The direct frame, block header and packed postings all fit in the tail.
+    assert_eq!(source.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(reader.find("term00").await.unwrap().len(), DIRECT_MIN_ROWS);
+    assert_eq!(source.reads.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn roundtrip_across_segments_and_direct_terms() {
     for case_sensitive in [false, true] {
         let mut writer = NativeIndexWriter::new(case_sensitive, MAX_TERM_BUDGET);
