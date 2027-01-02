@@ -2757,6 +2757,18 @@ impl SimpleFilterContext {
                                 None => return None,
                             }
                         };
+                        // The prefilter reads the file's columns by name, and a
+                        // renamed column keeps its old name in the SST.
+                        let maybe_filter = match maybe_filter {
+                            MaybeFilter::Filter(filter)
+                                if filter.column_name() != sst_column.column_schema.name =>
+                            {
+                                MaybeFilter::Filter(
+                                    filter.with_column_name(sst_column.column_schema.name.clone()),
+                                )
+                            }
+                            maybe_filter => maybe_filter,
+                        };
                         (column, maybe_filter)
                     }
                     None => {
@@ -2784,22 +2796,6 @@ impl SimpleFilterContext {
             semantic_type: column_metadata.semantic_type,
             leaf: None,
         })
-    }
-
-    /// Points the filter at the column that holds `column_id` in the file, as the
-    /// prefilter reads file columns by name. Returns false if the file has no such
-    /// column.
-    pub(crate) fn bind_file_column(&mut self, read_format: &FlatReadFormat) -> bool {
-        let MaybeFilter::Filter(filter) = &mut self.filter else {
-            return true;
-        };
-        let Some(name) = read_format.file_column_name(self.column_id) else {
-            return false;
-        };
-        if filter.column_name() != name {
-            filter.set_column_name(name.to_string());
-        }
-        true
     }
 
     /// Returns the JSON2 leaf binding this filter reads, if rewritten.
@@ -2922,8 +2918,7 @@ impl PhysicalFilterContext {
                 leaf: Some(binding.clone()),
             });
         }
-        let column_metadata =
-            Self::validated_column(sst_meta, expected_meta, read_format, &column_name)?;
+        let column_metadata = Self::validated_column(sst_meta, expected_meta, &column_name)?;
 
         // The column must be present in the projected arrow schema for the
         // prefilter to be able to read it.
@@ -2975,8 +2970,7 @@ impl PhysicalFilterContext {
         // The columns a dynamic filter may reference are fixed when it is created, so
         // they decide admission before any expression is published.
         let column_name = Self::single_dynamic_column(handle)?;
-        let column_metadata =
-            Self::validated_column(sst_meta, expected_meta, read_format, &column_name)?;
+        let column_metadata = Self::validated_column(sst_meta, expected_meta, &column_name)?;
         let (_, field) = read_format.arrow_schema().column_with_name(&column_name)?;
         // The prefilter batch must carry the type the producer built its expression
         // against. A changed type (an altered column, or a tag column that the flat
@@ -3063,18 +3057,6 @@ impl PhysicalFilterContext {
     /// Resolves the column a filter reads after checking that the SST and the expected
     /// metadata agree on its identity (id and name) and type.
     fn validated_column<'a>(
-        sst_meta: &'a RegionMetadataRef,
-        expected_meta: Option<&'a RegionMetadata>,
-        read_format: &FlatReadFormat,
-        column_name: &str,
-    ) -> Option<&'a ColumnMetadata> {
-        let column = Self::validated_metadata_column(sst_meta, expected_meta, column_name)?;
-        // A rewritten flat SST can keep the old names of its input files, so the file
-        // column of this id may carry another name, or the name of another column.
-        (read_format.file_column_name(column.column_id) == Some(column_name)).then_some(column)
-    }
-
-    fn validated_metadata_column<'a>(
         sst_meta: &'a RegionMetadataRef,
         expected_meta: Option<&'a RegionMetadata>,
         column_name: &str,
@@ -6571,7 +6553,6 @@ mod tests {
             PhysicalFilterContext::validated_column(
                 &Arc::new(sst_metadata),
                 Some(metadata.as_ref()),
-                &read_format,
                 "field_0"
             )
             .is_none()

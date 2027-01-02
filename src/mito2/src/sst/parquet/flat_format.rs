@@ -106,11 +106,35 @@ impl FlatWriteFormat {
     pub(crate) fn convert_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         debug_assert_eq!(batch.num_columns(), self.arrow_schema.fields().len());
 
+        let batch = self.with_sst_column_names(batch)?;
         let Some(override_sequence) = self.override_sequence else {
-            return Ok(batch.clone());
+            return Ok(batch);
         };
 
-        replace_sequence_column(batch, override_sequence)
+        replace_sequence_column(&batch, override_sequence)
+    }
+
+    /// Renames the columns of `batch` to the names in the region metadata, keeping
+    /// their types and field metadata. Compaction passes through the batches of
+    /// its input files, which keep the names they had before a column rename,
+    /// while readers resolve columns by the names in the SST metadata.
+    fn with_sst_column_names(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        let schema = batch.schema();
+        let names = self.arrow_schema.fields().iter().map(|field| field.name());
+        if schema.fields().iter().map(|field| field.name()).eq(names) {
+            return Ok(batch.clone());
+        }
+        let fields: Vec<_> = schema
+            .fields()
+            .iter()
+            .zip(self.arrow_schema.fields())
+            .map(|(field, sst_field)| field.as_ref().clone().with_name(sst_field.name()))
+            .collect();
+        RecordBatch::try_new(
+            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+            batch.columns().to_vec(),
+        )
+        .context(NewRecordBatchSnafu)
     }
 }
 
@@ -423,24 +447,6 @@ impl FlatReadFormat {
                 .field_id_to_projected_index()
                 .get(&column_id)
                 .copied(),
-        }
-    }
-
-    /// Returns the name of the file column that holds `column_id`. A rewritten flat
-    /// SST keeps the names of its input batches, which can differ from the names
-    /// in its metadata after a column rename.
-    pub(crate) fn file_column_name(&self, column_id: ColumnId) -> Option<&str> {
-        match &self.parquet_adapter {
-            ParquetAdapter::Flat(p) => p
-                .column_id_to_sst_index
-                .get(&column_id)
-                .and_then(|index| p.arrow_schema.fields().get(*index))
-                .map(|field| field.name().as_str()),
-            ParquetAdapter::PrimaryKeyToFlat(p) => p
-                .format
-                .metadata()
-                .column_by_id(column_id)
-                .map(|column| column.column_schema.name.as_str()),
         }
     }
 

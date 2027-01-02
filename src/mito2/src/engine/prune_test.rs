@@ -477,9 +477,8 @@ async fn test_scan_filter_field_after_delete_with_format(flat_format: bool) {
 }
 
 /// Renames fields through `SyncColumns` after a flush, compacts, then restores
-/// the names. Each SST keeps the old names of its columns: a flushed SST in its
-/// metadata, a compacted flat SST in its file schema. The prefilter must read
-/// each filter's column by id.
+/// the names. A flushed SST keeps the old names, and compaction must write the
+/// new ones, so the prefilter has to read each filter's column by id.
 #[rstest::rstest]
 #[case::swap_names(true, true)]
 #[case::new_name(false, true)]
