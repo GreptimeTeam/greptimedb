@@ -75,6 +75,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::Arc;
@@ -104,7 +105,7 @@ use crate::series::samples::{
     DenseSamplesRef, FieldSpec, HistogramSamples, Samples, Series, SeriesFields, SeriesSchema,
 };
 use crate::series::time::{EvalGrid, GridRun, GridSpan, GridSpec, TimeAxis};
-use crate::series::{Label, SeriesLabels, invalid_series};
+use crate::series::{LabelNames, SeriesLabelBatch, SeriesLabels, invalid_series};
 
 const LAYOUT: &str = "greptime.series.layout";
 const CONTENT: &str = "greptime.series.content";
@@ -1797,14 +1798,16 @@ fn measure_row(row: &FrameRow) -> Result<usize> {
             checked_offset(name.len())?;
             bytes = add_checked(bytes, name.len())?;
         }
-        checked_offset(metric.tags().len())?;
-        bytes = add_checked(bytes, mul_checked(metric.tags().len(), 16)?)?;
+        let mut count = 0usize;
         let mut names = 0usize;
         let mut values = 0usize;
-        for label in metric.tags() {
-            names = add_checked(names, label.name.len())?;
-            values = add_checked(values, label.value.len())?;
+        for (name, value) in metric.iter_tags() {
+            count += 1;
+            names = add_checked(names, name.len())?;
+            values = add_checked(values, value.len())?;
         }
+        checked_offset(count)?;
+        bytes = add_checked(bytes, mul_checked(count, 16)?)?;
         checked_offset(names)?;
         checked_offset(values)?;
         bytes = add_checked(bytes, names)?;
@@ -2272,11 +2275,12 @@ fn assemble_frame_batch(
                 .metric
                 .as_ref()
                 .ok_or_else(|| err("explicit labels missing"))?;
-            label_lengths.push(metric.tags().len());
-            for label in metric.tags() {
-                tag_names.push(label.name.as_ref());
-                tag_values.push(label.value.as_ref());
+            let before = tag_names.len();
+            for (name, value) in metric.iter_tags() {
+                tag_names.push(name);
+                tag_values.push(value);
             }
+            label_lengths.push(tag_names.len() - before);
         }
         let labels = struct_array(
             label_fields.clone(),
@@ -2791,16 +2795,9 @@ impl SeriesFrameDecoder {
         }
         let cols = batch.columns();
         let (names, labels) = explicit_label_columns(cols)?;
-        (0..batch.num_rows())
-            .map(|row| {
-                row_labels(
-                    names,
-                    labels,
-                    row,
-                    "null required aggregate state label",
-                    None,
-                )
-            })
+        label_views(names, labels, Arc::new(()))?
+            .into_iter()
+            .map(|view| view.ok_or_else(|| err("null required aggregate state label")))
             .collect()
     }
 
@@ -2819,13 +2816,14 @@ impl SeriesFrameDecoder {
         let time = down::<StructArray>(&cols[2], "time")?;
         let fields = down::<StructArray>(&cols[3], "fields")?;
         let (names, labels) = explicit_label_columns(cols)?;
+        let views = label_views(names, labels, Arc::new(()))?;
         let grid = self
             .schema
             .eval_grid
             .clone()
             .ok_or_else(|| err("an aggregate state frame needs an evaluation grid"))?;
         let mut rows = Vec::with_capacity(batch.num_rows());
-        for row in 0..batch.num_rows() {
+        for (row, view) in views.into_iter().enumerate() {
             if lasts.is_null(row) || time.is_null(row) || fields.is_null(row) || labels.is_null(row)
             {
                 return invalid_series("null required aggregate state parent");
@@ -2853,13 +2851,7 @@ impl SeriesFrameDecoder {
                 spans.push(GridSpan::new(start, len));
             }
             let axis = TimeAxis::from_grid_spans(grid.clone(), spans)?;
-            let metric = row_labels(
-                names,
-                labels,
-                row,
-                "null required aggregate state parent",
-                None,
-            )?;
+            let metric = view.ok_or_else(|| err("null required aggregate state parent"))?;
             let row_fields = fields.slice(row, 1);
             let validated = StateFieldsBatch::try_from_arrow(row_fields.clone(), state)?;
             if validated.len() != self.schema.fields.len() {
@@ -2912,6 +2904,15 @@ impl SeriesFrameDecoder {
     /// Every row is decoded before any chunk is built, so a structural defect in any row is
     /// reported ahead of an earlier row's chunk-level one.
     pub fn decode_raw(&self, batch: &RecordBatch) -> Result<Vec<RawSeriesChunk>> {
+        self.decode_raw_with_owner(batch, Arc::new(()))
+    }
+
+    /// [`Self::decode_raw`] whose explicit labels keep `owner` for as long as any of them is alive.
+    pub fn decode_raw_with_owner(
+        &self,
+        batch: &RecordBatch,
+        owner: Arc<dyn Any + Send + Sync>,
+    ) -> Result<Vec<RawSeriesChunk>> {
         if self.shape.content != FrameContent::Raw {
             return invalid_series("a raw frame decoder cannot read an evaluated frame");
         }
@@ -2926,6 +2927,9 @@ impl SeriesFrameDecoder {
             FrameLabelMode::Key => None,
             FrameLabelMode::Explicit => Some(explicit_label_columns(cols)?),
         };
+        let mut explicit = explicit
+            .map(|(names, labels)| label_views(names, labels, owner))
+            .transpose()?;
         let times = down::<ListArray>(time_struct.column(0), "timestamps")?;
         let time_values = down::<Int64Array>(times.values(), "timestamp values")?;
         let payloads = field_columns(fs)?;
@@ -2948,10 +2952,8 @@ impl SeriesFrameDecoder {
             let (time_start, positions) = list_range(times.value_offsets(), row)?;
             reject_nulls(time_values.nulls(), time_start, positions, "null timestamp")?;
             let metric = explicit
-                .map(|(names, labels)| {
-                    let previous = rows.last().and_then(|prev: &RawRow| prev.metric.as_ref());
-                    row_labels(names, labels, row, "null labels list", previous)
-                })
+                .as_mut()
+                .map(|views| views[row].take().ok_or_else(|| err("null labels list")))
                 .transpose()?;
             let samples = payloads
                 .iter()
@@ -2989,6 +2991,15 @@ impl SeriesFrameDecoder {
     /// positions, and whether this chunk closed the chain. A row that carries no position is kept, so
     /// a closing chunk with no value still reaches the consumer that has to see it.
     pub fn decode_evaluated(&self, batch: &RecordBatch) -> Result<Vec<(Series, bool)>> {
+        self.decode_evaluated_with_owner(batch, Arc::new(()))
+    }
+
+    /// [`Self::decode_evaluated`] whose labels keep `owner` for as long as any of them is alive.
+    pub fn decode_evaluated_with_owner(
+        &self,
+        batch: &RecordBatch,
+        owner: Arc<dyn Any + Send + Sync>,
+    ) -> Result<Vec<(Series, bool)>> {
         if self.shape.content != FrameContent::Evaluated {
             return invalid_series("an evaluated frame decoder cannot read a raw frame");
         }
@@ -3006,10 +3017,11 @@ impl SeriesFrameDecoder {
         // `series_frame_schema` refuses an evaluated frame in key mode, so every evaluated decoder
         // reads explicit labels.
         let (names, labels) = explicit_label_columns(cols)?;
+        let views = label_views(names, labels, owner)?;
         let spans_list = down::<ListArray>(time_struct.column(0), "spans")?;
         let payloads = field_columns(fs)?;
         let mut rows = Vec::with_capacity(batch.num_rows());
-        for row in 0..batch.num_rows() {
+        for (row, view) in views.into_iter().enumerate() {
             if lasts.is_null(row) || time_struct.is_null(row) || fs.is_null(row) {
                 return invalid_series("null required frame parent");
             }
@@ -3045,8 +3057,7 @@ impl SeriesFrameDecoder {
                     .checked_add(span.len())
                     .ok_or_else(|| err("grid span length overflow"))
             })?;
-            let previous = rows.last().map(|(metric, _, _, _)| metric);
-            let metric = row_labels(names, labels, row, "null labels list", previous)?;
+            let metric = view.ok_or_else(|| err("null labels list"))?;
             let samples = payloads
                 .iter()
                 .map(|payload| payload.samples(row, positions))
@@ -3264,59 +3275,100 @@ fn explicit_label_columns(cols: &[ArrayRef]) -> Result<(&StringArray, &ListArray
     ))
 }
 
-fn reuse_str(value: &str, previous: Option<&Arc<str>>) -> Arc<str> {
-    match previous {
-        Some(previous) if previous.as_ref() == value => Arc::clone(previous),
-        _ => Arc::from(value),
-    }
-}
-
-/// Decodes the labels of one explicit row, refusing a null label list with `null_list`.
+/// Decodes the labels of the rows of an explicit frame as views of one batch. A null label list gives
+/// `None`; a null name is an identity with no name.
 ///
-/// A null name is an identity with no name, which is how an aggregation that drops the metric name
-/// says so, not a malformed row.
-fn row_labels(
+/// The batch copies the label text. The arrays of a received frame can share one allocation, which
+/// labels that outlive the samples would otherwise keep.
+fn label_views(
     names: &StringArray,
     labels: &ListArray,
-    row: usize,
-    null_list: &str,
-    previous: Option<&SeriesLabels>,
-) -> Result<SeriesLabels> {
-    if labels.is_null(row) {
-        return invalid_series(null_list);
-    }
-    let values = labels.value(row);
-    let label_struct = down::<StructArray>(&values, "labels")?;
-    if label_struct.null_count() != 0 {
-        return invalid_series("null label struct element");
-    }
-    let label_names = down::<StringArray>(label_struct.column(0), "label names")?;
-    let label_values = down::<StringArray>(label_struct.column(1), "label values")?;
-    if label_names.null_count() != 0 || label_values.null_count() != 0 {
-        return invalid_series("null label element");
-    }
-    let previous_tags = match previous {
-        Some(previous) => previous.tags(),
-        None => &[],
-    };
-    let tags = (0..label_names.len())
-        .map(|i| {
-            let (previous_name, previous_value) = match previous_tags.get(i) {
-                Some(tag) => (Some(&tag.name), Some(&tag.value)),
-                None => (None, None),
-            };
-            Label {
-                name: reuse_str(label_names.value(i), previous_name),
-                value: reuse_str(label_values.value(i), previous_value),
+    owner: Arc<dyn Any + Send + Sync>,
+) -> Result<Vec<Option<SeriesLabels>>> {
+    let children = down::<StructArray>(labels.values(), "labels")?;
+    let label_names = down::<StringArray>(children.column(0), "label names")?;
+    let label_values = down::<StringArray>(children.column(1), "label values")?;
+    // A slice of a frame keeps the labels of every row in the child arrays.
+    let offsets = labels.value_offsets();
+    let base = offsets[0] as usize;
+    let count = offsets[labels.len()] as usize - base;
+    let mut seen: HashMap<&str, u32> = HashMap::new();
+    let mut distinct: Vec<&str> = Vec::new();
+    let mut cells: Vec<(u32, u32)> = Vec::with_capacity(count);
+    let mut row_ends = Vec::with_capacity(labels.len());
+    let mut previous = 0..0;
+    for row in 0..labels.len() {
+        let first = cells.len();
+        if !labels.is_null(row) {
+            let (start, len) = list_range(labels.value_offsets(), row)?;
+            reject_nulls(children.nulls(), start, len, "null label struct element")?;
+            reject_nulls(label_names.nulls(), start, len, "null label element")?;
+            reject_nulls(label_values.nulls(), start, len, "null label element")?;
+            for (at, slot) in (start..start + len).enumerate() {
+                let name = label_names.value(slot);
+                let same = cells[previous.clone()].get(at).map(|cell| cell.0);
+                let id = match same.filter(|&id| distinct[id as usize] == name) {
+                    Some(id) => id,
+                    None => *seen.entry(name).or_insert_with(|| {
+                        distinct.push(name);
+                        distinct.len() as u32 - 1
+                    }),
+                };
+                cells.push((id, (slot - base) as u32));
             }
+        }
+        previous = first..cells.len();
+        row_ends.push(cells.len() as u32);
+    }
+    let mut order: Vec<u32> = (0..distinct.len() as u32).collect();
+    order.sort_unstable_by_key(|&id| distinct[id as usize]);
+    let mut rank = vec![0; order.len()];
+    for (position, &id) in order.iter().enumerate() {
+        rank[id as usize] = position as u32;
+    }
+    cells
+        .iter_mut()
+        .for_each(|cell| cell.0 = rank[cell.0 as usize]);
+    let mut start = 0;
+    for &end in &row_ends {
+        let row = &mut cells[start..end as usize];
+        if !row.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+            row.sort_unstable();
+            if row.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return invalid_series("duplicate label name");
+            }
+        }
+        start = end as usize;
+    }
+    let sorted = order.iter().map(|&id| Arc::from(distinct[id as usize]));
+    let text = &label_values.value_offsets()[base..=base + count];
+    let text = text[0] as usize..text[count] as usize;
+    let lengths = (base..base + count).map(|slot| label_values.value_length(slot) as usize);
+    let values = arrow(StringArray::try_new(
+        OffsetBuffer::from_lengths(lengths),
+        Buffer::from(&label_values.value_data()[text]),
+        None,
+    ))?;
+    let batch = Arc::new(SeriesLabelBatch::from_cells(
+        LabelNames::try_new(sorted.collect())?,
+        row_ends,
+        cells,
+        values,
+        owner,
+    ));
+    let mut metric: Option<Arc<str>> = None;
+    (0..labels.len())
+        .map(|row| {
+            if labels.is_null(row) {
+                return Ok(None);
+            }
+            let name = (!names.is_null(row)).then(|| match &metric {
+                Some(last) if last.as_ref() == names.value(row) => last.clone(),
+                _ => metric.insert(Arc::from(names.value(row))).clone(),
+            });
+            SeriesLabels::from_batch(name, batch.clone(), row).map(Some)
         })
-        .collect();
-    let previous_name = match previous {
-        Some(previous) => previous.name.as_ref(),
-        None => None,
-    };
-    let name = (!names.is_null(row)).then(|| reuse_str(names.value(row), previous_name));
-    SeriesLabels::try_new(name, tags)
+        .collect()
 }
 
 /// One field's payload columns, borrowed and downcast once per batch.

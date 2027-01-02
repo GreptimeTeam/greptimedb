@@ -58,10 +58,12 @@ use store_api::region_engine::RawLabelSource;
 use super::*;
 use crate::extension_plan::series_execution::series_execution_plan;
 use crate::extension_plan::test_util::prepare_test_data;
-use crate::grid_series::render_label_set;
+use crate::grid_series::{label_set, render_label_set};
 use crate::native::execute::merge_workspace_bytes;
 use crate::vector_match::MatchingLabels;
-use common_query::series_frame::{pack_evaluated_series, pack_raw_series};
+use common_query::series_frame::{
+    pack_evaluated_series, pack_raw_series, unpack_evaluated_series, unpack_raw_series,
+};
 
 const GRID_START: i64 = 0;
 const GRID_STEP: i64 = 1_000;
@@ -2531,7 +2533,8 @@ async fn merge_inputs_waits_for_gated_input_before_publishing_identity() {
 async fn complete_disjoint_memory_does_not_grow_with_published_identity_history() {
     const IDENTITIES: usize = 2_000;
     const LABEL_VALUE_LEN: usize = 1_024;
-    const MEMORY_BUDGET: usize = 4 * 1024 * 1024;
+    // A queued series is charged for its labels, and the frame that it came in for its own.
+    const MEMORY_BUDGET: usize = 6 * 1024 * 1024;
     let fixture = labels(&"x".repeat(LABEL_VALUE_LEN));
     let steps = (0..IDENTITIES)
         .map(|index| {
@@ -2607,7 +2610,7 @@ async fn complete_disjoint_memory_does_not_grow_with_published_identity_history(
     );
 
     // Retaining every published key would hold at least the 2,000 host values of 1,019 bytes, over
-    // 1.9 MiB. The 4 MiB pool admits that, so the bound below is what catches it.
+    // 1.9 MiB. The 6 MiB pool admits that, so the bound below is what catches it.
     let retained_keys_lower_bound = IDENTITIES * (LABEL_VALUE_LEN - 5);
     assert!(retained_keys_lower_bound > MEMORY_BUDGET / 4);
     assert!(
@@ -5450,6 +5453,7 @@ async fn discarded_open_chain_is_validated_before_live_chain_routes() {
     const INVALID: &str = "evaluated series positions are not increasing across chunks";
     let doomed = labels_routed_to(0, 1).remove(0);
     let invalid = chunk(doomed.clone(), 0, 1, true);
+    let open_labels = frame_label_bytes(chunk(doomed.clone(), 0, 1, true)).await;
     let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
     let context = task_context(&pool);
     let switch = Arc::new(Switch::default());
@@ -5464,13 +5468,13 @@ async fn discarded_open_chain_is_validated_before_live_chain_routes() {
     let dropped_output = output(&plan, 0, &context);
     let mut kept_output = output(&plan, 1, &context);
     wait_until("valid prefix is flushed and child parks at gate", || {
-        pool.reserved() > 0 && child.polled[0].load(Ordering::SeqCst) >= 2
+        pool.reserved() > open_labels && child.polled[0].load(Ordering::SeqCst) >= 2
     })
     .await;
     drop(dropped_output);
     wait_until(
         "discarding destination releases prefix while gate stays closed",
-        || pool.reserved() == 0,
+        || pool.reserved() == open_labels,
     )
     .await;
     switch.open();
@@ -5515,11 +5519,21 @@ async fn discarded_open_chain_eof_is_still_an_error() {
     assert_eq!(0, pool.reserved());
 }
 
+/// The bytes that the labels of a frame of `chunk` alone take. `chunk` closes its series.
+async fn frame_label_bytes(chunk: (Series, bool)) -> usize {
+    let child = scripted(vec![vec![Step::chunk(chunk)]]);
+    let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
+    let frames = child.execute(0, task_context(&pool)).unwrap();
+    let mut decoded = unpack_evaluated_series(frames, None).unwrap();
+    decoded.next().await.unwrap().unwrap().0.metric.batch_size()
+}
+
 /// A closed output is skipped while the sibling output continues to receive its chains.
 #[tokio::test]
 async fn closing_destination_releases_an_open_chain_before_child_resumes() {
     let doomed = labels_routed_to(0, 1).remove(0);
     let survivor = labels_routed_to(1, 1).remove(0);
+    let open_labels = frame_label_bytes(chunk(doomed.clone(), 0, 1, true)).await;
     let switch = Arc::new(Switch::default());
     let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
     let context = task_context(&pool);
@@ -5535,13 +5549,14 @@ async fn closing_destination_releases_an_open_chain_before_child_resumes() {
     let dropped_output = output(&plan, 0, &context);
     let mut kept_output = output(&plan, 1, &context);
     wait_until("open chain is retained and child is gated", || {
-        pool.reserved() > 0
+        pool.reserved() > open_labels
     })
     .await;
     drop(dropped_output);
+    // The frame reader keeps the labels of the open chain to check the next chunk.
     wait_until(
         "open chain reservation is released while child remains gated",
-        || pool.reserved() == 0,
+        || pool.reserved() == open_labels,
     )
     .await;
     switch.open();
@@ -5623,10 +5638,9 @@ async fn sliced_chunk_memory_is_charged_by_rows_and_released_after_success_drop_
     let slices = sliced_chunks(labels("sliced"));
     // Each slice holds two of the four rows of one float buffer, so the pair holds four values --
     // thirty-two bytes of samples -- inside the descriptors they are wrapped in. A pool of four
-    // descriptors and four kilobytes of routing and merge metadata admits both slices, and is far
-    // below the two whole four-row allocations they are cut from.
+    // descriptors and five kilobytes of labels, routing and merge metadata admits both slices.
     let two_rows = 2 * std::mem::size_of::<f64>();
-    let success_budget = 4 * std::mem::size_of::<Series>() + 4 * 1024;
+    let success_budget = 4 * std::mem::size_of::<Series>() + 5 * 1024;
     let pool = Arc::new(GreedyMemoryPool::new(success_budget));
     let context = task_context(&pool);
     let plan = node(
@@ -6000,6 +6014,7 @@ async fn histogram_chain_slices_fit_a_budget_below_the_full_table_charge() {
         "internal handoff retains payload and histogram slice charges"
     );
     drop(chunks);
+    drop(series);
     drop(output);
     assert_eq!(
         0,
@@ -6057,8 +6072,10 @@ async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
         .unwrap();
     let mut probe_output = unpack_evaluated_series(probe_stream, None).unwrap();
     let mut decoded_slices = Vec::new();
+    let mut label_bytes = 0;
     for _ in 0..2 {
         let (series, _) = probe_output.next().await.unwrap().unwrap();
+        label_bytes += series.metric.batch_size();
         let histogram_segments = series
             .fields
             .iter()
@@ -6083,10 +6100,10 @@ async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
     }
     // The two chunks index the one shared table, so both reference the same slice of it. What the
     // read holds for them has to cover that payload twice over, and no more than the two series
-    // descriptors and the control state beside it.
+    // descriptors, the labels of their frames and the control state beside it.
     assert_eq!(decoded_slices[0], decoded_slices[1]);
     let table_payload = 2 * decoded_slices[0];
-    let ceiling = table_payload + 2 * std::mem::size_of::<Series>() + 1024;
+    let ceiling = table_payload + 2 * std::mem::size_of::<Series>() + label_bytes + 1024;
     drop(probe_output);
     assert!(
         pool.reserved() >= table_payload,
@@ -6235,7 +6252,11 @@ async fn dropping_a_raw_open_chain_cancels_and_releases_its_reservation() {
         || producer_stopped(&execution(&plan)),
     )
     .await;
-    assert_eq!(0, pool.reserved());
+    // A task is counted out before the last of what it holds is dropped.
+    wait_until("what the open chain reserved is released", || {
+        pool.reserved() == 0
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -6275,6 +6296,7 @@ async fn raw_chain_pool_refusal_releases_partial_reservation() {
 
 #[tokio::test]
 async fn raw_matching_routing_groups_by_match_key() {
+    const OUTPUTS: usize = 16;
     let with_zone = |zone: &str| {
         SeriesLabels::try_new(
             Some(Arc::from("m")),
@@ -6310,17 +6332,17 @@ async fn raw_matching_routing_groups_by_match_key() {
     let plan = Arc::new(
         raw_node_with_routing(
             child,
-            3,
+            OUTPUTS,
             SeriesRouting::Matching(MatchingLabels::On(vec![Arc::from("host")])),
         )
         .expect("raw matching routing is accepted"),
     );
     let context = task_context(&Arc::new(GreedyMemoryPool::new(8 << 20)));
     let matching = Routing::with_policy(
-        3,
+        OUTPUTS,
         SeriesRouting::Matching(MatchingLabels::On(vec![Arc::from("host")])),
     );
-    let primary = Routing::with_policy(3, SeriesRouting::RawPrimaryKey);
+    let primary = Routing::with_policy(OUTPUTS, SeriesRouting::RawPrimaryKey);
     let expected_owner = matching.output_labels(&with_zone("a"));
     // Both match keys have host=h, while the primary keys ka/kb route separately. Comparing
     // to the positive match-key owner therefore fails if this accidentally routes by primary key.

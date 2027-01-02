@@ -23656,9 +23656,27 @@ async fn setup_time_split_database(instance: &Arc<Instance>, db: &str, narthex: 
     }
 }
 
-/// `(time, labels without __name__, value)` of `query` over `[60s, 600s]` in `db`, and whether
-/// the plan ran on the native route.
+/// [`time_split_named_rows`] without `__name__`, which the default route also publishes.
 async fn time_split_rows(
+    instance: &Arc<Instance>,
+    db: &str,
+    native: bool,
+    query: &str,
+) -> (
+    Vec<(i64, std::collections::BTreeMap<String, String>, f64)>,
+    bool,
+) {
+    let (mut rows, ran_natively) = time_split_named_rows(instance, db, native, query).await;
+    for (_, labels, _) in &mut rows {
+        labels.remove("__name__");
+    }
+    rows.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
+    (rows, ran_natively)
+}
+
+/// `(time, labels, value)` of `query` over `[60s, 600s]` in `db`, and whether the plan ran on the
+/// native route.
+async fn time_split_named_rows(
     instance: &Arc<Instance>,
     db: &str,
     native: bool,
@@ -23687,11 +23705,7 @@ async fn time_split_rows(
             .iter()
             .any(|node| node.name() == "FusedSeriesExec")
     });
-    let (_, mut rows) = native_labelled_rows(output).await;
-    for (_, labels, _) in &mut rows {
-        labels.remove("__name__");
-    }
-    rows.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
+    let (_, rows) = native_labelled_rows(output).await;
     (rows, ran_natively)
 }
 
@@ -23781,6 +23795,398 @@ async fn distributed_native_promql_over_a_time_partitioned_narthex_table_matches
         .build(false)
         .await;
     assert_time_split_narthex_matches_reference(cluster.fe_instance()).await;
+}
+
+/// Creates `wide_a`, `wide_b` and `wide_info` in `db` on one physical metric table with many tags
+/// that most series lack. With `narthex`, the physical table has two regions split by `pod`.
+/// Otherwise it is a default-storage reference in one region.
+async fn setup_wide_label_database(instance: &Arc<Instance>, db: &str, narthex: bool) {
+    execute_all(
+        instance,
+        &format!("CREATE DATABASE {db}"),
+        QueryContext::arc(),
+    )
+    .await;
+    let ctx = Arc::new(QueryContext::with_db_name(Some(db)));
+    let wide = (0..40).map(|i| format!("label_{i:02}")).collect::<Vec<_>>();
+    let keys = ["job", "pod"]
+        .into_iter()
+        .chain(wide.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+    let columns = format!(
+        "{}, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY({})",
+        keys.iter()
+            .map(|key| format!("{key} STRING"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        keys.join(", ")
+    );
+    if narthex {
+        crate::test_util::create_legacy_narthex_table(
+            instance,
+            &format!(
+                "CREATE TABLE phy ({columns}) PARTITION ON COLUMNS (pod) (pod < 'p4', pod >= 'p4') \
+                 ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')"
+            ),
+            ctx.clone(),
+        )
+        .await;
+    } else {
+        execute_all(
+            instance,
+            &format!(
+                "CREATE TABLE phy ({columns}) ENGINE=metric WITH ('physical_metric_table'='true')"
+            ),
+            ctx.clone(),
+        )
+        .await;
+    }
+    for metric in ["wide_a", "wide_b", "wide_info", "wide_empty"] {
+        execute_all(
+            instance,
+            &format!(
+                "CREATE TABLE {metric} ({columns}) ENGINE=metric WITH ('on_physical_table'='phy')"
+            ),
+            ctx.clone(),
+        )
+        .await;
+    }
+    // `wide_a` has two series per pod that differ in one wide label only. `wide_info` has one
+    // series per pod, except for two on `p7`, which make a match on `pod` ambiguous.
+    for (times, flush) in [(0u32..=300, true), (330..=600, false)] {
+        for (metric, scale) in [("wide_a", 1), ("wide_b", 2), ("wide_info", 0)] {
+            for pod in 0..8usize {
+                let copies = match metric {
+                    "wide_a" => 2,
+                    "wide_info" if pod == 7 => 2,
+                    _ => 1,
+                };
+                for copy in 0..copies {
+                    let label = &wide[pod * 2 + copy];
+                    let rows = times
+                        .clone()
+                        .step_by(30)
+                        .map(|t| {
+                            let value = if scale == 0 {
+                                1
+                            } else {
+                                scale * (pod as u32 + 1) * (copy as u32 + 1) * t / 30 + 1
+                            };
+                            format!(
+                                "('job{}', 'p{pod}', 'v{copy}', {}, {value})",
+                                pod % 2,
+                                u64::from(t) * 1000
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    execute_all(
+                        instance,
+                        &format!("INSERT INTO {metric} (job, pod, {label}, ts, val) VALUES {rows}"),
+                        ctx.clone(),
+                    )
+                    .await;
+                }
+            }
+        }
+        // Prometheus sees one label set in these two series, but the storage keeps them apart.
+        let times = if flush { [60, 120] } else { [540, 600] };
+        for (columns, values) in [("pod", "'p0'"), ("pod, label_00", "'p0', ''")] {
+            execute_all(
+                instance,
+                &format!(
+                    "INSERT INTO wide_empty ({columns}, ts, val) VALUES ({values}, {}000, 1), \
+                     ({values}, {}000, 1)",
+                    times[0], times[1]
+                ),
+                ctx.clone(),
+            )
+            .await;
+        }
+        if flush {
+            execute_all(instance, "ADMIN FLUSH_TABLE('phy')", ctx.clone()).await;
+        }
+    }
+}
+
+/// Queries over the two series of `wide_empty`, and whether their results keep its empty label, and
+/// whether `>= 0` on them runs in the region, which then reads the labels after evaluation.
+/// A window drops only the metric name, while a function on a vector drops empty labels too.
+const EMPTY_LABEL_QUERIES: [(&str, bool, bool); 15] = [
+    ("wide_empty", true, true),
+    ("last_over_time(wide_empty[2m])", true, true),
+    ("sum_over_time(wide_empty[2m])", true, true),
+    ("rate(wide_empty[2m])", true, true),
+    ("quantile_over_time(time(), wide_empty[2m])", true, false),
+    ("abs(wide_empty)", false, true),
+    ("timestamp(wide_empty)", false, true),
+    ("wide_empty * 2", false, true),
+    ("wide_empty * time()", false, true),
+    ("wide_empty > bool 0", false, true),
+    ("clamp_min(wide_empty, time())", false, true),
+    ("abs(sum_over_time(wide_empty[2m]))", false, true),
+    ("rate(wide_empty[2m]) * 2", false, true),
+    ("timestamp(sum_over_time(wide_empty[2m]))", false, true),
+    ("sum_over_time(abs(wide_empty)[2m:1m])", false, false),
+];
+
+/// The rows of a native `TQL EVAL`, sorted, with an empty label distinct from a missing one.
+async fn native_rows_with_empty_labels(
+    instance: &Arc<Instance>,
+    range: &str,
+    query: &str,
+) -> Vec<Vec<Option<String>>> {
+    let mut ctx = QueryContext::with_db_name(Some("wide_narthex"));
+    ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+    let output = instance
+        .do_query(&format!("TQL EVAL ({range}) {query}"), Arc::new(ctx))
+        .await
+        .remove(0)
+        .unwrap();
+    let OutputData::Stream(stream) = output.data else {
+        panic!("{query}: expected a stream")
+    };
+    let mut rows = Vec::new();
+    for batch in collect_batches(stream).await.unwrap().iter() {
+        let batch = batch.df_record_batch();
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|column| cast(column.as_ref(), &DataType::Utf8).unwrap())
+            .collect::<Vec<_>>();
+        rows.extend((0..batch.num_rows()).map(|row| {
+            columns
+                .iter()
+                .map(|column| {
+                    let column = column.as_any().downcast_ref::<StringArray>().unwrap();
+                    column.is_valid(row).then(|| column.value(row).to_string())
+                })
+                .collect::<Vec<_>>()
+        }));
+    }
+    rows.sort();
+    rows
+}
+
+/// Queries whose scans drop labels answer like the same rows in the default storage format, and
+/// fail where that fails: the dropped labels still tell series apart.
+async fn assert_wide_label_queries_match_reference(instance: &Arc<Instance>) {
+    setup_wide_label_database(instance, "wide_narthex", true).await;
+    setup_wide_label_database(instance, "wide_ref", false).await;
+    for query in [
+        "wide_a",
+        "wide_a > 20",
+        "wide_a and on(pod) wide_info",
+        "wide_a unless on(pod) wide_info{pod=~\"p[0-3]\"}",
+        "wide_b or on(pod) wide_a",
+        "wide_a * on(pod) group_left(label_02) wide_info{pod!=\"p7\"}",
+        "sum by (job) (wide_a * on(pod) group_left() wide_info{pod!=\"p7\"})",
+        "sum by (label_02) (wide_a * on(pod) group_left(label_02) wide_info{pod!=\"p7\"})",
+        "sum by (job) (rate(wide_a[2m]) and on(pod) wide_info)",
+        "sum by (job) (wide_info{pod!=\"p7\"} * on(pod) group_right() rate(wide_a[2m]))",
+        "wide_b / on(pod) wide_info{pod!=\"p7\"}",
+        "wide_a and wide_b",
+        "wide_a unless wide_b",
+        "wide_a or wide_b",
+        "wide_a / wide_b",
+        "wide_a == wide_a",
+        "wide_a and on(pod) (wide_info > 0)",
+        "wide_a / ignoring(label_00) wide_b",
+        "wide_a * ignoring(label_02) group_left() wide_b",
+        "count(wide_a and wide_b)",
+        "count(wide_a or wide_b)",
+        "quantile(0.5, wide_a / wide_b)",
+        "count by (job) (wide_a unless wide_b)",
+        "wide_a and ignoring(__omitted_labels_digest) wide_b",
+        "sum by (job, __omitted_labels_digest) (wide_a)",
+        "count(sum without (pod, __omitted_labels_digest) (wide_a))",
+        "sum without (pod) (wide_a)",
+        "count(sum without (pod) (wide_a))",
+        "label_replace(wide_a, \"label_01\", \"\", \"pod\", \"p0\") and wide_b",
+        "rate(wide_a[2m]) > 0.1",
+        "count(wide_b / on(pod) wide_info{pod!=\"p7\"})",
+        "count(wide_a)",
+        "quantile(0.5, wide_a)",
+        "quantile by (job) (0.5, rate(wide_a[2m]))",
+        "stddev by (job) (wide_a)",
+        "count_values by (job) (\"v\", wide_info)",
+        "topk(3, wide_a)",
+        "scalar(wide_b{pod=\"p1\"}) + sum(wide_a)",
+        "absent(wide_a{pod=\"none\"})",
+        "sum by (x) (label_replace(wide_a, \"x\", \"$1\", \"label_01\", \"(.*)\"))",
+        "quantile by (job) (0.5, {__name__=~\"wide_a|wide_b\"})",
+        "sum by (job) ({__name__=~\"wide_a|wide_b\"})",
+        "count by (__name__) ({__name__=~\"wide_a|wide_b\"} and on(pod) wide_info)",
+    ] {
+        // Only the native route selects several metrics by name.
+        let several_names = query.contains("__name__=~");
+        let (expected, _) = time_split_rows(instance, "wide_ref", several_names, query).await;
+        assert!(
+            !expected.is_empty(),
+            "{query}: the reference answered nothing"
+        );
+        let (rows, ran_natively) = time_split_rows(instance, "wide_narthex", true, query).await;
+        assert!(ran_natively, "{query}: the native route must run");
+        assert_eq!(rows.len(), expected.len(), "{query}: {rows:?}");
+        for (actual, expected) in rows.iter().zip(&expected) {
+            assert_eq!((actual.0, &actual.1), (expected.0, &expected.1), "{query}");
+            assert!(
+                (actual.2 - expected.2).abs() <= 1e-9 * actual.2.abs().max(expected.2.abs()),
+                "{query}: {actual:?} != {expected:?}"
+            );
+        }
+    }
+    for (query, name) in [
+        ("wide_a > 20", Some("wide_a")),
+        ("rate(wide_a[2m]) > 0.1", None),
+    ] {
+        let (rows, _) = time_split_named_rows(instance, "wide_narthex", true, query).await;
+        assert!(!rows.is_empty(), "{query}");
+        for (_, labels, _) in rows {
+            let actual = labels.get("__name__").map(String::as_str);
+            assert_eq!(actual, name, "{query}: {labels:?}");
+        }
+    }
+    // A comparison that keeps every sample changes nothing, whenever it reads the labels.
+    // The ranges evaluate flushed rows, memtable rows, and both.
+    for (query, keeps_empty, _) in EMPTY_LABEL_QUERIES {
+        for range in ["120, 120, '60s'", "600, 600, '60s'", "60, 600, '60s'"] {
+            let rows = native_rows_with_empty_labels(instance, range, query).await;
+            let cells = rows.iter().flatten();
+            let empty = cells.filter(|cell| cell.as_deref() == Some("")).count();
+            // One of the two series has the empty label.
+            let expected = if keeps_empty { rows.len() } else { 0 };
+            assert!(!rows.is_empty(), "{query} over {range}");
+            assert_eq!(empty * 2, expected, "{query} over {range}: {rows:?}");
+            let filtered = format!("{query} >= 0");
+            let late = native_rows_with_empty_labels(instance, range, &filtered).await;
+            assert_eq!(late, rows, "{filtered} over {range}");
+        }
+    }
+    // Both series of one label set count, on whichever side of a region boundary.
+    for (query, expected) in [
+        ("count(sum without (label_01) (wide_empty))", 1.0),
+        ("sum(sum without (label_01) (wide_empty))", 2.0),
+    ] {
+        let (rows, _) = time_split_rows(instance, "wide_narthex", true, query).await;
+        assert!(!rows.is_empty(), "{query}");
+        assert!(
+            rows.iter().all(|row| row.2 == expected),
+            "{query}: {rows:?}"
+        );
+    }
+    // The labels that tell two series apart, or fail to, are not among those the query names.
+    for (query, expected) in [
+        ("wide_a * on(pod) group_left() wide_info", "match"),
+        ("sum(wide_a * on(pod) group_left() wide_info)", "match"),
+        ("count(wide_a / on(pod) wide_b)", "match"),
+        (
+            "count(wide_a{pod=\"p0\"} * on(pod) group_left(label_00, label_01) wide_b{pod=\"p0\"})",
+            "grouping labels must ensure unique matches",
+        ),
+        (
+            "count(wide_b{pod=\"p0\"} * on(pod) group_right(label_00, label_01) wide_a{pod=\"p0\"})",
+            "grouping labels must ensure unique matches",
+        ),
+        (
+            "count(wide_empty * on(pod) group_left() wide_info)",
+            "grouping labels must ensure unique matches",
+        ),
+        ("count(wide_empty and on(pod) wide_info)", "same labelset"),
+        (
+            "count(wide_empty unless on(pod) wide_info{pod=\"p1\"})",
+            "same labelset",
+        ),
+        (
+            "count(wide_info{pod=\"p1\"} or on(pod) wide_empty)",
+            "same labelset",
+        ),
+    ] {
+        let mut ctx = QueryContext::with_db_name(Some("wide_narthex"));
+        ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+        let query = PromQuery {
+            query: query.to_string(),
+            start: "60".to_string(),
+            end: "600".to_string(),
+            step: "60s".to_string(),
+            ..PromQuery::default()
+        };
+        let error = match instance
+            .do_promql_query(&query, Arc::new(ctx))
+            .await
+            .remove(0)
+        {
+            Ok(output) => match output.data {
+                OutputData::Stream(stream) => common_recordbatch::util::collect(stream)
+                    .await
+                    .unwrap_err()
+                    .output_msg(),
+                _ => panic!("{}: expected an error", query.query),
+            },
+            Err(error) => error.output_msg(),
+        };
+        assert!(
+            error.contains(expected) && !error.contains("__tsid"),
+            "{}: {error}",
+            query.query
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_over_wide_labels_matches_reference() {
+    common_telemetry::init_default_ut_logging();
+    let standalone = GreptimeDbStandaloneBuilder::new("native_promql_wide_labels")
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    assert_wide_label_queries_match_reference(standalone.fe_instance()).await;
+    // The region reads the labels after evaluation when it can drop series itself.
+    let empty_label_queries =
+        EMPTY_LABEL_QUERIES.map(|(query, _, late)| (format!("{query} >= 0"), late));
+    for (query, late) in [
+        ("wide_a > 20", true),
+        ("wide_a unless on(pod) wide_info", false),
+        ("wide_a", false),
+        ("wide_a and wide_b", false),
+        ("topk(3, wide_a)", false),
+    ]
+    .map(|(query, late)| (query.to_string(), late))
+    .into_iter()
+    .chain(empty_label_queries)
+    {
+        let mut ctx = QueryContext::with_db_name(Some("wide_narthex"));
+        ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+        let output = standalone
+            .fe_instance()
+            .do_query(
+                &format!("TQL ANALYZE (60, 600, '60s') {query}"),
+                Arc::new(ctx),
+            )
+            .await
+            .remove(0)
+            .unwrap();
+        let plan = native_output_text(output).await;
+        assert_eq!(plan.contains("labels=late"), late, "{query}: {plan}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_over_wide_labels_matches_reference() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_wide_labels")
+        .await
+        .with_datanodes(2)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    assert_wide_label_queries_match_reference(cluster.fe_instance()).await;
 }
 
 /// Creates `http_errors_total` and `http_requests_total` on one narthex physical metric table

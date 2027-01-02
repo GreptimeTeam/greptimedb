@@ -33,15 +33,43 @@ use store_api::region_engine::DictionaryCounts;
 const MAX_KEYS: usize = 256;
 const MAX_DICTIONARY_BYTES: usize = 256 * 1024;
 
+/// Count an entire scalar string chunk when exact statistics prove a single
+/// non-null value. NULL rows form a separate group, even in a constant chunk.
+pub(crate) fn constant_counts(column: &ColumnChunkMetaData, rows: i64) -> Option<DictionaryCounts> {
+    let def_level = string_chunk_def_level(column, rows)?;
+    if def_level > 1 {
+        return None;
+    }
+    let stats = column.statistics()?;
+    let nulls = i64::try_from(stats.null_count_opt()?).ok()?;
+    if nulls > rows || (def_level == 0 && nulls != 0) {
+        return None;
+    }
+    if nulls == rows {
+        return (stats.min_bytes_opt().is_none() && stats.max_bytes_opt().is_none())
+            .then(|| vec![(None, rows)]);
+    }
+    if !stats.min_is_exact() || !stats.max_is_exact() {
+        return None;
+    }
+    let min = stats.min_bytes_opt()?;
+    if min.len() > MAX_DICTIONARY_BYTES || min != stats.max_bytes_opt()? {
+        return None;
+    }
+    let mut counts = vec![(
+        Some(std::str::from_utf8(min).ok()?.to_owned()),
+        rows - nulls,
+    )];
+    if nulls != 0 {
+        counts.push((None, nulls));
+    }
+    Some(counts)
+}
+
 /// Reject known incompatible chunks before requesting bytes. Older writers may
 /// omit the encoding mask, so the decoder must still check every data page.
 pub(super) fn chunk_range(column: &ColumnChunkMetaData, rows: i64) -> Option<Range<u64>> {
-    let desc = column.column_descr();
-    if column.column_type() != Type::BYTE_ARRAY
-        || desc.max_rep_level() != 0
-        || !(1..=3).contains(&desc.max_def_level())
-        || column.num_values() != rows
-        || rows <= 0
+    if !(1..=3).contains(&string_chunk_def_level(column, rows)?)
         || column
             .page_encoding_stats_mask()
             .is_some_and(|mask| !mask.is_only(Encoding::RLE_DICTIONARY))
@@ -51,6 +79,11 @@ pub(super) fn chunk_range(column: &ColumnChunkMetaData, rows: i64) -> Option<Ran
     let start = u64::try_from(column.dictionary_page_offset()?).ok()?;
     let end = start.checked_add(u64::try_from(column.compressed_size()).ok()?)?;
     let data = u64::try_from(column.data_page_offset()).ok()?;
+    // Bound the on-disk probe as well as the decoded dictionary. Otherwise a
+    // wide dictionary gets decompressed twice, first here and again by Arrow.
+    if data.checked_sub(start)? > MAX_DICTIONARY_BYTES as u64 {
+        return None;
+    }
     (start < data && data < end).then_some(start..end)
 }
 
@@ -139,6 +172,16 @@ pub(super) fn count(
         }
     }
     Ok(Some(output))
+}
+
+// Both paths require exactly one value or NULL per row, never repeated values.
+fn string_chunk_def_level(column: &ColumnChunkMetaData, rows: i64) -> Option<i16> {
+    let desc = column.column_descr();
+    (rows > 0
+        && column.num_values() == rows
+        && column.column_type() == Type::BYTE_ARRAY
+        && desc.max_rep_level() == 0)
+        .then(|| desc.max_def_level())
 }
 
 fn dictionary(mut data: &[u8], len: usize) -> Option<Vec<&str>> {
@@ -307,6 +350,7 @@ mod tests {
     use parquet::arrow::ArrowWriter;
     use parquet::basic::EncodingMask;
     use parquet::file::properties::WriterProperties;
+    use parquet::file::statistics::Statistics;
 
     use super::*;
 
@@ -332,6 +376,59 @@ mod tests {
             column,
             Bytes::from(data).slice(start as usize..(start + len) as usize),
         )
+    }
+
+    #[test]
+    fn constant_counts_keep_null_and_empty_groups_separate() {
+        let (all_null, _) = encode(vec![None; 3], 4096);
+        assert_eq!(constant_counts(&all_null, 3), Some(vec![(None, 3)]));
+        let (constant, _) = encode(vec![Some("λ"), None, Some("λ")], 4096);
+        assert_eq!(
+            constant_counts(&constant, 3),
+            Some(vec![(Some("λ".to_owned()), 2), (None, 1)])
+        );
+        assert!(constant_counts(&constant, 2).is_none());
+        let (mixed, _) = encode(vec![Some("a"), Some("b")], 4096);
+        assert!(constant_counts(&mixed, 2).is_none());
+        let (empty, _) = encode(vec![Some(""); 3], 4096);
+        assert_eq!(
+            constant_counts(&empty, 3),
+            Some(vec![(Some(String::new()), 3)])
+        );
+    }
+
+    #[test]
+    fn constant_counts_require_exact_statistics() {
+        let (constant, _) = encode(vec![Some("a"); 3], 4096);
+        let Statistics::ByteArray(stats) = constant.statistics().unwrap() else {
+            panic!("expected byte array statistics");
+        };
+        for stats in [
+            stats.clone().with_min_is_exact(false),
+            stats.clone().with_max_is_exact(false),
+        ] {
+            let truncated = constant
+                .clone()
+                .into_builder()
+                .set_statistics(Statistics::ByteArray(stats))
+                .build()
+                .unwrap();
+            assert!(constant_counts(&truncated, 3).is_none());
+        }
+        // A missing null count is not zero. All-null chunks cannot have bounds.
+        for nulls in [None, Some(3), Some(4)] {
+            let stats =
+                Statistics::byte_array(Some("a".into()), Some("a".into()), None, nulls, false);
+            let invalid = constant
+                .clone()
+                .into_builder()
+                .set_statistics(stats)
+                .build()
+                .unwrap();
+            assert!(constant_counts(&invalid, 3).is_none());
+        }
+        let missing = constant.into_builder().clear_statistics().build().unwrap();
+        assert!(constant_counts(&missing, 3).is_none());
     }
 
     #[test]
@@ -367,6 +464,17 @@ mod tests {
             .build()
             .unwrap();
         assert!(chunk_range(&mixed, 64).is_none());
+    }
+
+    #[test]
+    fn skip_large_dictionary_before_fetching() {
+        let value = "x".repeat(MAX_DICTIONARY_BYTES);
+        let (column, _) = encode(vec![Some(&value), Some("y")], MAX_DICTIONARY_BYTES * 2);
+        assert!(
+            column.data_page_offset() - column.dictionary_page_offset().unwrap()
+                > MAX_DICTIONARY_BYTES as i64
+        );
+        assert!(chunk_range(&column, 2).is_none());
     }
 
     #[test]

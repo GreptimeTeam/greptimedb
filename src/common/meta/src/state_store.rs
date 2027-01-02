@@ -23,7 +23,6 @@ use common_procedure::store::state_store::{KeySet, KeyValueStream, StateStore};
 use common_procedure::store::util::multiple_value_stream;
 use futures::StreamExt;
 use futures::future::try_join_all;
-use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
 
@@ -96,18 +95,11 @@ enum SplitValue {
 }
 
 fn split_value(value: Vec<u8>, max_value_size: Option<usize>) -> SplitValue {
-    if let Some(max_value_size) = max_value_size {
-        if value.len() <= max_value_size {
-            SplitValue::Single(value)
-        } else {
-            let mut values = vec![];
-            for chunk in value.into_iter().chunks(max_value_size).into_iter() {
-                values.push(chunk.collect());
-            }
-            SplitValue::Multiple(values)
+    match max_value_size {
+        Some(limit) if value.len() > limit => {
+            SplitValue::Multiple(value.chunks(limit).map(<[u8]>::to_vec).collect())
         }
-    } else {
-        SplitValue::Single(value)
+        _ => SplitValue::Single(value),
     }
 }
 

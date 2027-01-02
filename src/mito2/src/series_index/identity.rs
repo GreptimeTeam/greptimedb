@@ -123,6 +123,10 @@ impl ExactSeriesKey {
         self.key.as_ref()
     }
 
+    pub(crate) fn into_bytes(self) -> Bytes {
+        self.key
+    }
+
     /// Builds the key from a view already validated against `key`.
     fn from_view(view: &SparsePrimaryKeyView<'_, '_>, key: &[u8]) -> Self {
         Self {

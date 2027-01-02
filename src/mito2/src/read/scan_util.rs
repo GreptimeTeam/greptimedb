@@ -1110,6 +1110,7 @@ columnar_metrics! {
             series_blocks_read,
             series_column_reads,
             series_columns_served,
+            series_discovered_skipped,
             series_filter_columns,
             series_parts,
             series_payload_reads,
@@ -1383,6 +1384,10 @@ impl PartitionMetricsList {
             list.resize(partition + 1, None);
         }
         list[partition] = Some(metrics);
+    }
+
+    pub(crate) fn get(&self, partition: usize) -> Option<PartitionMetrics> {
+        self.0.lock().unwrap().get(partition).cloned().flatten()
     }
 
     /// Format verbose metrics for each partition for explain.

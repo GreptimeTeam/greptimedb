@@ -33,6 +33,7 @@ use std::task::{Context, Poll, Waker};
 use common_error::ext::{BoxedError, ErrorExt, PlainError};
 use common_error::status_code::StatusCode;
 use common_recordbatch::DfSendableRecordBatchStream;
+use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datatypes::arrow::array::{
     Array, BooleanArray, Float64Array, ListArray, StructArray, UInt32Array, UInt64Array,
 };
@@ -53,7 +54,8 @@ use futures_util::{Stream, StreamExt};
 
 use super::super::{
     PENDING_FLUSH_DELAY, PendingBatching, SendableEvaluatedSeriesStream, pack_evaluated_series,
-    pack_evaluated_series_with, series_frame_ordering, unpack_evaluated_series, unpack_raw_series,
+    pack_evaluated_series_with, series_frame_ordering, unpack_evaluated_series,
+    unpack_evaluated_series_in, unpack_raw_series,
 };
 use super::{
     CountingWake, df_source, evaluated_grid, evaluated_schema, expect_batch, poll_packed, schema,
@@ -1834,4 +1836,40 @@ async fn evaluated_immediate_publishes_each_pending_without_a_timer() {
         polls.load(Ordering::SeqCst),
         "two chunks and two polls returning Pending"
     );
+}
+
+/// A series keeps the labels of its whole frame, so the pool has to count them until the last series
+/// of the frame is gone.
+#[tokio::test]
+async fn decoded_labels_stay_reserved_until_their_last_series() {
+    const LONG: usize = 4096;
+    let point = |host: &str| (series(&[(0, 1)], vec![Some(1.0)], labels(host)), true);
+    let long = |c: &str| point(&c.repeat(LONG));
+    let batches = packed(vec![point("a"), long("b"), long("c"), long("d")]).await;
+    assert_eq!(batches.len(), 1);
+    let unpack = |limit: usize| {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let (source, _, _) = df_source(batches.clone(), batches[0].schema());
+        let stream = unpack_evaluated_series_in(source, Some(evaluated_schema()), &pool).unwrap();
+        (stream, pool)
+    };
+
+    let (stream, pool) = unpack(1 << 20);
+    let mut rows = drain(stream).await;
+    assert!(pool.reserved() > 3 * LONG);
+    rows.truncate(1);
+    assert!(pool.reserved() > 3 * LONG);
+    let detached = rows[0].0.metric.detached();
+    drop(rows);
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(detached, labels("a"));
+
+    let (mut stream, pool) = unpack(3 * LONG);
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert!(
+        format!("{error:?}").contains("ResourcesExhausted"),
+        "{error:?}"
+    );
+    drop(stream);
+    assert_eq!(pool.reserved(), 0);
 }

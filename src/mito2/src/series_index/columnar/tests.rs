@@ -841,6 +841,279 @@ async fn wide_projection_handles_sparse_tags_filters_and_cache_keys() {
     }
 }
 
+/// Extra sparse tags appended to [`metadata`], so one series block stores 129 tag
+/// columns: two full 64-column groups and a single-tag tail group.
+const WIDE_EXTRA_TAGS: u32 = 128;
+
+/// [`metadata`] plus [`WIDE_EXTRA_TAGS`] tags. `tag_1` stays in the catalog without
+/// being stored by any row, so the block's tag ordinals are sparse.
+fn wide_metadata() -> RegionMetadataRef {
+    let mut meta = metadata().as_ref().clone();
+    for id in 4..4 + WIDE_EXTRA_TAGS {
+        let name = format!("label_{id:03}");
+        let column = ColumnMetadata {
+            column_schema: ColumnSchema::new(name, ConcreteDataType::string_datatype(), true),
+            semantic_type: SemanticType::Tag,
+            column_id: id,
+        };
+        meta.column_metadatas.push(column);
+        meta.primary_key.push(id);
+    }
+    Arc::new(RegionMetadataBuilder::from_existing(meta).build().unwrap())
+}
+
+/// Tags row `row` stores as `(column id, value)`. One id in 32 is absent from each row,
+/// so every extra tag is still stored by another row of the block.
+fn wide_row(row: u32) -> Vec<(u32, String)> {
+    let mut tags = vec![(
+        0,
+        if row.is_multiple_of(2) {
+            "keep"
+        } else {
+            "drop"
+        }
+        .to_owned(),
+    )];
+    tags.extend(
+        (4..4 + WIDE_EXTRA_TAGS)
+            .filter(|id| !(id + 7 * row).is_multiple_of(32))
+            .map(|id| (id, format!("v{id:03}@{row}"))),
+    );
+    tags
+}
+
+/// Publishes the wide fixture as one series index with a single block. Row `row` keeps
+/// TSID `row + 1`.
+async fn wide_fixture(store: &ObjectStore) -> (Vec<Vec<(u32, String)>>, FileHandle) {
+    use datatypes::value::ValueRef;
+    use mito_codec::row_converter::SparsePrimaryKeyCodec;
+
+    let meta = wide_metadata();
+    let rows = (0..4).map(wide_row).collect::<Vec<_>>();
+    let codec = SparsePrimaryKeyCodec::new(&meta);
+    let encode = |row: usize, tags: &[(u32, String)]| {
+        let mut key = Vec::new();
+        codec.encode_internal(1, row as u64 + 1, &mut key).unwrap();
+        let tags = tags.iter().map(|(id, v)| (*id, ValueRef::String(v)));
+        codec.encode_to_vec(tags, &mut key).unwrap();
+        key
+    };
+    let keys = rows
+        .iter()
+        .enumerate()
+        .map(|(row, tags)| encode(row, tags))
+        .collect::<Vec<_>>();
+    let format = ColumnarSeriesFormat {
+        block_rows: rows.len(),
+        ..Default::default()
+    };
+    let entry = entry();
+    let mut writer = format.writer(meta, store.clone(), &entry).await.unwrap();
+    writer.write(&batch(&keys, false, 0)).await.unwrap();
+    (rows, handle_of(entry, writer).await)
+}
+
+/// Metadata pages and decoded tag slices stay cached, and without a page cache the
+/// recorded reads show the payloads the grouped caches fetched.
+fn wide_cache() -> Option<NarthexCache> {
+    let manager = CacheManager::builder()
+        .sst_meta_cache_size(1024 * 1024)
+        .index_result_cache_size(8 * 1024 * 1024)
+        .build();
+    CacheStrategy::EnableAll(Arc::new(manager)).narthex_cache()
+}
+
+/// Runs one read of the wide fixture and collects its batches.
+async fn wide_read(
+    reader: &super::reader::ColumnarReader,
+    req: SeriesReadRequest,
+) -> Vec<RecordBatch> {
+    reader.read(req).unwrap().try_collect().await.unwrap()
+}
+
+/// Column id of a projected tag name.
+fn tag_id(name: &str) -> u32 {
+    match name {
+        "tag_0" => 0,
+        "tag_1" => 1,
+        _ => name[6..].parse().unwrap(),
+    }
+}
+
+/// One projected column's values, expanding dictionary output.
+fn tag_strings(column: &ArrayRef) -> StringArray {
+    let cast = datatypes::arrow::compute::cast(column, &DataType::Utf8).unwrap();
+    let values = cast.as_any().downcast_ref::<StringArray>().unwrap();
+    values.clone()
+}
+
+/// Checks every cell of a wide read against `rows` and returns the selected TSIDs.
+fn check_wide_rows(
+    batches: &[RecordBatch],
+    rows: &[Vec<(u32, String)>],
+    projection: &[&str],
+) -> Vec<u64> {
+    let mut seen = Vec::new();
+    for batch in batches {
+        assert_eq!(batch.num_columns(), projection.len(), "{projection:?}");
+        let tsids = batch
+            .column_by_name(TSID_COLUMN)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let tags = batch.columns().iter().map(tag_strings).collect::<Vec<_>>();
+        for row in 0..batch.num_rows() {
+            let tsid = tsids.value(row);
+            let stored = &rows[tsid as usize - 1];
+            for (name, values) in projection.iter().zip(&tags) {
+                if *name == TSID_COLUMN {
+                    continue;
+                }
+                let expected = stored
+                    .iter()
+                    .find(|(id, _)| *id == tag_id(name))
+                    .map(|(_, value)| value.as_str());
+                let actual = (!values.is_null(row)).then(|| values.value(row));
+                assert_eq!(actual, expected, "{name} at TSID {tsid}");
+            }
+            seen.push(tsid);
+        }
+    }
+    seen
+}
+
+/// A block that stores more than 64 tags is cached in fixed 64-column groups, so a
+/// complete wide read warms every group, and cross-group partial projections, another
+/// predicate and dictionary output reuse them without new payload reads.
+#[tokio::test]
+async fn wide_grouped_projection_serves_shuffled_partial_reads() {
+    let store = store();
+    let (rows, handle) = wide_fixture(&store).await;
+    let catalog = manifest(&store, &handle).await;
+    // The catalog lists `tag_1` although no row stores it.
+    assert_eq!(catalog.tags.len(), WIDE_EXTRA_TAGS as usize + 2);
+    let (store, reads) = record_reads(store);
+    let reader = super::reader::ColumnarReader::open_cached(
+        store,
+        handle.clone(),
+        &region_dir(),
+        wide_cache(),
+    )
+    .await
+    .unwrap();
+    let complete = std::iter::once(TSID_COLUMN)
+        .chain(catalog.tags.iter().map(|tag| tag.name.as_ref()))
+        .collect::<Vec<_>>();
+    reads.clear();
+    let metrics = crate::read::scan_util::PartitionMetrics::new(
+        metadata().region_id,
+        0,
+        "test",
+        std::time::Instant::now(),
+        true,
+        &Default::default(),
+    );
+    let mut req = request(&complete);
+    req.metrics = Some(metrics.clone());
+    let batches = wide_read(&reader, req).await;
+    let report: serde_json::Value = serde_json::from_str(&format!("{metrics:?}")).unwrap();
+    let counts = &report["metrics"]["narthex_metrics"]["counts"];
+    // Include the single-column tail and TSID, but not the catalog tag that no row stores.
+    assert_eq!(counts["series_projection_columns"], complete.len() - 1);
+    assert_eq!(counts["series_block_projection"], 1);
+    assert_eq!(check_wide_rows(&batches, &rows, &complete), [1, 2, 3, 4]);
+    // The complete read fetches its tags group by group, not once per tag.
+    let part = part_path(&handle, 0);
+    let part_reads = reads.take().iter().filter(|r| r.0 == part).count();
+    let groups = catalog.tags.len().div_ceil(64);
+    assert!(
+        (1..=groups + 4).contains(&part_reads),
+        "{groups} groups, {part_reads} reads"
+    );
+    // Cross-group subsets with a tag no row stores and tags one row omits.
+    for projection in [
+        vec!["label_131", "tag_1", "label_032", TSID_COLUMN],
+        vec!["label_099", "label_025", TSID_COLUMN],
+    ] {
+        let batches = wide_read(&reader, request(&projection)).await;
+        assert_eq!(check_wide_rows(&batches, &rows, &projection), [1, 2, 3, 4]);
+        assert!(reads.take().is_empty(), "{projection:?} read again");
+    }
+    // Another predicate selects rows from the same cached groups, including its filter
+    // column.
+    let predicate = [TSID_COLUMN, "label_100", "label_131"];
+    for (value, expected) in [("keep", [1, 3]), ("drop", [2, 4])] {
+        let mut req = request(&predicate);
+        req.filters
+            .push(SimpleFilterEvaluator::new("tag_0".into(), value, Operator::Eq).unwrap());
+        let batches = wide_read(&reader, req).await;
+        assert_eq!(check_wide_rows(&batches, &rows, &predicate), expected);
+        assert!(reads.take().is_empty(), "predicate {value} read again");
+    }
+    // Dictionary output comes from the same cached groups.
+    let dictionary = [TSID_COLUMN, "tag_0", "label_129", "label_131"];
+    let mut req = request(&dictionary);
+    req.dictionary_labels = true;
+    let batches = wide_read(&reader, req).await;
+    for batch in &batches {
+        let schema = batch.schema();
+        let mut types = schema
+            .fields()
+            .iter()
+            .map(|field| field.data_type().clone());
+        assert_eq!(types.next(), Some(DataType::UInt64));
+        assert!(types.all(|data_type| matches!(data_type, DataType::Dictionary(..))));
+    }
+    assert_eq!(check_wide_rows(&batches, &rows, &dictionary), [1, 2, 3, 4]);
+    assert!(reads.take().is_empty(), "the dictionary read again");
+}
+
+/// A partial projection that misses the tag cache reads only its own columns: a group
+/// the cache does not hold is not loaded, so an independent read keeps its narrow
+/// footprint and a repeat is served by the columns it cached.
+#[tokio::test]
+async fn independent_partial_read_does_not_load_uncached_groups() {
+    let store = store();
+    let (rows, handle) = wide_fixture(&store).await;
+    let end = manifest(&store, &handle).await.final_trailer.payload_end;
+    let (store, reads) = record_reads(store);
+    let reader = super::reader::ColumnarReader::open_cached(
+        store,
+        handle.clone(),
+        &region_dir(),
+        wide_cache(),
+    )
+    .await
+    .unwrap();
+    // Warm the metadata pages and the TSID entry, leaving the tags cold.
+    reads.clear();
+    wide_read(&reader, request(&[TSID_COLUMN])).await;
+    // The first column of the second group and the one tag of the tail group.
+    let partial = [TSID_COLUMN, "label_067", "label_131"];
+    reads.clear();
+    let batches = wide_read(&reader, request(&partial)).await;
+    assert_eq!(check_wide_rows(&batches, &rows, &partial), [1, 2, 3, 4]);
+    // Column payloads end at `payload_end`, so only the cold tags were fetched.
+    let payloads = reads.take().iter().filter(|r| r.1.offset() < end).count();
+    assert!(
+        payloads == 2,
+        "a cold read of two tags issued {payloads} payload reads"
+    );
+    // A tag of the same group stayed uncached: that read decoded no whole group.
+    let sibling = [TSID_COLUMN, "label_130"];
+    let batches = wide_read(&reader, request(&sibling)).await;
+    assert_eq!(check_wide_rows(&batches, &rows, &sibling), [1, 2, 3, 4]);
+    assert!(
+        !reads.take().is_empty(),
+        "the partial read warmed its whole group"
+    );
+    // The repeat is served by the columns the first read cached.
+    let batches = wide_read(&reader, request(&partial)).await;
+    assert_eq!(check_wide_rows(&batches, &rows, &partial), [1, 2, 3, 4]);
+    assert!(reads.take().is_empty(), "the repeat fetched payloads again");
+}
+
 /// Reads every series row as `(tsid, row count, tag_0)` in artifact order.
 async fn read_rows(
     format: &ColumnarSeriesFormat,
@@ -2061,17 +2334,23 @@ async fn opendal_reads_sparse_part_beyond_four_gib() {
     );
 }
 
-/// Holds reads of `gated` offsets until the gate opens.
+/// Reports reads that start in `watched`, and holds those in `gated` until the gate opens.
 struct GatedRead {
     inner: object_store::layers::mock::oio::Reader,
-    gated: std::ops::Range<u64>,
+    watched: [std::ops::Range<u64>; 2],
+    gated: [std::ops::Range<u64>; 2],
     waiting: Arc<tokio::sync::Notify>,
     gate: Arc<tokio::sync::Semaphore>,
 }
 impl GatedRead {
     async fn wait(&self, range: object_store::layers::mock::BytesRange) {
-        if self.gated.contains(&range.offset()) {
+        let within = |ranges: &[std::ops::Range<u64>]| {
+            ranges.iter().any(|gated| gated.contains(&range.offset()))
+        };
+        if within(&self.watched) {
             self.waiting.notify_one();
+        }
+        if within(&self.gated) {
             drop(self.gate.acquire().await.unwrap());
         }
     }
@@ -2096,9 +2375,13 @@ impl object_store::layers::mock::Read for GatedRead {
     }
 }
 
-/// Blocks loaded ahead hold cache initializers, so they must finish without their stream.
+/// Blocks loaded ahead hold cache initializers, so they must finish without their stream. They are
+/// loaded ahead also when a page holds a single block, as those of a wide table do.
+#[rstest::rstest]
+#[case::one_page(metadata::PAGE_TARGET)]
+#[case::page_per_block(64)]
 #[tokio::test]
-async fn paused_stream_does_not_stall_other_readers() {
+async fn paused_stream_does_not_stall_other_readers(#[case] page_bytes: usize) {
     use object_store::layers::mock::MockLayerBuilder;
 
     let store = store();
@@ -2108,83 +2391,94 @@ async fn paused_stream_does_not_stall_other_readers() {
         .collect::<Vec<_>>();
     let format = ColumnarSeriesFormat {
         block_rows: 1,
+        page_bytes,
         ..Default::default()
     };
-    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
-    let catalog = manifest(&store, &handle).await;
-    let bytes = store.read(&part_path(&handle, 0)).await.unwrap().to_bytes();
-    let trailer = Trailer::decode(
-        &bytes[bytes.len() - metadata::TRAILER_SIZE as usize..],
-        bytes.len() as u64,
-    )
-    .unwrap();
-    let root = &trailer.root.payload;
-    let page = metadata::Page::decode(
-        &root
-            .unpack(&bytes[root.offset as usize..root.end().unwrap() as usize])
-            .unwrap(),
-        &trailer.root,
-        1,
-        trailer.payload_end,
-        &catalog.tags,
-        true,
-    )
-    .unwrap();
-    let second_block = page.blocks().unwrap()[1]
-        .columns
-        .iter()
-        .map(|column| column.payload.offset)
-        .min()
+    let payload_end = async |keys: &[Vec<u8>]| {
+        let handle = build(&format, &store, &[batch(keys, false, 0)]).await;
+        let bytes = store.read(&part_path(&handle, 0)).await.unwrap().to_bytes();
+        let trailer = Trailer::decode(
+            &bytes[bytes.len() - metadata::TRAILER_SIZE as usize..],
+            bytes.len() as u64,
+        )
         .unwrap();
+        assert_eq!(
+            page_bytes == metadata::PAGE_TARGET || keys.len() == 1,
+            trailer.depth == 1
+        );
+        let pages_end = trailer.root.payload.end().unwrap();
+        (handle, trailer.payload_end, pages_end)
+    };
+    let (_, second_block, first_page_end) = payload_end(&keys[..1]).await;
+    let (handle, end, _) = payload_end(&keys).await;
+    let second_page = end + first_page_end - second_block;
 
     let waiting = Arc::new(tokio::sync::Notify::new());
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let layer = MockLayerBuilder::default()
-        .reader_factory({
-            let (waiting, gate) = (waiting.clone(), gate.clone());
-            let gated = second_block..trailer.payload_end;
-            Arc::new(move |_, _, inner| {
+    let open = async |watched: [std::ops::Range<u64>; 2], gated: [std::ops::Range<u64>; 2]| {
+        let (waiting, gate) = (waiting.clone(), gate.clone());
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |_, _, inner| {
                 Box::new(GatedRead {
                     inner,
+                    watched: watched.clone(),
                     gated: gated.clone(),
                     waiting: waiting.clone(),
                     gate: gate.clone(),
                 })
-            })
-        })
-        .build()
-        .unwrap();
-    let strategy = CacheStrategy::EnableAll(Arc::new(
-        CacheManager::builder()
-            .index_result_cache_size(1024 * 1024)
-            .build(),
-    ));
-    let reader = super::reader::ColumnarReader::open_cached(
-        store.layer(layer),
-        handle,
-        &region_dir(),
-        strategy.narthex_cache(),
-    )
-    .await
-    .unwrap();
-    // Without a permit, only the block in use is read.
+            }))
+            .build()
+            .unwrap();
+        let strategy = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .index_result_cache_size(1024 * 1024)
+                .build(),
+        ));
+        super::reader::ColumnarReader::open_cached(
+            store.clone().layer(layer),
+            handle.clone(),
+            &region_dir(),
+            strategy.narthex_cache(),
+        )
+        .await
+        .unwrap()
+    };
+    // Without a permit, only the block in use is read, and no page after its own.
+    let next_page = match page_bytes {
+        metadata::PAGE_TARGET => 0..0,
+        _ => second_page..second_page + 1,
+    };
+    let ahead = [second_block..end, next_page];
+    let reader = open(ahead.clone(), ahead).await;
     let budget = &super::reader::READ_AHEAD_PERMITS;
     let permits = budget
         .acquire_many(budget.available_permits() as u32)
         .await
         .unwrap();
     let mut limited = reader.read(request(&[TSID_COLUMN])).unwrap();
-    assert_eq!(1, limited.try_next().await.unwrap().unwrap().num_rows());
+    let first = tokio::time::timeout(Duration::from_secs(5), limited.try_next())
+        .await
+        .expect("the first block must not wait for what follows it");
+    assert_eq!(1, first.unwrap().unwrap().num_rows());
     tokio::time::timeout(Duration::from_millis(100), waiting.notified())
         .await
         .expect_err("a block must not be read ahead without a permit");
     drop((limited, permits));
 
+    // While the first block waits for its payload, the stream starts the next one.
+    let reader = open(
+        [second_block..end, 0..0],
+        [metadata::HEADER_SIZE..end, 0..0],
+    )
+    .await;
     let mut paused = reader.read(request(&[TSID_COLUMN])).unwrap();
-    assert_eq!(1, paused.try_next().await.unwrap().unwrap().num_rows());
-    tokio::time::timeout(Duration::from_secs(5), waiting.notified())
-        .await
-        .expect("the next block must be read ahead");
+    tokio::select! {
+        biased;
+        _ = paused.try_next() => panic!("the first block is held"),
+        started = tokio::time::timeout(Duration::from_secs(5), waiting.notified()) => {
+            started.expect("the next block must be read ahead");
+        }
+    }
     gate.add_permits(1);
 
     let batches = tokio::time::timeout(

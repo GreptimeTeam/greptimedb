@@ -22,12 +22,12 @@ use std::sync::Arc;
 use datafusion::arrow::array::builder::NullBufferBuilder;
 use datafusion::arrow::array::{Array, Float64Array, UInt32Array};
 use datafusion::error::{DataFusionError, Result};
-use datatypes::series::SeriesLabels;
 use datatypes::series::histogram::{HistogramBatch, HistogramBatchBuilder};
 use datatypes::series::samples::{
     DenseSamplesRef, HistogramSamples, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
 use datatypes::series::time::{EvalGrid, GridRange, GridSpan, TimeAxis};
+use datatypes::series::{Label, OMITTED_LABELS_DIGEST, SeriesLabels};
 
 use crate::histogram_eval::float_histogram::FloatHistogram;
 
@@ -51,15 +51,7 @@ pub(crate) fn series_bytes(series: &Series) -> usize {
         )
         .saturating_add(fields_bytes(&series.fields))
         .saturating_add(series.metric.name().map_or(0, str::len))
-        .saturating_add(std::mem::size_of_val(series.metric.tags()))
-        .saturating_add(
-            series
-                .metric
-                .tags()
-                .iter()
-                .map(|tag| tag.name.len() + tag.value.len())
-                .sum::<usize>(),
-        )
+        .saturating_add(label_bytes(&series.metric))
 }
 
 pub(crate) fn fields_bytes(fields: &SeriesFields) -> usize {
@@ -543,13 +535,31 @@ impl FieldBuilder {
 /// Prometheus `schema.IsMetadataLabel`: the labels removed with the metric name.
 pub(crate) const METADATA_LABELS: [&str; 3] = ["__name__", "__type__", "__unit__"];
 
+/// The label structs and the text of the labels of a series.
+pub(crate) fn label_bytes(metric: &SeriesLabels) -> usize {
+    let (count, text) = metric.tag_sizes();
+    count * std::mem::size_of::<Label>() + text
+}
+
 pub(crate) type LabelSet = Vec<(Arc<str>, Arc<str>)>;
 
-/// A label set as Prometheus prints one in errors: `{name="value", ...}`.
+/// Identifies a label set in the tables that look one up, in place of a copy of its labels.
+pub(crate) type LabelSetKey = u128;
+
+/// The key of the label set Prometheus compares: [`label_set`] of two series is equal when this is.
+pub(crate) fn label_set_key(metric: &SeriesLabels) -> LabelSetKey {
+    metric.digest(|_| true)
+}
+
+/// A label set as Prometheus prints one in errors: `{name="value", ...}`. Labels the scan did not
+/// keep show as `...`.
 pub(crate) fn render_label_set(labels: &LabelSet) -> String {
     let labels: Vec<String> = labels
         .iter()
-        .map(|(name, value)| format!("{name}=\"{value}\""))
+        .map(|(name, value)| match name.as_ref() {
+            OMITTED_LABELS_DIGEST => "...".to_string(),
+            _ => format!("{name}=\"{value}\""),
+        })
         .collect();
     format!("{{{}}}", labels.join(", "))
 }
@@ -581,10 +591,10 @@ pub fn merge_same_labelset(schema: &Arc<SeriesSchema>, series: Vec<Series>) -> R
         return Ok(series);
     }
 
-    let mut groups: HashMap<LabelSet, Vec<usize>> = HashMap::with_capacity(series.len());
+    let mut groups: HashMap<LabelSetKey, Vec<usize>> = HashMap::with_capacity(series.len());
     let mut collided = false;
     for (index, series) in series.iter().enumerate() {
-        match groups.entry(label_set(&series.metric)) {
+        match groups.entry(label_set_key(&series.metric)) {
             Entry::Occupied(mut entry) => {
                 entry.get_mut().push(index);
                 collided = true;
@@ -604,12 +614,12 @@ pub fn merge_same_labelset(schema: &Arc<SeriesSchema>, series: Vec<Series>) -> R
     let mut series: Vec<Option<Series>> = series.into_iter().map(Some).collect();
     let mut output = Vec::with_capacity(groups.len());
     // Order by first member so the output order is deterministic across runs.
-    let mut groups: Vec<(LabelSet, Vec<usize>)> = groups.into_iter().collect();
-    groups.sort_unstable_by_key(|(_, members)| members[0]);
+    let mut groups: Vec<Vec<usize>> = groups.into_values().collect();
+    groups.sort_unstable_by_key(|members| members[0]);
     // `(absolute position, member slot, compact row)`.
     let mut rows: Vec<(usize, usize, usize)> = Vec::new();
     let mut positions: Vec<usize> = Vec::new();
-    for (labels, members) in groups {
+    for members in groups {
         if let [member] = members[..] {
             output.extend(series[member].take());
             continue;
@@ -677,7 +687,7 @@ pub fn merge_same_labelset(schema: &Arc<SeriesSchema>, series: Vec<Series>) -> R
                 .iter()
                 .map(|fragment| FieldReader::new(&fragment.fields.as_slice()[field]))
                 .collect();
-            fields.push(merge_field(&mut readers, &rows, &labels)?);
+            fields.push(merge_field(&mut readers, &rows, &fragments[0].metric)?);
         }
         let time =
             TimeAxis::from_grid_spans(grid.clone(), spans_of(&positions, count_runs(&positions))?)
@@ -695,7 +705,7 @@ pub fn merge_same_labelset(schema: &Arc<SeriesSchema>, series: Vec<Series>) -> R
 fn merge_field(
     readers: &mut [FieldReader<'_>],
     rows: &[(usize, usize, usize)],
-    labels: &LabelSet,
+    metric: &SeriesLabels,
 ) -> Result<Samples> {
     let mut chunks: Vec<Samples> = Vec::new();
     let mut run: Option<FieldRun<'_>> = None;
@@ -712,7 +722,7 @@ fn merge_field(
                 if value.is_some() {
                     return Err(DataFusionError::Execution(format!(
                         "vector cannot contain metrics with the same labelset {}",
-                        render_label_set(labels)
+                        render_label_set(&label_set(metric))
                     )));
                 }
                 value = Some((member, segment, offset));

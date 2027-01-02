@@ -40,12 +40,12 @@ use datatypes::series::time::{GridSpan, TimeAxis};
 
 use crate::aggregate::{
     AggregateOp, BLOCK_POINTS, FloatAggregator, FloatState, Group, Grouping, HistogramAccumulator,
-    HistogramEvidence, LabelKey, accumulator_bytes, block_bytes, btree_backing_bytes,
-    evidence_summary, finish_groups, finish_groups_budgeted, grouping_labels,
-    grouping_labels_budgeted, hash_map_backing_bytes, histogram_backing_bytes, label_key,
-    metric_bytes, next_hash_capacity, state_seen,
+    HistogramEvidence, accumulator_bytes, block_bytes, btree_backing_bytes, evidence_summary,
+    finish_groups, finish_groups_budgeted, grouping_labels, grouping_labels_budgeted,
+    hash_map_backing_bytes, histogram_backing_bytes, metric_bytes, next_hash_capacity, state_seen,
 };
 use crate::functions::kahan_inc;
+use crate::grid_series::{LabelSetKey, label_set_key};
 
 /// A component of [`AccumulatorState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,36 +348,6 @@ fn seen_points(group: &Group, width: usize, op: AggregateOp) -> usize {
     })
 }
 
-/// Bytes a group's label key holds beyond the metric: its slots and the `__name__` strings
-/// `label_key` copies.
-fn key_bytes(key: &LabelKey) -> usize {
-    let name = key
-        .iter()
-        .find(|(label, _)| &**label == "__name__")
-        .map_or(0, |(label, value)| {
-            label
-                .len()
-                .saturating_add(value.len())
-                .saturating_add(4 * size_of::<usize>())
-        });
-    key.capacity()
-        .saturating_mul(size_of::<(Arc<str>, Arc<str>)>())
-        .saturating_add(name)
-}
-
-/// Bytes the key of `metric` takes while it is built.
-fn key_workspace_bytes(metric: &SeriesLabels) -> usize {
-    metric
-        .tags()
-        .len()
-        .saturating_add(1)
-        .saturating_mul(size_of::<(Arc<str>, Arc<str>)>())
-        .saturating_add("__name__".len())
-        .saturating_add(metric.name().map_or(0, str::len))
-        .saturating_add(4 * size_of::<usize>())
-        .saturating_add(size_of::<LabelKey>())
-}
-
 /// Merges the partial states of one aggregation into its result. Groups are keyed by their full
 /// label set, the group key a `Partial` exports, and keep their first-arrival order.
 pub struct FloatMerger {
@@ -385,7 +355,7 @@ pub struct FloatMerger {
     op: AggregateOp,
     /// A `without` grouping, whose result labels drop what its key keeps ([`grouping_labels`]).
     without: bool,
-    group_index: HashMap<LabelKey, usize>,
+    group_index: HashMap<LabelSetKey, usize>,
     groups: Vec<Group>,
     retained: usize,
 }
@@ -488,7 +458,7 @@ impl FloatMerger {
                     "aggregate state names a position with no contribution".into(),
                 ));
             }
-            let (index, live) = match opened {
+            let index = match opened {
                 Some(group) => group,
                 None => {
                     let group = self.find_or_open_group(&row.metric, &mut budget)?;
@@ -512,7 +482,7 @@ impl FloatMerger {
                     }
                 }
             });
-            self.write_point(index, point, states, live, &mut budget)?;
+            self.write_point(index, point, states, &mut budget)?;
             if let Some(error) = state_error {
                 return Err(error);
             }
@@ -520,19 +490,18 @@ impl FloatMerger {
         Ok(())
     }
 
+    /// The group `metric` names, opened on first sight.
     fn find_or_open_group(
         &mut self,
         metric: &SeriesLabels,
         budget: &mut impl FnMut(usize) -> Result<()>,
-    ) -> Result<(usize, usize)> {
-        budget(self.retained.saturating_add(key_workspace_bytes(metric)))?;
-        let key = label_key(metric);
-        let live = key_bytes(&key);
-        let index = match self.group_index.get(&key).copied() {
-            Some(index) => index,
-            None => self.open_group(metric.clone(), key, live, budget)?,
-        };
-        Ok((index, live))
+    ) -> Result<usize> {
+        let key = label_set_key(metric);
+        match self.group_index.get(&key).copied() {
+            Some(index) => Ok(index),
+            // A group outlives the frame that its first row came in.
+            None => self.open_group(metric.detached(), key, budget),
+        }
     }
 
     /// Reuses each destination block for the length of the contiguous state run inside it.
@@ -545,7 +514,7 @@ impl FloatMerger {
         if values.is_empty() {
             return Ok(());
         }
-        let (index, live) = self.find_or_open_group(&row.metric, budget)?;
+        let index = self.find_or_open_group(&row.metric, budget)?;
         let op = self.op;
         for run in row.time.runs() {
             let mut point = run.position;
@@ -553,7 +522,7 @@ impl FloatMerger {
             while !input.is_empty() {
                 let offset = point % BLOCK_POINTS;
                 let count = input.len().min(BLOCK_POINTS - offset);
-                let block = self.point_block(index, point / BLOCK_POINTS, live, budget)?;
+                let block = self.point_block(index, point / BLOCK_POINTS, budget)?;
                 let slots = &mut block[2 * offset..2 * (offset + count)];
                 let (chunk, rest) = input.split_at(count);
                 match op {
@@ -604,7 +573,7 @@ impl FloatMerger {
             let index = match opened {
                 Some(index) => index,
                 None => {
-                    let index = self.open_row_group(&row.metric, &mut budget)?;
+                    let index = self.find_or_open_group(&row.metric, &mut budget)?;
                     opened = Some(index);
                     index
                 }
@@ -624,21 +593,6 @@ impl FloatMerger {
             }
         }
         Ok(())
-    }
-
-    /// The group `metric` names, opened on first sight.
-    fn open_row_group(
-        &mut self,
-        metric: &SeriesLabels,
-        budget: &mut impl FnMut(usize) -> Result<()>,
-    ) -> Result<usize> {
-        budget(self.retained.saturating_add(key_workspace_bytes(metric)))?;
-        let key = label_key(metric);
-        let live = key_bytes(&key);
-        match self.group_index.get(&key).copied() {
-            Some(index) => Ok(index),
-            None => self.open_group(metric.clone(), key, live, budget),
-        }
     }
 
     /// Merges one field's payload into the state of `(point, field)`, admitting what it allocates.
@@ -703,8 +657,7 @@ impl FloatMerger {
     fn open_group(
         &mut self,
         metric: SeriesLabels,
-        key: LabelKey,
-        live: usize,
+        key: LabelSetKey,
         budget: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<usize> {
         let capacity = self.groups.capacity();
@@ -719,13 +672,10 @@ impl FloatMerger {
         } else {
             map_capacity
         };
-        let key_live = key_bytes(&key);
         let metric_live = metric_bytes(&metric);
         // A realloc keeps both buffers alive while it copies.
         budget(
             self.retained
-                .saturating_add(live)
-                .saturating_add(key_live)
                 .saturating_add(metric_live)
                 .saturating_add(if next_capacity > capacity {
                     next_capacity.saturating_mul(size_of::<Group>())
@@ -760,8 +710,7 @@ impl FloatMerger {
                 hash_map_backing_bytes(self.group_index.capacity())
                     .saturating_sub(hash_map_backing_bytes(map_capacity)),
             )
-            .saturating_add(metric_live)
-            .saturating_add(key_live);
+            .saturating_add(metric_live);
         Ok(index)
     }
 
@@ -771,14 +720,13 @@ impl FloatMerger {
         index: usize,
         point: usize,
         states: impl Iterator<Item = Option<AccumulatorState>>,
-        live: usize,
         budget: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
         let width = self.schema.fields.len();
         let op = self.op;
         let words = op.state_words();
         let point_words = width.saturating_mul(words);
-        let block = self.point_block(index, point / BLOCK_POINTS, live, budget)?;
+        let block = self.point_block(index, point / BLOCK_POINTS, budget)?;
         let offset = (point % BLOCK_POINTS) * point_words;
         for (slot, state) in block[offset..offset + point_words]
             .chunks_exact_mut(words)
@@ -795,7 +743,6 @@ impl FloatMerger {
         &mut self,
         index: usize,
         block_index: usize,
-        live: usize,
         budget: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<&mut [f64]> {
         let width = self.schema.fields.len();
@@ -808,7 +755,6 @@ impl FloatMerger {
             BTreeEntry::Vacant(entry) => {
                 budget(
                     self.retained
-                        .saturating_add(live)
                         .saturating_add(states_bytes)
                         .saturating_add(btree_backing_bytes(entries.saturating_add(1))),
                 )?;
@@ -1342,20 +1288,14 @@ mod tests {
                     kind,
                 };
                 candidate.merge_row(&row, &mut budget).unwrap();
-                let (index, live) = scalar.find_or_open_group(&metric, &mut budget).unwrap();
+                let index = scalar.find_or_open_group(&metric, &mut budget).unwrap();
                 for (point, position) in row.time.positions() {
                     let state = AccumulatorState {
                         value: values[position],
                         ..Default::default()
                     };
                     scalar
-                        .write_point(
-                            index,
-                            point,
-                            std::iter::once(Some(state)),
-                            live,
-                            &mut budget,
-                        )
+                        .write_point(index, point, std::iter::once(Some(state)), &mut budget)
                         .unwrap();
                 }
             }

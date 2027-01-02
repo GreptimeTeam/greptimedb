@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -30,19 +30,21 @@ use datafusion::physical_plan::expressions::Column;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
-use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{FrameLabelMode, SeriesFrameDeclaration};
+use datatypes::series::{OMITTED_LABELS_DIGEST, SeriesOrdering};
 use store_api::region_engine::RawLabelSource;
 use table::table::scan::{
     AdaptiveScanParallelism, RegionScanExec, SeriesScanExec, assign_partition_ranges,
     series_scan_partitions,
 };
 
+use crate::extension_plan::late_labels::late_label_source;
 use crate::extension_plan::{
     Absent, EmptyMetric, FrameRedeclare, FusedSeries, HistogramFold, InstantManipulate,
     RangeManipulate, RawSeriesSource, RowSeriesSource, RowSeriesSourceExec, ScalarCalculate,
     SeriesDivide, SeriesNormalize, SeriesRepartitionExec, UnionDistinctOn,
 };
+use crate::native::label_demand::{LabelDemand, source_label_demands};
 
 pub struct PromExtensionPlanner;
 
@@ -203,8 +205,25 @@ fn plan_fused_series(
         ));
     }
     let scan_target_partitions = fused_scan_width(&scans, target_partitions, adaptive);
+    let late_labels = late_label_source(
+        fused.tree(),
+        &binding.tags,
+        binding.metric_name.as_ref(),
+        scans.len(),
+    );
+    // The sources share one binding, which has the labels that any of them needs.
+    let demands = if scans.len() > 1 {
+        source_label_demands(
+            fused.tree(),
+            &LabelDemand::All,
+            &vec![binding.tags.clone(); scans.len()],
+            &vec![binding.metric_name.clone(); scans.len()],
+        )
+    } else {
+        HashMap::new()
+    };
     let mut series_inputs = Vec::with_capacity(scans.len());
-    for (scan, field_names) in scans.into_iter().zip(source_fields) {
+    for (source, (scan, field_names)) in scans.into_iter().zip(source_fields).enumerate() {
         let projected;
         let tags: &[String] =
             if physical_inputs.len() == 1 && scan.supports_partial_label_projection() {
@@ -217,7 +236,10 @@ fn plan_fused_series(
                 projected = binding
                     .tags
                     .iter()
-                    .filter(|tag| tag.as_str() != METRIC_NAME && scan_names.contains(tag.as_str()))
+                    .filter(|tag| {
+                        tag.as_str() == OMITTED_LABELS_DIGEST
+                            || tag.as_str() != METRIC_NAME && scan_names.contains(tag.as_str())
+                    })
                     .cloned()
                     .collect::<Vec<_>>();
                 if !FusedSeries::local_projection_ok(fused.tree(), &binding.tags, &projected) {
@@ -227,13 +249,24 @@ fn plan_fused_series(
             } else {
                 &binding.tags
             };
-        let series_scan = series_scan(
+        let narrowed = demands
+            .get(&source)
+            .filter(|_| scan.supports_partial_label_projection())
+            .and_then(|demand| demand.dropped(tags))
+            .map(|dropped| dropped.kept(tags));
+        let tags = narrowed.as_deref().unwrap_or(tags);
+        let mut series_scan = series_scan(
             scan,
             metric_name,
             tags,
             &field_names,
             scan_target_partitions,
         )?;
+        if let Some((_, early)) = late_labels.as_ref().filter(|(late, _)| *late == source)
+            && let Some(narrow) = series_scan.with_late_labels(early)?
+        {
+            series_scan = narrow;
+        }
         series_inputs.push((
             series_scan.clone() as Arc<dyn ExecutionPlan>,
             series_scan.label_source().clone(),

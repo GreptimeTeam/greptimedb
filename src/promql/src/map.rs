@@ -34,12 +34,12 @@ use std::sync::Arc;
 
 use datafusion::error::{DataFusionError, Result};
 use datatypes::arrow::array::{Float64Array, Float64Builder, UInt32Builder};
+use datatypes::series::SeriesLabels;
 use datatypes::series::histogram::{HistogramBatchBuilder, HistogramView};
 use datatypes::series::samples::{
     DenseSamplesRef, HistogramSamples, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
 use datatypes::series::time::{GridRange, TimeAxis};
-use datatypes::series::{Label, SeriesLabels};
 
 use crate::histogram_eval::float_histogram::FloatHistogram;
 
@@ -330,24 +330,15 @@ fn map_float_fields(
 /// does. Empty values are dropped too: Prometheus has no empty labels, and keeping them would hide
 /// a same-labelset collision from the caller.
 pub(crate) fn drop_metric_name(metric: &SeriesLabels) -> Result<SeriesLabels> {
-    let tags = metric.tags();
-    let reject = |label: &Label| {
-        label.value.is_empty() || matches!(label.name.as_ref(), "__type__" | "__unit__")
-    };
-    let Some(first) = tags.iter().position(reject) else {
+    let reject =
+        |name: &str, value: &str| value.is_empty() || matches!(name, "__type__" | "__unit__");
+    if !metric.iter_tags().any(|(name, value)| reject(name, value)) {
         let mut result = metric.clone();
         result.remove("__name__");
         return Ok(result);
-    };
-
-    let mut kept = tags[..first].to_vec();
-    kept.extend(
-        tags[first + 1..]
-            .iter()
-            .filter(|label| !reject(label))
-            .cloned(),
-    );
-    SeriesLabels::try_new(None, kept).map_err(series_error)
+    }
+    let tags = metric.kept_tags(|name, value| !reject(name, value));
+    SeriesLabels::try_new(None, tags).map_err(series_error)
 }
 
 /// Builds a label set from the selected nonempty tags and the supplied metric name.
@@ -356,11 +347,8 @@ pub(crate) fn rebuild_labels(
     name: Option<Arc<str>>,
     keep: impl Fn(&str) -> bool,
 ) -> Result<SeriesLabels> {
-    let tags = metric.tags();
-    if !tags
-        .iter()
-        .any(|label| label.value.is_empty() || !keep(&label.name))
-    {
+    let kept = |name: &str, value: &str| !value.is_empty() && keep(name);
+    if metric.iter_tags().all(|(name, value)| kept(name, value)) {
         // Nothing to drop: the shared label array already is the result, so hand it on
         // instead of copying it into a vector that the caller would then discard. A group key
         // outlives the scan, so it takes the materialized array rather than the batch view that
@@ -376,12 +364,7 @@ pub(crate) fn rebuild_labels(
         return Ok(unchanged);
     }
 
-    let tags = tags
-        .iter()
-        .filter(|label| !label.value.is_empty() && keep(&label.name))
-        .cloned()
-        .collect();
-    SeriesLabels::try_new(name, tags).map_err(series_error)
+    SeriesLabels::try_new(name, metric.kept_tags(kept)).map_err(series_error)
 }
 
 impl MathOp {

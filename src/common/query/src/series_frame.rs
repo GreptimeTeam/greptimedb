@@ -43,6 +43,9 @@ use std::time::Duration;
 use common_error::ext::BoxedError;
 use common_recordbatch::{DfRecordBatch, DfSendableRecordBatchStream};
 use datafusion_common::DataFusionError;
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
+};
 use datafusion_physical_plan::RecordBatchStream;
 use datatypes::arrow::datatypes::{Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
 use datatypes::error::InvalidSeriesSnafu;
@@ -502,6 +505,22 @@ pub fn unpack_raw_series(
     source: DfSendableRecordBatchStream,
     expected: Option<Arc<SeriesSchema>>,
 ) -> datafusion_common::Result<SendableRawSeriesStream> {
+    unpack_raw_series_in(
+        source,
+        expected,
+        &(Arc::new(UnboundedMemoryPool::default()) as _),
+    )
+}
+
+/// [`unpack_raw_series`] that reserves the decoded labels in `pool`.
+///
+/// The labels of a frame share one batch, which the last series of the frame releases, so a
+/// consumer that charges a series for its own labels does not cover it.
+pub fn unpack_raw_series_in(
+    source: DfSendableRecordBatchStream,
+    expected: Option<Arc<SeriesSchema>>,
+    pool: &Arc<dyn MemoryPool>,
+) -> datafusion_common::Result<SendableRawSeriesStream> {
     let frame_schema = source.schema();
     let declaration = SeriesFrameDeclaration::parse(frame_schema.as_ref()).map_err(codec_error)?;
     if declaration.content() != FrameContent::Raw {
@@ -528,6 +547,7 @@ pub fn unpack_raw_series(
         validator: SequenceValidator::new(ordering),
         pending: Vec::new().into_iter(),
         decoder,
+        labels: MemoryConsumer::new("SeriesFrameLabels").register(pool),
     }))
 }
 
@@ -544,6 +564,22 @@ pub fn unpack_raw_series(
 pub fn unpack_evaluated_series(
     source: DfSendableRecordBatchStream,
     expected: Option<Arc<SeriesSchema>>,
+) -> datafusion_common::Result<SendableEvaluatedSeriesStream> {
+    unpack_evaluated_series_in(
+        source,
+        expected,
+        &(Arc::new(UnboundedMemoryPool::default()) as _),
+    )
+}
+
+/// [`unpack_evaluated_series`] that reserves the decoded labels in `pool`.
+///
+/// The labels of a frame share one batch, which the last series of the frame releases, so a
+/// consumer that charges a series for its own labels does not cover it.
+pub fn unpack_evaluated_series_in(
+    source: DfSendableRecordBatchStream,
+    expected: Option<Arc<SeriesSchema>>,
+    pool: &Arc<dyn MemoryPool>,
 ) -> datafusion_common::Result<SendableEvaluatedSeriesStream> {
     let frame_schema = source.schema();
     let declaration = SeriesFrameDeclaration::parse(frame_schema.as_ref()).map_err(codec_error)?;
@@ -568,6 +604,7 @@ pub fn unpack_evaluated_series(
         validator: EvaluatedSequenceValidator::new(),
         pending: Vec::new().into_iter(),
         decoder,
+        labels: MemoryConsumer::new("SeriesFrameLabels").register(pool),
     }))
 }
 
@@ -1510,6 +1547,8 @@ struct UnpackStream {
     validator: SequenceValidator,
     pending: std::vec::IntoIter<RawSeriesChunk>,
     decoder: SeriesFrameDecoder,
+    /// Opens the reservation of the labels of each frame.
+    labels: MemoryReservation,
 }
 
 impl RawSeriesStream for UnpackStream {
@@ -1577,10 +1616,13 @@ impl Stream for UnpackStream {
                         if batch.schema() != this.frame_schema {
                             return Err(invalid("raw frame schema mismatch"));
                         }
+                        let reservation = Arc::new(this.labels.new_empty());
                         this.decoder
-                            .decode_raw(&batch)
+                            .decode_raw_with_owner(&batch, reservation.clone())
                             .map_err(codec_error)
                             .and_then(|chunks| {
+                                let labels = chunks.first().and_then(|chunk| chunk.metric.as_ref());
+                                reservation.try_grow(labels.map_or(0, SeriesLabels::batch_size))?;
                                 for chunk in &chunks {
                                     this.validator.validate(chunk)?;
                                 }
@@ -1612,6 +1654,8 @@ struct UnpackEvaluatedStream {
     validator: EvaluatedSequenceValidator,
     pending: std::vec::IntoIter<(Series, bool)>,
     decoder: SeriesFrameDecoder,
+    /// Opens the reservation of the labels of each frame.
+    labels: MemoryReservation,
 }
 
 impl UnpackEvaluatedStream {
@@ -1652,10 +1696,13 @@ impl Stream for UnpackEvaluatedStream {
                         if batch.schema() != this.frame_schema {
                             return Err(invalid("evaluated frame schema mismatch"));
                         }
+                        let reservation = Arc::new(this.labels.new_empty());
                         this.decoder
-                            .decode_evaluated(&batch)
+                            .decode_evaluated_with_owner(&batch, reservation.clone())
                             .map_err(codec_error)
                             .and_then(|chunks| {
+                                let labels = chunks.first().map(|(series, _)| &series.metric);
+                                reservation.try_grow(labels.map_or(0, SeriesLabels::batch_size))?;
                                 for (series, is_last) in &chunks {
                                     this.validator.validate(series, *is_last)?;
                                 }
