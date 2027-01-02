@@ -107,7 +107,7 @@ use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBui
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
 use crate::sst::parquet::reader::{
-    ReaderMetrics, TermFileMetrics, expr_has_timestamp_timezone_literal,
+    ParquetReaderBuilder, ReaderMetrics, TermFileMetrics, expr_has_timestamp_timezone_literal,
 };
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
@@ -324,6 +324,8 @@ impl ScanRegion {
         request: ScanRequest,
         cache_strategy: CacheStrategy,
     ) -> ScanRegion {
+        // Both the proven reader and the regular index appliers capture this strategy.
+        let cache_strategy = cache_strategy.with_read_policy(request.read_policy);
         ScanRegion {
             version,
             access_layer,
@@ -784,10 +786,6 @@ impl ScanRegion {
             self.version.options.append_mode,
         );
 
-        // The index appliers read the cache strategy before the input builder applies the policy.
-        self.cache_strategy = self
-            .cache_strategy
-            .with_read_policy(self.request.read_policy);
         let (non_field_filters, field_filters) =
             self.partition_by_field_filters(&self.request.filters);
         let inverted_index_appliers = [
@@ -806,16 +804,10 @@ impl ScanRegion {
         // Queries share the version's storage alias and window width; each file
         // adds its own path, size, owner and time bounds.
         #[cfg(feature = "enterprise")]
-        let remote_read = self.cache_strategy.remote_cache().map(|_| {
-            Arc::new(RemoteReadContext {
-                storage_name: self.version.options.storage.clone(),
-                time_window_size: self
-                    .version
-                    .compaction_time_window
-                    .map(|window| window.as_secs() as i64),
-                logical_region_id: Some(self.version.metadata.region_id),
-            })
-        });
+        let remote_read = self
+            .cache_strategy
+            .remote_cache()
+            .map(|_| Arc::new(self.remote_read_context()));
         #[cfg(feature = "enterprise")]
         let input = ScanInput::builder(self.access_layer, mapper)
             .with_time_range(Some(time_range))
@@ -1197,6 +1189,31 @@ impl ScanRegion {
         })
     }
 
+    #[cfg(feature = "enterprise")]
+    fn remote_read_context(&self) -> RemoteReadContext {
+        RemoteReadContext {
+            storage_name: self.version.options.storage.clone(),
+            time_window_size: self
+                .version
+                .compaction_time_window
+                .map(|window| window.as_secs() as i64),
+            logical_region_id: Some(self.version.metadata.region_id),
+        }
+    }
+
+    fn query_puffin_factory(&self) -> crate::sst::index::puffin_manager::PuffinManagerFactory {
+        let factory = self.access_layer.puffin_manager_factory().clone();
+        #[cfg(feature = "enterprise")]
+        if let Some(cache) = self.cache_strategy.remote_cache() {
+            return factory.with_remote_cache(
+                cache.clone(),
+                self.remote_read_context(),
+                self.version.ssts.clone(),
+            );
+        }
+        factory
+    }
+
     /// Use the latest schema to build the inverted index applier.
     fn build_invereted_index_applier(&self, filters: &[Expr]) -> Option<InvertedIndexApplierRef> {
         if self.ignore_inverted_index {
@@ -1221,9 +1238,9 @@ impl ScanRegion {
                     .ignore_column_ids
                     .iter(),
             ),
-            self.access_layer.puffin_manager_factory().clone(),
+            self.query_puffin_factory(),
         )
-        .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
+        .with_file_cache(file_cache, self.cache_strategy.download_index_on_miss())
         .with_inverted_index_cache(inverted_index_cache)
         .with_puffin_metadata_cache(puffin_metadata_cache)
         .build(filters)
@@ -1248,9 +1265,9 @@ impl ScanRegion {
             self.access_layer.path_type(),
             self.access_layer.object_store().clone(),
             self.version.metadata.as_ref(),
-            self.access_layer.puffin_manager_factory().clone(),
+            self.query_puffin_factory(),
         )
-        .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
+        .with_file_cache(file_cache, self.cache_strategy.download_index_on_miss())
         .with_bloom_filter_index_cache(bloom_filter_index_cache)
         .with_puffin_metadata_cache(puffin_metadata_cache)
         .build(filters)
@@ -1273,10 +1290,10 @@ impl ScanRegion {
             self.access_layer.table_dir().to_string(),
             self.access_layer.path_type(),
             self.access_layer.object_store().clone(),
-            self.access_layer.puffin_manager_factory().clone(),
+            self.query_puffin_factory(),
             self.version.metadata.as_ref(),
         )
-        .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
+        .with_file_cache(file_cache, self.cache_strategy.download_index_on_miss())
         .with_puffin_metadata_cache(puffin_metadata_cache)
         .with_bloom_filter_cache(bloom_filter_index_cache)
         .build(filters)
@@ -1547,6 +1564,18 @@ pub(crate) struct ScanInputBuilder {
 }
 
 impl ScanInput {
+    /// Planning and execution must use the same cache routing for a file's footer.
+    pub(crate) fn parquet_reader(&self, file: &FileHandle) -> ParquetReaderBuilder {
+        let reader = self
+            .access_layer
+            .read_sst(file.clone())
+            .cache(self.cache_strategy.clone())
+            .compaction(self.compaction);
+        #[cfg(feature = "enterprise")]
+        let reader = reader.remote_read(self.remote_read.clone());
+        reader
+    }
+
     fn try_apply_physical_type(&mut self, root: &str, ty: &ArrowType) {
         #[cfg(feature = "enterprise")]
         if !self.extension_ranges().is_empty() {
@@ -2292,16 +2321,11 @@ impl ScanInput {
         let may_build_selective_row_selection = predicate.is_some() || proven_rows.is_some();
         let postpone_time_index_filter = time_range_covers_file(self.implied_time_range(), file);
         let reader = self
-            .access_layer
-            .read_sst(file.clone())
+            .parquet_reader(file)
             .memory_tracker(self.scan_memory_tracker.clone())
             .predicate(predicate)
             .projection(Some(self.read_cols.clone()))
             .json2_rewrite_targets(self.json2_rewrite_targets.clone())
-            .cache(self.cache_strategy.clone());
-        #[cfg(feature = "enterprise")]
-        let reader = reader.remote_read(self.remote_read.clone());
-        let reader = reader
             .inverted_index_appliers(self.inverted_index_appliers.clone())
             .bloom_filter_index_appliers(self.bloom_filter_index_appliers.clone())
             .fulltext_index_appliers(self.fulltext_index_appliers.clone());
@@ -2313,7 +2337,6 @@ impl ScanInput {
         };
         let res = reader
             .expected_metadata(Some(self.mapper.metadata().clone()))
-            .compaction(self.compaction)
             .pre_filter_mode(pre_filter_mode)
             .postpone_time_index_filter(postpone_time_index_filter)
             .skip_fixed_columns(

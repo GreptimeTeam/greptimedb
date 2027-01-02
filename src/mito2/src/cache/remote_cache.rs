@@ -29,6 +29,7 @@ use futures::stream::BoxStream;
 use store_api::storage::RegionId;
 
 use crate::cache::columnar::SliceKind;
+pub use crate::cache::remote_write::RemoteSstBypass;
 pub use crate::cache::window::route_window_start;
 use crate::sst::file::FileMeta;
 
@@ -107,6 +108,12 @@ pub type BoxBytesStream = BoxStream<'static, Result<Bytes, BoxedError>>;
 /// dropping a write stream falls back to the object store.
 #[async_trait::async_trait]
 pub trait RemoteCache: Send + Sync + 'static {
+    /// Optional view for ordinary queries that allows server-side fills.
+    /// Compaction, one-off scans and writes keep the original cache-only handle.
+    fn read_through(&self) -> Option<&RemoteCacheRef> {
+        None
+    }
+
     /// Reads one slice.
     async fn get(&self, obj: &CacheObject<'_>, slice: &CacheSlice) -> Option<Bytes>;
 
@@ -246,6 +253,25 @@ pub struct RemoteReadTarget {
     pub object: RemoteObjectInfo,
 }
 
+impl RemoteReadTarget {
+    /// The Puffin reader has already converted blob offsets to file offsets.
+    pub(crate) async fn read_index_ranges(&self, ranges: &[Range<u64>]) -> Vec<Option<Bytes>> {
+        let pieces = ranges
+            .iter()
+            .map(|range| (SliceKind::Index, range.clone()))
+            .collect::<Vec<_>>();
+        read_slices(&self.cache, &self.object, &pieces).await
+    }
+
+    /// A Parquet tail range may contain both footer and offset index bytes.
+    pub(crate) async fn read_metadata_range(&self, range: Range<u64>) -> Option<Bytes> {
+        read_slices(&self.cache, &self.object, &[(SliceKind::Metadata, range)])
+            .await
+            .pop()
+            .flatten()
+    }
+}
+
 impl fmt::Debug for RemoteReadTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteReadTarget")
@@ -362,7 +388,7 @@ pub(crate) async fn read_data_ranges(
     read_slices(cache, object, &pieces).await
 }
 
-/// Reads classified byte ranges of one Narthex part through the shared cache.
+/// Reads classified byte ranges of one physical object through the shared cache.
 ///
 /// Returns one slot per piece, in request order: `Some` when the cache answered
 /// with the exact number of bytes, `None` when the caller must read that piece

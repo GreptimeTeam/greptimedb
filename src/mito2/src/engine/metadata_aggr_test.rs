@@ -3786,17 +3786,16 @@ async fn test_metadata_aggr_append_mode_unfiltered_min_max_ts() {
     engine.stop().await.unwrap();
 }
 
-/// Term counts come from the native postings of fully covered SSTs; the
-/// memtable and other files are scanned with the full filter.
-#[tokio::test]
-async fn test_metadata_aggr_counts_term_postings() {
+async fn create_term_region(
+    env: &mut TestEnv,
+    fulltext_tag: bool,
+) -> (MitoEngine, RegionId, Arc<IndexBuildListener>) {
     use api::v1::value::ValueData;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, FulltextBackend, FulltextOptions};
 
     use crate::test_util::{build_rows, flush_region, put_rows, rows_schema};
 
-    let mut env = TestEnv::new().await;
     let listener = Arc::new(IndexBuildListener::default());
     let config = MitoConfig {
         experimental_metadata_aggr: true,
@@ -3829,9 +3828,17 @@ async fn test_metadata_aggr_counts_term_postings() {
             ..Default::default()
         })
         .unwrap();
-    request.column_metadatas[0]
-        .column_schema
-        .set_inverted_index(true);
+    let tag = &mut request.column_metadatas[0].column_schema;
+    if fulltext_tag {
+        tag.set_fulltext_options(&FulltextOptions {
+            enable: true,
+            backend: FulltextBackend::Bloom,
+            ..Default::default()
+        })
+        .unwrap();
+    } else {
+        tag.set_inverted_index(true);
+    }
     let schema = rows_schema(&request);
     engine
         .handle_request(region_id, RegionRequest::Create(request))
@@ -3875,7 +3882,92 @@ async fn test_metadata_aggr_counts_term_postings() {
     flush_region(&engine, region_id, None).await;
     listener.wait_finish(2).await;
     put(8, 10).await;
+    (engine, region_id, listener)
+}
 
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn test_proven_reader_respects_remote_cache_policy() {
+    use store_api::storage::ScanReadPolicy;
+
+    use crate::cache::remote_cache::ObjectKind;
+    use crate::cache::test_util::InMemoryRemoteCache;
+
+    let mut env = TestEnv::new().await;
+    let (engine, region_id, _) = create_term_region(&mut env, true).await;
+    let region = engine.get_region(region_id).unwrap();
+    for policy in [ScanReadPolicy::Default, ScanReadPolicy::BulkOnce] {
+        let through = Arc::new(InMemoryRemoteCache::default());
+        let only = Arc::new(InMemoryRemoteCache::default().with_read_through(through.clone()));
+        let cache = CacheManager::builder()
+            .index_metadata_size(1 << 20)
+            .index_content_size(1 << 20)
+            .index_content_page_size(64)
+            .remote_cache(Some(only.clone()))
+            .build();
+        // Postings prove the field predicate, leaving the tag's full-text index
+        // to be read by the independently constructed proven reader.
+        let request = ScanRequest {
+            filters: vec![
+                matches_term_udf().call(vec![lower().call(vec![col("field_0")]), lit("error")]),
+                // Spaces guarantee a complete token between the wildcards.
+                col("tag_0").like(lit("% missing %")),
+            ],
+            projection: Some(vec![0, 2]),
+            select_term_rows: true,
+            read_policy: policy,
+            ..Default::default()
+        };
+        let input = ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            request,
+            CacheStrategy::EnableAll(Arc::new(cache)),
+        )
+        .with_experimental_metadata_aggr(true)
+        .scan_input()
+        .await
+        .unwrap();
+        let Some(ScanSplitPlan::TermRows(selection)) = input.split else {
+            panic!("expected term selection");
+        };
+        let (expected, unused) = if policy == ScanReadPolicy::BulkOnce {
+            (only, through)
+        } else {
+            (through, only)
+        };
+        // Resolve the term first so only the remaining predicate can trigger
+        // a Puffin lookup during pruning.
+        let Some(FileRows::Proven(decision)) = &selection.proven.file_rows else {
+            panic!("expected proven rows");
+        };
+        let file = &selection.proven.files[0];
+        assert!(!decision.rows(file).await.unwrap().is_empty());
+        let before = expected.queries().len();
+        selection
+            .proven
+            .prune_file(file, PreFilterMode::All, &mut ReaderMetrics::default())
+            .await
+            .unwrap();
+        assert!(
+            expected.queries()[before..]
+                .iter()
+                .any(|q| q.object_kind == ObjectKind::Puffin),
+            "missing residual Puffin read for {policy:?}"
+        );
+        assert!(unused.queries().is_empty());
+    }
+    engine.stop().await.unwrap();
+}
+
+/// Term counts come from the native postings of fully covered SSTs; the
+/// memtable and other files are scanned with the full filter.
+#[tokio::test]
+async fn test_metadata_aggr_counts_term_postings() {
+    use crate::test_util::flush_region;
+
+    let mut env = TestEnv::new().await;
+    let (engine, region_id, listener) = create_term_region(&mut env, false).await;
     let udf = matches_term_udf();
     let term = |term: &str| udf.call(vec![lower().call(vec![col("field_0")]), lit(term)]);
     let ts = |millis: i64| lit(ScalarValue::TimestampMillisecond(Some(millis), None));

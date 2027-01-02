@@ -415,7 +415,7 @@ impl ParquetReaderBuilder {
         }
     }
 
-    /// Reads data ranges from the shared cache before the object store.
+    /// Reads metadata and data ranges from the shared cache before the object store.
     ///
     /// Absent or `None` keeps every read on the object store and the local
     /// caches.
@@ -826,13 +826,8 @@ impl ParquetReaderBuilder {
 
         drop(footer);
 
-        // Compaction consumes L0 once. Do not let a skipped shared read defer refill.
         #[cfg(feature = "enterprise")]
-        let remote_read = if self.compaction && self.file_handle.meta_ref().level == 0 {
-            None
-        } else {
-            self.remote_read.clone()
-        };
+        let remote_read = self.remote_read.clone();
         // With shared reads, data misses decide refill even when metadata is cached.
         #[cfg(feature = "enterprise")]
         let local_refill = if !selection.is_empty()
@@ -1177,10 +1172,24 @@ impl ParquetReaderBuilder {
             return Ok((metadata, false));
         }
 
-        // Cache miss, load metadata directly.
+        // Only the single-flight leader gets here after a local miss.
         let mut metadata_loader =
             MetadataLoader::new(self.object_store.clone(), file_path, file_size);
         metadata_loader.with_page_index_policy(page_index_policy);
+        #[cfg(feature = "enterprise")]
+        if let Some(context) = self.remote_read.as_deref()
+            && let Some(cache) = self.cache_strategy.remote_cache()
+        {
+            metadata_loader.with_remote_read(RemoteReadTarget {
+                cache: cache.clone(),
+                object: context.object_for(
+                    self.file_handle.meta_ref(),
+                    file_path.to_owned(),
+                    file_size,
+                    ObjectKind::Parquet,
+                ),
+            });
+        }
         let metadata = metadata_loader
             .load_with_footer(cache_metrics, footer)
             .await?;

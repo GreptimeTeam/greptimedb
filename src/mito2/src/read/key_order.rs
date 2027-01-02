@@ -50,10 +50,7 @@ impl KeyOrderedRanges {
         if input.region_metadata().primary_key_encoding != PrimaryKeyEncoding::Sparse {
             return Ok(None);
         }
-        let readers = input.files.iter().map(|file| {
-            let reader = input.access_layer.read_sst(file.clone());
-            reader.cache(input.cache_strategy.clone())
-        });
+        let readers = input.files.iter().map(|file| input.parquet_reader(file));
         let readers = readers.collect::<Vec<_>>();
         let footers: Vec<_> = futures::stream::iter(readers)
             .map(|reader| {

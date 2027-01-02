@@ -38,6 +38,8 @@ use snafu::{IntoError as _, ResultExt};
 use store_api::metadata::{ColumnMetadata, RegionMetadata};
 use store_api::storage::consts::{OP_TYPE_COLUMN_NAME, PRIMARY_KEY_COLUMN_NAME};
 
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::RemoteReadTarget;
 use crate::error::{self, Result};
 use crate::region::options::MergeMode;
 use crate::sst::file::FileTimeRange;
@@ -76,6 +78,8 @@ pub struct MetadataLoader<'a> {
     // The size of parquet file
     file_size: u64,
     page_index_policy: PageIndexPolicy,
+    #[cfg(feature = "enterprise")]
+    remote: Option<RemoteReadTarget>,
 }
 
 impl<'a> MetadataLoader<'a> {
@@ -90,11 +94,18 @@ impl<'a> MetadataLoader<'a> {
             file_path,
             file_size,
             page_index_policy: Default::default(),
+            #[cfg(feature = "enterprise")]
+            remote: None,
         }
     }
 
     pub(crate) fn with_page_index_policy(&mut self, page_index_policy: PageIndexPolicy) {
         self.page_index_policy = page_index_policy;
+    }
+
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn with_remote_read(&mut self, target: RemoteReadTarget) {
+        self.remote = Some(target);
     }
 
     /// Get the size of parquet file. If file_size is 0, stat the object store to get the size.
@@ -120,7 +131,6 @@ impl<'a> MetadataLoader<'a> {
         cache_metrics: &mut MetadataCacheMetrics,
         mut footer: Option<&mut FooterReads>,
     ) -> Result<ParquetMetaData> {
-        let path = self.file_path;
         let file_size = match &mut footer {
             Some(f) => match f.file_size {
                 Some(size) => size,
@@ -128,41 +138,63 @@ impl<'a> MetadataLoader<'a> {
             },
             None => self.get_file_size().await?,
         };
-        let reader = ParquetMetaDataReader::new()
-            .with_prefetch_hint(Some(DEFAULT_PREFETCH_SIZE as usize))
-            // Mito uses offset indexes to translate row selections into byte ranges. It does not
-            // consume Parquet column indexes, so decoding them only bloats the metadata cache.
-            .with_column_index_policy(PageIndexPolicy::Skip)
-            .with_offset_index_policy(self.page_index_policy);
+        // Count physical I/O across both attempts, including partial cache misses.
+        cache_metrics.num_reads = 0;
+        cache_metrics.bytes_read = 0;
+        let result = self
+            .load_once(cache_metrics, footer.as_deref_mut(), file_size)
+            .await;
+        // A complete but invalid cached tail must not make an immutable SST unreadable.
+        // Discard any captured bytes before retrying, including a deferred index prefix.
+        #[cfg(feature = "enterprise")]
+        if self.remote.is_some() && matches!(&result, Err(error::Error::ReadParquet { .. })) {
+            if let Some(saved) = &mut footer {
+                saved.ranges.clear();
+            }
+            let mut origin = Self::new(self.object_store.clone(), self.file_path, file_size);
+            origin.with_page_index_policy(self.page_index_policy);
+            return origin.load_once(cache_metrics, footer, file_size).await;
+        }
+        result
+    }
 
+    async fn load_once(
+        &self,
+        cache_metrics: &mut MetadataCacheMetrics,
+        mut footer: Option<&mut FooterReads>,
+        file_size: u64,
+    ) -> Result<ParquetMetaData> {
+        let path = self.file_path;
         let num_reads = AtomicUsize::new(0);
         let bytes_read = AtomicU64::new(0);
-        let replay = if self.page_index_policy == PageIndexPolicy::Optional {
-            footer.take().map(std::mem::take)
-        } else {
-            None
-        };
-        let fetch = ObjectStoreFetch {
+        let fetch = MetadataRangeFetch {
             object_store: &self.object_store,
             file_path: self.file_path,
             num_reads: &num_reads,
             bytes_read: &bytes_read,
-            replay,
+            replay: if self.page_index_policy == PageIndexPolicy::Optional {
+                footer.take().map(std::mem::take)
+            } else {
+                None
+            },
             capture: footer,
+            #[cfg(feature = "enterprise")]
+            remote: self.remote.as_ref(),
         };
-
-        let metadata = reader
+        let metadata = ParquetMetaDataReader::new()
+            .with_prefetch_hint(Some(DEFAULT_PREFETCH_SIZE as usize))
+            // Only offset indexes are needed to translate row selections into byte ranges.
+            .with_column_index_policy(PageIndexPolicy::Skip)
+            .with_offset_index_policy(self.page_index_policy)
             .load_and_finish(fetch, file_size)
-            .await
-            .map_err(|e| match unbox_external_error(e) {
-                Ok(os_err) => error::OpenDalSnafu {}.into_error(os_err),
-                Err(parquet_err) => error::ReadParquetSnafu { path }.into_error(parquet_err),
-            })?;
+            .await;
 
-        cache_metrics.num_reads = num_reads.into_inner();
-        cache_metrics.bytes_read = bytes_read.into_inner();
-
-        Ok(metadata)
+        cache_metrics.num_reads += num_reads.into_inner();
+        cache_metrics.bytes_read += bytes_read.into_inner();
+        metadata.map_err(|e| match unbox_external_error(e) {
+            Ok(os_err) => error::OpenDalSnafu {}.into_error(os_err),
+            Err(parquet_err) => error::ReadParquetSnafu { path }.into_error(parquet_err),
+        })
     }
 }
 
@@ -341,16 +373,46 @@ pub fn extract_time_range(
     (min <= max).then(|| (Timestamp::new(min, unit), Timestamp::new(max, unit)))
 }
 
-struct ObjectStoreFetch<'a> {
+struct MetadataRangeFetch<'a> {
     object_store: &'a ObjectStore,
     file_path: &'a str,
     num_reads: &'a AtomicUsize,
     bytes_read: &'a AtomicU64,
     replay: Option<FooterReads>,
     capture: Option<&'a mut FooterReads>,
+    #[cfg(feature = "enterprise")]
+    remote: Option<&'a RemoteReadTarget>,
 }
 
-impl MetadataFetch for ObjectStoreFetch<'_> {
+impl MetadataRangeFetch<'_> {
+    /// The wire protocol classifies both the footer and offset index as metadata.
+    /// A tail prefetch can contain both. Count only physical object-store I/O.
+    async fn read_range(&self, range: Range<u64>) -> ParquetResult<object_store::Buffer> {
+        #[cfg(feature = "enterprise")]
+        if let Some(target) = self.remote
+            && let Some(bytes) = target.read_metadata_range(range.clone()).await
+        {
+            return Ok(bytes.into());
+        }
+
+        let len = range.end - range.start;
+        let data = self
+            .object_store
+            .read_with(self.file_path)
+            .range(range)
+            .await
+            .map_err(|e| ParquetError::External(Box::new(e)))?;
+        self.num_reads.fetch_add(1, Ordering::Relaxed);
+        self.bytes_read
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        if data.len() as u64 != len {
+            return Err(ParquetError::EOF("Short Parquet metadata read".into()));
+        }
+        Ok(data)
+    }
+}
+
+impl MetadataFetch for MetadataRangeFetch<'_> {
     fn fetch(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
         async move {
             let mut request = range.clone();
@@ -384,18 +446,7 @@ impl MetadataFetch for ObjectStoreFetch<'_> {
                     .min(suffix.len() as u64 + MAX_EXTRA_PREFETCH_SIZE);
                 request.start = request.start.saturating_sub(ahead);
             }
-            let data = self
-                .object_store
-                .read_with(self.file_path)
-                .range(request.clone())
-                .await
-                .map_err(|e| ParquetError::External(Box::new(e)))?;
-            self.num_reads.fetch_add(1, Ordering::Relaxed);
-            self.bytes_read
-                .fetch_add(data.len() as u64, Ordering::Relaxed);
-            if data.len() as u64 != request.end - request.start {
-                return Err(ParquetError::EOF("Short Parquet metadata read".into()));
-            }
+            let data = self.read_range(request.clone()).await?;
             let bytes = if suffix.is_empty() {
                 data.to_bytes()
             } else {
@@ -444,8 +495,10 @@ mod tests {
         let reads = AtomicUsize::new(0);
         let bytes = AtomicU64::new(0);
         let mut footer = FooterReads::default();
-        let mut fetch = ObjectStoreFetch {
+        let mut fetch = MetadataRangeFetch {
             object_store: &store,
+            #[cfg(feature = "enterprise")]
+            remote: None,
             file_path: "file",
             num_reads: &reads,
             bytes_read: &bytes,
@@ -473,8 +526,10 @@ mod tests {
         store.write("file", b"abcdefgh".as_slice()).await.unwrap();
         let reads = AtomicUsize::new(0);
         let bytes = AtomicU64::new(0);
-        let mut fetch = ObjectStoreFetch {
+        let mut fetch = MetadataRangeFetch {
             object_store: &store,
+            #[cfg(feature = "enterprise")]
+            remote: None,
             file_path: "file",
             num_reads: &reads,
             bytes_read: &bytes,
@@ -496,6 +551,7 @@ mod tests {
         primary_keys: &[&[u8]],
         row_group_sizes: &[usize],
         stats_enabled: EnabledStatistics,
+        footer_padding: usize,
     ) -> Vec<u8> {
         let total_rows = row_group_sizes.iter().sum::<usize>();
         let mut fields = vec![Field::new("field", ArrowDataType::Int64, true)];
@@ -522,8 +578,12 @@ mod tests {
             PARQUET_METADATA_KEY.to_string(),
             region_metadata.to_json().unwrap(),
         );
+        let mut entries = vec![key_value];
+        if footer_padding > 0 {
+            entries.push(KeyValue::new("padding".into(), "x".repeat(footer_padding)));
+        }
         let props = WriterProperties::builder()
-            .set_key_value_metadata(Some(vec![key_value]))
+            .set_key_value_metadata(Some(entries))
             .set_statistics_enabled(stats_enabled)
             .build();
 
@@ -559,6 +619,7 @@ mod tests {
             primary_keys,
             row_group_sizes,
             stats_enabled,
+            0,
         )))
         .unwrap()
         .metadata()
@@ -568,7 +629,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_metadata_loader_only_loads_offset_indexes() {
-        let parquet_bytes = build_test_parquet_bytes(false, &[], &[4], EnabledStatistics::Page);
+        let parquet_bytes = build_test_parquet_bytes(false, &[], &[4], EnabledStatistics::Page, 0);
         let file_size = parquet_bytes.len() as u64;
         let file_path = "test.parquet";
         let object_store = ObjectStore::new(Memory::default()).unwrap();
@@ -583,6 +644,81 @@ mod tests {
 
         assert!(metadata.column_index().is_none());
         assert!(metadata.offset_index().is_some());
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn shared_metadata_reads_tail_large_footer_and_offset_index() {
+        use crate::cache::remote_cache::CacheSlice;
+        use crate::cache::test_util::{InMemoryRemoteCache, test_remote_object};
+
+        let bytes = Bytes::from(build_test_parquet_bytes(
+            false,
+            &[],
+            &[4],
+            EnabledStatistics::Page,
+            DEFAULT_PREFETCH_SIZE as usize,
+        ));
+        let size = bytes.len() as u64;
+        let path = "large-footer.parquet";
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        let object = test_remote_object(path, size);
+        cache.insert(&object, bytes.clone());
+        let mut loader = MetadataLoader::new(store.clone(), path, size);
+        loader.with_page_index_policy(PageIndexPolicy::Required);
+        loader.with_remote_read(RemoteReadTarget {
+            cache: cache.clone(),
+            object: object.clone(),
+        });
+
+        // No origin object exists. The footer exceeds the tail hint, so the
+        // reader must request the serialized metadata and offset index separately.
+        let mut metrics = MetadataCacheMetrics::default();
+        let meta = loader.load(&mut metrics).await.unwrap();
+        assert!(meta.offset_index().is_some());
+        assert_eq!((metrics.num_reads, metrics.bytes_read), (0, 0));
+        let reads = cache.reads();
+        assert_eq!(reads.len(), 3);
+        assert_eq!(
+            reads[0].slices,
+            [CacheSlice::Metadata(Some(
+                size - DEFAULT_PREFETCH_SIZE..size
+            ))]
+        );
+        let column = meta.row_group(0).column(0);
+        let start = column.offset_index_offset().unwrap() as u64;
+        let end = start + column.offset_index_length().unwrap() as u64;
+        assert_eq!(reads[2].slices, [CacheSlice::Metadata(Some(start..end))]);
+
+        // Only the offset index misses. Reuse both remote footer reads.
+        store.write(path, bytes).await.unwrap();
+        cache.limit_reads_to(end..size);
+        let meta = loader.load(&mut metrics).await.unwrap();
+        assert!(meta.offset_index().is_some());
+        assert_eq!((metrics.num_reads, metrics.bytes_read), (1, end - start));
+
+        // A same-length cache hit with an invalid magic number must also fall back.
+        cache.limit_reads_to(0..size);
+        cache.insert(&object, Bytes::from(vec![0xff; size as usize]));
+        assert!(
+            loader
+                .load(&mut metrics)
+                .await
+                .unwrap()
+                .offset_index()
+                .is_some()
+        );
+        assert!(metrics.num_reads > 1);
+
+        // A corrupt cached offset index requires a retry after reading the footer
+        // from storage. Both attempts contribute to the physical I/O counters.
+        let origin_reads = metrics.num_reads;
+        let origin_bytes = metrics.bytes_read;
+        cache.limit_reads_to(start..end);
+        loader.load(&mut metrics).await.unwrap();
+        assert_eq!(metrics.num_reads, 2 * origin_reads - 1);
+        assert_eq!(metrics.bytes_read, 2 * origin_bytes - (end - start));
     }
 
     #[test]

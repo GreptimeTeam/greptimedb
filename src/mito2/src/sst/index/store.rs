@@ -26,6 +26,8 @@ use pin_project::pin_project;
 use prometheus::IntCounter;
 use snafu::ResultExt;
 
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::RemoteReadTarget;
 use crate::error::{OpenDalSnafu, Result};
 use crate::sst::byte_range;
 
@@ -99,6 +101,8 @@ impl InstrumentedStore {
             read_byte_count,
             read_count,
             file_size_hint: None,
+            #[cfg(feature = "enterprise")]
+            remote: None,
         })
     }
 
@@ -291,6 +295,17 @@ pub struct InstrumentedRangeReader<'a> {
     read_byte_count: &'a IntCounter,
     read_count: &'a IntCounter,
     file_size_hint: Option<u64>,
+    #[cfg(feature = "enterprise")]
+    remote: Option<Box<RemoteReadTarget>>,
+}
+
+#[cfg(feature = "enterprise")]
+impl InstrumentedRangeReader<'_> {
+    pub(super) fn with_remote_index(mut self, target: RemoteReadTarget) -> Self {
+        self.file_size_hint = Some(target.object.file_size);
+        self.remote = Some(Box::new(target));
+        self
+    }
 }
 
 impl SizeAwareRangeReader for InstrumentedRangeReader<'_> {
@@ -316,6 +331,16 @@ impl RangeReader for InstrumentedRangeReader<'_> {
     }
 
     async fn read(&self, range: Range<u64>) -> io::Result<Bytes> {
+        #[cfg(feature = "enterprise")]
+        if let Some(target) = &self.remote
+            && let Some(bytes) = target
+                .read_index_ranges(std::slice::from_ref(&range))
+                .await
+                .pop()
+                .flatten()
+        {
+            return Ok(bytes);
+        }
         let buf = self.store.reader(&self.path).await?.read(range).await?;
         self.read_byte_count.inc_by(buf.len() as _);
         self.read_count.inc_by(1);
@@ -323,6 +348,11 @@ impl RangeReader for InstrumentedRangeReader<'_> {
     }
 
     async fn read_into(&self, range: Range<u64>, buf: &mut (impl BufMut + Send)) -> io::Result<()> {
+        #[cfg(feature = "enterprise")]
+        if self.remote.is_some() {
+            buf.put(self.read(range).await?);
+            return Ok(());
+        }
         let reader = self.store.reader(&self.path).await?;
         let size = reader.read_into(buf, range).await?;
         self.read_byte_count.inc_by(size as _);
@@ -331,6 +361,34 @@ impl RangeReader for InstrumentedRangeReader<'_> {
     }
 
     async fn read_vec(&self, ranges: &[Range<u64>]) -> io::Result<Vec<Bytes>> {
+        #[cfg(feature = "enterprise")]
+        if let Some(target) = &self.remote {
+            let mut slots = target.read_index_ranges(ranges).await;
+            let missing = ranges
+                .iter()
+                .zip(&slots)
+                .filter(|(_, slot)| slot.is_none())
+                .map(|(range, _)| range.clone())
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                let fetched = self.read_origin_ranges(&missing).await?;
+                for (slot, bytes) in slots.iter_mut().filter(|slot| slot.is_none()).zip(fetched) {
+                    *slot = Some(bytes);
+                }
+            }
+            return slots
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "missing Puffin range")
+                });
+        }
+        self.read_origin_ranges(ranges).await
+    }
+}
+
+impl InstrumentedRangeReader<'_> {
+    async fn read_origin_ranges(&self, ranges: &[Range<u64>]) -> io::Result<Vec<Bytes>> {
         // OpenDAL merges ranges less than 1 MiB apart by default without bounding the merged
         // length, so sparse page reads could fetch most of the file. Only merge adjacent
         // ranges, and fetch the rest in parallel like parquet reads do.
@@ -377,6 +435,44 @@ mod tests {
 
     use super::*;
     use crate::test_util::sst_util;
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn puffin_ranges_preserve_order_and_only_fetch_misses_from_storage() {
+        use crate::cache::remote_cache::{CacheSlice, ObjectKind};
+        use crate::cache::test_util::{InMemoryRemoteCache, test_remote_object};
+        use std::sync::Arc;
+
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        store.write("index", "abcdefgh").await.unwrap();
+        let store = InstrumentedStore::new(store);
+        let bytes = IntCounter::new("read_bytes", "read bytes").unwrap();
+        let count = IntCounter::new("reads", "reads").unwrap();
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        let mut object = test_remote_object("index", 8);
+        object.object_kind = ObjectKind::Puffin;
+        cache.insert(&object, Bytes::from_static(b"abcdefgh"));
+        cache.limit_reads_to(2..8);
+        let reader = store
+            .range_reader("index", &bytes, &count)
+            .await
+            .unwrap()
+            .with_remote_index(RemoteReadTarget {
+                cache: cache.clone(),
+                object,
+            });
+        let ranges = [6..8, 0..2, 2..4, 6..8];
+        let data = reader.read_vec(&ranges).await.unwrap();
+        assert_eq!(data, ["gh", "ab", "cd", "gh"].map(Bytes::from));
+        assert_eq!(cache.reads()[0].slices, ranges.map(CacheSlice::Index));
+        let mut dst = Vec::new();
+        reader.read_into(4..6, &mut dst).await.unwrap();
+        assert_eq!(dst, b"ef");
+        assert_eq!((count.get(), bytes.get()), (1, 2));
+        cache.stop_answering();
+        assert_eq!(reader.read(6..8).await.unwrap(), "gh");
+        assert_eq!((count.get(), bytes.get()), (2, 4));
+    }
 
     #[tokio::test]
     async fn test_index_range_reads_only_merge_adjacent_ranges() {

@@ -42,7 +42,7 @@ use crate::cache::columnar::{DecodedValue, MetadataIdentity};
 #[cfg(feature = "enterprise")]
 use crate::cache::remote_cache::{
     BoxBytesStream, BoxWriteFrameStream, CacheObject, CacheSlice, ObjectKind, RemoteCache,
-    RemoteObjectInfo, WriteFrame,
+    RemoteCacheRef, RemoteObjectInfo, WriteFrame,
 };
 use crate::cache::{CacheManager, DecodedMeta, SstDecodedMetaKey};
 use crate::sst::file::RegionFileId;
@@ -241,6 +241,8 @@ pub(crate) struct InMemoryRemoteCache {
     opened_streams: AtomicUsize,
     /// Opened write streams whose forwarding task has ended.
     settled_streams: AtomicUsize,
+    /// Optional distinct handle returned for ordinary read-through queries.
+    read_through: Option<RemoteCacheRef>,
 }
 
 /// One batch read the cache was asked to answer.
@@ -265,12 +267,19 @@ impl Default for InMemoryRemoteCache {
             inflight: Arc::new(AtomicUsize::new(0)),
             opened_streams: AtomicUsize::new(0),
             settled_streams: AtomicUsize::new(0),
+            read_through: None,
         }
     }
 }
 
 #[cfg(feature = "enterprise")]
 impl InMemoryRemoteCache {
+    /// Returns a distinct read-through handle for ordinary queries.
+    pub(crate) fn with_read_through(mut self, cache: RemoteCacheRef) -> Self {
+        self.read_through = Some(cache);
+        self
+    }
+
     /// Simulates a cache that holds only part of an object.
     pub(crate) fn limit_reads_to(&self, range: Range<u64>) {
         *self.readable.lock().unwrap() = Some(range);
@@ -452,6 +461,10 @@ impl Drop for Inflight {
 #[cfg(feature = "enterprise")]
 #[async_trait::async_trait]
 impl RemoteCache for InMemoryRemoteCache {
+    fn read_through(&self) -> Option<&RemoteCacheRef> {
+        self.read_through.as_ref()
+    }
+
     async fn get(&self, obj: &CacheObject<'_>, slice: &CacheSlice) -> Option<Bytes> {
         self.read(obj, slice)
     }

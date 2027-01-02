@@ -39,6 +39,9 @@ pub const DATA_REGION_SUBDIR: &str = "data";
 
 pub const METRIC_ENGINE_NAME: &str = "metric";
 
+/// The default compaction time window for Parquet data regions.
+pub const DEFAULT_DATA_REGION_COMPACTION_TIME_WINDOW: &str = "1d";
+
 pub const FILE_ENGINE_NAME: &str = "file";
 
 pub const RELATIONAL_ENGINE_NAME: &str = "relational";

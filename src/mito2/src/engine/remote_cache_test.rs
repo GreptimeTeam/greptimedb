@@ -18,7 +18,7 @@ use common_base::Plugins;
 use common_recordbatch::RecordBatches;
 use store_api::region_engine::RegionEngine;
 use store_api::region_request::RegionRequest;
-use store_api::storage::{RegionId, ScanRequest};
+use store_api::storage::{RegionId, ScanReadPolicy, ScanRequest};
 
 use crate::cache::remote_cache::{
     BoxBytesStream, BoxWriteFrameStream, CacheObject, CacheSlice, ObjectKind, RemoteCache,
@@ -26,6 +26,7 @@ use crate::cache::remote_cache::{
 };
 use crate::cache::test_util::InMemoryRemoteCache;
 use crate::config::MitoConfig;
+use crate::engine::MitoEngine;
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows, flush_region, put_rows, rows_schema,
 };
@@ -35,6 +36,10 @@ struct SharedCache(Arc<InMemoryRemoteCache>);
 
 #[async_trait::async_trait]
 impl RemoteCache for SharedCache {
+    fn read_through(&self) -> Option<&RemoteCacheRef> {
+        self.0.read_through()
+    }
+
     async fn get(&self, obj: &CacheObject<'_>, slice: &CacheSlice) -> Option<bytes::Bytes> {
         self.0.get(obj, slice).await
     }
@@ -183,6 +188,21 @@ async fn test_remote_cache_parquet_flush(
             .unwrap()
     };
     let expected = scan().await;
+    let reads = memory.reads();
+    assert!(
+        reads
+            .iter()
+            .flat_map(|r| &r.slices)
+            .any(|slice| matches!(slice, CacheSlice::Data(_)))
+    );
+    if !cache_metadata {
+        assert!(
+            reads
+                .iter()
+                .flat_map(|r| &r.slices)
+                .any(|slice| matches!(slice, CacheSlice::Metadata(Some(_))))
+        );
+    }
     assert!(memory.hits() > 0);
     let Some(disk) = disk else { return };
     // A later FIFO download proves the hit did not enqueue a whole-file refill.
@@ -223,21 +243,22 @@ async fn test_remote_cache_parquet_flush(
     wait_cached(key).await;
 }
 
-#[tokio::test]
-async fn test_scan_reads_and_falls_back_through_the_shared_cache() {
-    common_telemetry::init_default_ut_logging();
-    let mut env = TestEnv::new().await;
-    let memory = Arc::new(InMemoryRemoteCache::default());
+async fn create_flushed_region(
+    env: &mut TestEnv,
+    memory: &Arc<InMemoryRemoteCache>,
+) -> (MitoEngine, RegionId) {
+    use common_base::readable_size::ReadableSize;
+
     let engine = env
         .create_engine_with_plugins(
             MitoConfig {
-                // The local caches answer first when enabled; this test observes
-                // the shared cache behind them.
+                // Keep repeated reads observable behind the local caches.
                 enable_write_cache: Some(false),
-                page_cache_size: common_base::readable_size::ReadableSize(0),
+                page_cache_size: ReadableSize(0),
+                sst_meta_cache_size: ReadableSize(0),
                 ..Default::default()
             },
-            plugins_with(&memory),
+            plugins_with(memory),
         )
         .await;
 
@@ -263,7 +284,15 @@ async fn test_scan_reads_and_falls_back_through_the_shared_cache() {
     )
     .await;
     flush_region(&engine, region_id, None).await;
+    (engine, region_id)
+}
 
+#[tokio::test]
+async fn test_scan_reads_and_falls_back_through_the_shared_cache() {
+    common_telemetry::init_default_ut_logging();
+    let mut env = TestEnv::new().await;
+    let memory = Arc::new(InMemoryRemoteCache::default());
+    let (engine, region_id) = create_flushed_region(&mut env, &memory).await;
     let scan = || async {
         let stream = engine
             .scan_to_stream(region_id, ScanRequest::default())
@@ -335,4 +364,93 @@ async fn test_scan_reads_and_falls_back_through_the_shared_cache() {
     // 3. A cache that stops answering still yields the same rows.
     memory.stop_answering();
     assert_eq!(scan().await, expected, "a cache outage reads the origin");
+}
+
+#[tokio::test]
+async fn test_cache_handle_follows_scan_and_l0_compaction() {
+    use api::v1::region::StrictWindow;
+    use api::v1::region::compact_request::Options;
+    use store_api::region_request::RegionCompactRequest;
+
+    let mut env = TestEnv::new().await;
+    let read_through = Arc::new(InMemoryRemoteCache::default());
+    let cache_only =
+        Arc::new(InMemoryRemoteCache::default().with_read_through(read_through.clone()));
+    let (engine, region_id) = create_flushed_region(&mut env, &cache_only).await;
+
+    let scan = async |read_policy| {
+        let stream = engine
+            .scan_to_stream(
+                region_id,
+                ScanRequest {
+                    read_policy,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        RecordBatches::try_collect(stream)
+            .await
+            .unwrap()
+            .pretty_print()
+            .unwrap()
+    };
+
+    let default_rows = scan(ScanReadPolicy::Default).await;
+    let read_through_queries = read_through.queries().len();
+    assert!(read_through_queries > 0, "ordinary query uses read-through");
+    assert!(
+        cache_only.queries().is_empty(),
+        "ordinary query skips cache-only"
+    );
+
+    assert_eq!(scan(ScanReadPolicy::BulkOnce).await, default_rows);
+    assert_eq!(
+        read_through.queries().len(),
+        read_through_queries,
+        "BulkOnce skips read-through"
+    );
+    let cache_only_reads = cache_only.reads().len();
+    assert!(cache_only_reads > 0, "BulkOnce uses cache-only");
+
+    let region = engine.get_region(region_id).unwrap();
+    assert_eq!(region.version().ssts.levels()[0].files.len(), 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Compact(RegionCompactRequest {
+                options: Options::StrictWindow(StrictWindow {
+                    window_seconds: 3600,
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        region.version().ssts.levels()[0].files.is_empty(),
+        "compaction consumes its L0 input"
+    );
+    assert_eq!(
+        read_through.queries().len(),
+        read_through_queries,
+        "L0 compaction skips read-through"
+    );
+    let reads = cache_only.reads();
+    let new_slices: Vec<_> = reads[cache_only_reads..]
+        .iter()
+        .flat_map(|read| &read.slices)
+        .collect();
+    assert!(
+        new_slices
+            .iter()
+            .any(|slice| matches!(slice, CacheSlice::Metadata(_))),
+        "L0 compaction metadata: {new_slices:?}"
+    );
+    assert!(
+        new_slices
+            .iter()
+            .any(|slice| matches!(slice, CacheSlice::Data(_))),
+        "L0 compaction data: {new_slices:?}"
+    );
 }
